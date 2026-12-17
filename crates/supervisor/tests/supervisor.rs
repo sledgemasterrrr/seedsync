@@ -478,6 +478,37 @@ async fn repeated_failures_show_a_problem_with_fix_buttons() {
 }
 
 #[tokio::test]
+async fn seedbox_down_shows_one_card_not_one_per_download() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 5)]);
+    env.fake.plan("a", &[Plan::Fail(K::Temporary); 20]);
+    let h = env.start();
+    wait_for(&h, "download problem", |s| {
+        has_problem(s, &ProblemId::DownloadFailing("a".into()))
+    })
+    .await;
+    env.fake.with(|w| {
+        w.remote_error = Some(|| RemoteError::Connect {
+            host: "seedbox.test".into(),
+            port: 22,
+            source: std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+        })
+    });
+    let snap = wait_for(&h, "only the seedbox card", |s| {
+        has_problem(s, &ProblemId::SeedboxUnreachable)
+    })
+    .await;
+    assert!(
+        !has_problem(&snap, &ProblemId::DownloadFailing("a".into())),
+        "{:?}",
+        snap.problems
+    );
+    // The download itself still shows its retry state.
+    assert!(snap.queue.iter().any(|q| q.name == "a" && q.attempts >= 3));
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn login_refused_pauses_downloads_until_settings_change() {
     let env = Env::new();
     env.fake.set_remote(vec![file("a", 5), file("b", 5)]);
@@ -719,6 +750,30 @@ async fn patterns_only_and_disabled_auto_queue() {
 }
 
 #[tokio::test]
+async fn turning_patterns_only_off_queues_files_already_listed() {
+    let env = Env::new();
+    let mut s = settings(&env.local);
+    s.autoqueue.patterns_only = true;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    env.fake.set_remote(vec![file("other.iso", 3)]);
+    let h = env.start();
+    wait_for(&h, "scanned", |s| state(s, "other.iso").is_some()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(env.fake.started("other.iso"), 0);
+
+    s.autoqueue.patterns_only = false;
+    h.update_settings(s).await.unwrap();
+    wait_for(&h, "downloaded after the change", |s| {
+        state(s, "other.iso") == Some(FileState::Downloaded)
+    })
+    .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn queue_survives_a_restart() {
     let env = Env::new();
     env.fake.set_remote(vec![file("a", 5)]);
@@ -751,7 +806,7 @@ async fn queue_survives_a_restart() {
     assert!(
         snap.notices
             .iter()
-            .any(|n| n.text.contains("Resuming 1 download"))
+            .any(|n| n.text == "Picking up 1 download from before the restart")
     );
     h.shutdown().await;
 }
@@ -766,7 +821,7 @@ async fn not_configured_says_what_is_missing() {
     })
     .await;
     let p = &snap.problems[0];
-    assert!(p.detail.contains("remote_address"), "{}", p.detail);
+    assert!(p.detail.contains("seedbox address"), "{}", p.detail);
     assert_eq!(p.actions, [FixAction::OpenSettings]);
     h.shutdown().await;
 }

@@ -89,6 +89,9 @@ enum Request {
         settings: Box<Settings>,
         reply: Reply,
     },
+    GetSettings {
+        reply: oneshot::Sender<Settings>,
+    },
     AddPattern {
         pattern: AutoQueuePattern,
         reply: Reply,
@@ -162,6 +165,21 @@ impl SupervisorHandle {
             reply,
         })
         .await
+    }
+
+    /// The settings in use.
+    pub async fn settings(&self) -> Result<Settings, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Request::GetSettings { reply })
+            .await
+            .map_err(|_| GONE.to_owned())?;
+        rx.await.map_err(|_| GONE.to_owned())
+    }
+
+    /// True while the supervisor is running.
+    pub fn is_alive(&self) -> bool {
+        !self.tx.is_closed()
     }
 
     /// Adds an auto-queue pattern.
@@ -376,10 +394,12 @@ impl<F: BackendFactory> Supervisor<F> {
             dirty: true,
         };
         if !s.queue.is_empty() {
-            s.notice(format!(
-                "Resuming {} download(s) from before the restart",
-                s.queue.len()
-            ));
+            let n = s.queue.len();
+            s.notice(if n == 1 {
+                "Picking up 1 download from before the restart".to_owned()
+            } else {
+                format!("Picking up {n} downloads from before the restart")
+            });
         }
         s
     }
@@ -843,6 +863,10 @@ impl<F: BackendFactory> Supervisor<F> {
                 let r = self.update_settings(*settings).await;
                 let _ = reply.send(r);
             }
+            Request::GetSettings { reply } => {
+                self.dirty = false;
+                let _ = reply.send(self.settings.clone());
+            }
             Request::AddPattern { pattern, reply } => {
                 let r = self
                     .store
@@ -977,6 +1001,11 @@ impl<F: BackendFactory> Supervisor<F> {
                 || a.remote_path != b.remote_path
                 || a.local_path != b.local_path
         };
+        // Turning auto-queue on or widening it applies to files already
+        // listed, the same as adding a pattern (v0.8.6 did this on restart).
+        if self.settings.autoqueue != settings.autoqueue {
+            self.prev_model_for_autoqueue.clear();
+        }
         let address_changed = self.settings.lftp.remote_address != settings.lftp.remote_address
             || self.settings.lftp.remote_port != settings.lftp.remote_port;
         self.settings = settings;
@@ -1299,7 +1328,18 @@ impl<F: BackendFactory> Supervisor<F> {
             remote: self.remote_state.clone(),
             last_remote_scan_at: self.last_remote_scan_at,
             activity,
-            problems: self.problems.values().cloned().collect(),
+            problems: {
+                // While the seedbox is down every download fails for that
+                // one reason; show the cause once, not a card per download.
+                let seedbox_down = self.problems.contains_key(&ProblemId::SeedboxUnreachable);
+                self.problems
+                    .iter()
+                    .filter(|(id, _)| {
+                        !(seedbox_down && matches!(id, ProblemId::DownloadFailing(_)))
+                    })
+                    .map(|(_, p)| p.clone())
+                    .collect()
+            },
             queue,
             previously_downloaded,
             patterns: self

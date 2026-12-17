@@ -68,6 +68,19 @@ pub struct Problem {
     pub blocks_downloads: bool,
 }
 
+/// The words the Settings page uses for a setting key.
+fn setting_name(key: &str) -> &str {
+    match key {
+        "remote_address" => "seedbox address",
+        "remote_username" => "user name",
+        "remote_password" => "password",
+        "remote_path" => "seedbox folder",
+        "local_path" => "download folder",
+        "extract_path" => "extract folder",
+        other => other,
+    }
+}
+
 fn steps(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -77,10 +90,17 @@ impl Problem {
         Self {
             id: ProblemId::NotConfigured,
             title: "SeedSync isn't set up yet".into(),
-            detail: format!("missing: {}", missing.join(", ")),
+            detail: format!(
+                "Still needed: {}.",
+                missing
+                    .iter()
+                    .map(|k| setting_name(k))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             steps: steps(&[
                 "Open Settings.",
-                "Fill in the seedbox address, user name, password (or turn on SSH key), the seedbox folder and the local folder.",
+                "Fill in the seedbox address, user name, password (or turn on SSH key), the seedbox folder and the download folder.",
                 "Save. SeedSync connects straight away.",
             ]),
             actions: vec![FixAction::OpenSettings],

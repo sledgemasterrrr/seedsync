@@ -31,6 +31,27 @@ SEEDSYNC_REQUIRE_SSH_TESTS=1 cargo test --workspace
 tests/e2e/ssh-test-server.sh stop
 ```
 
+## Web UI
+
+The UI in `ui/` is Svelte 5 + TypeScript, built with Vite into `ui/dist`,
+which is compiled into the binary. You need Node 22.
+
+```sh
+cd ui && npm ci && npm run build && cd ..   # build the UI
+cargo run                                    # serves it on http://localhost:8800
+```
+
+While working on the UI, run `cargo run` in one terminal and `npm run dev`
+in `ui/` in another: the dev server on port 5173 reloads on every save and
+passes API calls to SeedSync on port 8800. `npm run check` type-checks it
+and fails on any warning, as CI does.
+
+Without a built UI the binary still works and shows a page saying how to
+build it.
+
+`cargo run` stores its settings in `~/.config/seedsync` (or `/config` in
+Docker). Use `--config-dir` or `SEEDSYNC_CONFIG_DIR` for another folder.
+
 ## Checks CI runs on every pull request
 
 | Check | What it catches |
@@ -41,7 +62,8 @@ tests/e2e/ssh-test-server.sh stop
 | Integration tests | Real SSH logins, scans and lftp downloads checked by SHA-256; stop and resume, cut links, outages, slow links, wrong password, changed host key, full disk; the whole backend restarted mid-download and resuming; run three times |
 | Dependency audit | Known vulnerabilities, unmaintained crates, license problems, unknown sources |
 | Docs | Broken doc links |
-| Release build | Optimised build works and starts |
+| Web UI | TypeScript and Svelte errors or warnings, UI build |
+| Release build | Optimised build with the UI embedded; starts and serves it |
 | Minimum Rust version | Builds on Rust 1.89 |
 
 ## Checking an import from SeedSync v0.8.6
