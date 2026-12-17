@@ -576,5 +576,11 @@ async fn far_away_seedbox_is_still_fast() {
     let lftp = BIG_MB as f64 / started.elapsed().as_secs_f64();
     f.assert_matches("big.bin");
     eprintln!("40 ms round trips, 4 connections: native {native:.0} MB/s, lftp {lftp:.0} MB/s");
-    assert!(native > 20.0, "native only {native:.1} MB/s");
+    // The bar is twice the one-request-at-a-time ceiling, not an absolute
+    // speed: debug-build encryption on a shared CI runner tops out around
+    // 20-30 MB/s, so a higher bar would measure the runner's CPU instead.
+    assert!(
+        native > 12.0,
+        "native only {native:.1} MB/s; without pipelining it would be about 6"
+    );
 }
