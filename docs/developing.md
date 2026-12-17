@@ -1,7 +1,7 @@
 # Developing
 
 You need a stable Rust toolchain. `rust-toolchain.toml` picks it for you when
-you use rustup. The minimum supported Rust version is 1.85.
+you use rustup. The minimum supported Rust version is 1.89.
 
 ```sh
 cargo build                                   # build everything
@@ -10,6 +10,32 @@ cargo fmt --all                               # format
 cargo clippy --all-targets -- -D warnings     # lint, same as CI
 cargo run -- --version                        # run the binary
 ```
+
+## Integration tests (real SSH server)
+
+The tests in `crates/remote/tests` talk to a real OpenSSH server in Docker
+and inject network faults through a small proxy: cut links, a seedbox that
+refuses connections for a while, and added latency. Without a server they
+are skipped.
+
+```sh
+eval "$(tests/e2e/ssh-test-server.sh start)"
+SEEDSYNC_REQUIRE_SSH_TESTS=1 cargo test --workspace
+tests/e2e/ssh-test-server.sh stop
+```
+
+## Checks CI runs on every pull request
+
+| Check | What it catches |
+| --- | --- |
+| Format | Unformatted code |
+| Lint | Clippy warnings, `unwrap`/`expect` outside tests |
+| Unit tests on x86_64 and arm64 | Logic errors on both CPU types |
+| Integration tests | Real SSH logins, scans, reconnects, outages, slow links; run three times |
+| Dependency audit | Known vulnerabilities, unmaintained crates, license problems, unknown sources |
+| Docs | Broken doc links |
+| Release build | Optimised build works and starts |
+| Minimum Rust version | Builds on Rust 1.89 |
 
 ## Checking an import from SeedSync v0.8.6
 
@@ -30,7 +56,7 @@ and what still needs filling in.
 | `app/` | The `seedsync` binary: startup, logging, signals |
 | `crates/core` | File model, states, events, settings types (no I/O) |
 | `crates/store` | SQLite state and settings, legacy file import |
-| `crates/remote` | SSH pool, remote scan, remote delete |
+| `crates/remote` | SSH connection, remote and local scan, remote delete |
 | `crates/transfer` | lftp engine and native SFTP engine |
 | `crates/extract` | Archive extraction |
 | `crates/supervisor` | Queue, auto-queue, retries, watchdog, recovery |

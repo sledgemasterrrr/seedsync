@@ -4,12 +4,16 @@
 //! which commands are allowed in which state, auto-queue pattern matching and
 //! the settings types with their validation.
 
+pub mod backoff;
 pub mod file;
 pub mod pattern;
+pub mod scan;
 pub mod settings;
 
+pub use backoff::Backoff;
 pub use file::{Command, CommandError, FileState, ModelError, ModelFile};
 pub use pattern::{AutoQueuePattern, PatternError};
+pub use scan::{FlatEntry, ScannedFile, build_tree};
 pub use settings::{Secret, SettingError, Settings};
 
 /// The version of this SeedSync build, taken from the workspace `Cargo.toml`.

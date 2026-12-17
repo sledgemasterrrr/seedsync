@@ -37,7 +37,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
-    name: Test (${{ matrix.os }})
+    name: Unit tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -50,11 +50,68 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo run --locked -- --version
 
-  msrv:
-    name: Minimum Rust version
+  integration:
+    name: Integration tests (real SSH server, fault injection)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo +1.85 check --workspace --locked
+      - name: Build tests
+        run: cargo test --workspace --locked --no-run
+      - name: Start SSH test server
+        run: tests/e2e/ssh-test-server.sh start | sed "s/^export //" >> "$GITHUB_ENV"
+      - name: Run all tests against it
+        env:
+          SEEDSYNC_REQUIRE_SSH_TESTS: "1"
+        run: cargo test --workspace --locked
+      - name: Run them twice more to catch flaky behaviour
+        env:
+          SEEDSYNC_REQUIRE_SSH_TESTS: "1"
+        run: |
+          cargo test --workspace --locked -- --test-threads=4
+          cargo test --workspace --locked -- --test-threads=1
+      - name: Server logs on failure
+        if: failure()
+        run: docker logs seedsync-ssh-test || true
+
+  deny:
+    name: Dependency audit (advisories, licenses, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --workspace --no-deps --locked
+
+  release:
+    name: Release build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: ./target/release/seedsync --version
+      - name: Binary size
+        run: ls -lh target/release/seedsync
+
+  msrv:
+    name: Minimum Rust version (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +1.89 check --workspace --all-targets --locked

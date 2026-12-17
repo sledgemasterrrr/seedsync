@@ -116,14 +116,14 @@ fn compile(pattern: &str) -> Vec<Token> {
                 let mut ranges = Vec::new();
                 let mut k = 0;
                 while let Some(&lo) = body.get(k) {
-                    if body.get(k + 1) == Some(&'-') {
-                        if let Some(&hi) = body.get(k + 2) {
-                            if lo <= hi {
-                                ranges.push((lo, hi));
-                            }
-                            k += 3;
-                            continue;
+                    if body.get(k + 1) == Some(&'-')
+                        && let Some(&hi) = body.get(k + 2)
+                    {
+                        if lo <= hi {
+                            ranges.push((lo, hi));
                         }
+                        k += 3;
+                        continue;
                     }
                     ranges.push((lo, lo));
                     k += 1;
