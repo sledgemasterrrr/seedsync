@@ -201,3 +201,67 @@ async fn syncs_restarts_mid_download_and_protects_moved_files() {
     e.assert_same(&s, "Show S01").await;
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn extracts_after_download_and_deletes_on_both_sides() {
+    use seedsync_core::Command;
+    let Some(s) = server() else { return };
+    let e = env(&s).await;
+
+    // A release folder holding one compressed tarball.
+    let mut c = SshClient::new(s.target());
+    let q = seedsync_remote::ssh::shell_quote(&e.remote_root);
+    let out = c
+        .exec(
+            &format!(
+                "cd {q} && mkdir -p Pack/src && head -c 400000 /dev/urandom > Pack/src/data.bin && \
+                 echo hello > Pack/src/note.txt && tar -czf Pack/pack.tar.gz -C Pack/src . && \
+                 sha256sum Pack/src/data.bin && rm -rf Pack/src"
+            ),
+            T,
+        )
+        .await
+        .unwrap();
+    let remote_sum = String::from_utf8(out.stdout).unwrap();
+    let remote_sum = remote_sum.split_whitespace().next().unwrap().to_owned();
+    c.close().await;
+
+    let h = e.start(&e.settings(&s, &s.host, s.port));
+    let snap = wait_for(&h, "downloaded and extracted", 120, |snap| {
+        state(snap, "Pack") == Some(FileState::Extracted)
+    })
+    .await;
+    assert!(snap.problems.is_empty(), "{:?}", snap.problems);
+    // Archives in a folder unpack next to themselves (as in v0.8.6).
+    assert_eq!(sha256(&e.local.join("Pack/data.bin")), remote_sum);
+    assert_eq!(
+        std::fs::read_to_string(e.local.join("Pack/note.txt")).unwrap(),
+        "hello\n"
+    );
+
+    // Delete on the seedbox: gone there, kept here.
+    h.command("Pack", Command::DeleteRemote).await.unwrap();
+    wait_for(&h, "gone from the seedbox", 60, |snap| {
+        snap.files
+            .iter()
+            .any(|f| f.name == "Pack" && !f.exists_remotely() && f.exists_locally())
+    })
+    .await;
+    let mut c = SshClient::new(s.target());
+    let gone = c
+        .exec(&format!("test -e {q}/Pack && echo there || echo gone"), T)
+        .await
+        .unwrap();
+    c.close().await;
+    assert_eq!(String::from_utf8(gone.stdout).unwrap().trim(), "gone");
+    assert!(e.local.join("Pack/data.bin").exists());
+
+    // Then the local copy.
+    h.command("Pack", Command::DeleteLocal).await.unwrap();
+    wait_for(&h, "gone everywhere", 60, |snap| {
+        state(snap, "Pack").is_none()
+    })
+    .await;
+    assert!(!e.local.join("Pack").exists());
+    h.shutdown().await;
+}

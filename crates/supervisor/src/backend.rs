@@ -2,10 +2,12 @@
 //! from settings. Tests swap in fakes.
 
 use seedsync_core::{ScannedFile, Settings};
+use seedsync_extract::{ExtractError, Extractor};
 use seedsync_remote::{RemoteError, RemoteScanner, SshClient, SshTarget};
 use seedsync_transfer::{Engine, LftpConfig, LftpEngine};
 use std::future::Future;
 use std::path::PathBuf;
+use tokio::sync::watch;
 
 /// Lists the seedbox folder.
 pub trait RemoteLister: Send + 'static {
@@ -17,6 +19,9 @@ pub trait RemoteLister: Send + 'static {
 
     /// Drops the connection so the next scan reconnects.
     fn disconnect(&mut self) -> impl Future<Output = ()> + Send;
+
+    /// Deletes one top-level file or folder in the seedbox folder.
+    fn delete(&mut self, name: &str) -> impl Future<Output = Result<(), RemoteError>> + Send;
 }
 
 impl RemoteLister for RemoteScanner {
@@ -35,6 +40,55 @@ impl RemoteLister for RemoteScanner {
     async fn disconnect(&mut self) {
         self.client().close().await;
     }
+
+    async fn delete(&mut self, name: &str) -> Result<(), RemoteError> {
+        self.delete_entry(name).await
+    }
+}
+
+/// Progress callback for an extraction: overall percentage.
+pub type ProgressFn = Box<dyn FnMut(u8) + Send>;
+
+/// Unpacks downloaded archives. Tests swap in a fake.
+pub trait Unpacker: Send + Sync + 'static {
+    /// Extracts the archives of top-level `name` in `local_root` under
+    /// `out_base`, until done or `stop` turns true.
+    fn unpack(
+        &self,
+        local_root: PathBuf,
+        name: String,
+        out_base: PathBuf,
+        progress: ProgressFn,
+        stop: watch::Receiver<bool>,
+    ) -> impl Future<Output = Result<(), ExtractError>> + Send;
+}
+
+/// Extraction with 7-Zip and tar, found on `PATH` each time so installing
+/// them later works without a restart.
+#[derive(Debug, Clone, Default)]
+pub struct SevenZipUnpacker;
+
+impl Unpacker for SevenZipUnpacker {
+    async fn unpack(
+        &self,
+        local_root: PathBuf,
+        name: String,
+        out_base: PathBuf,
+        progress: ProgressFn,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<(), ExtractError> {
+        let jobs = tokio::task::spawn_blocking(move || {
+            seedsync_extract::plan(&local_root, &name, &out_base)
+        })
+        .await
+        .map_err(|e| ExtractError::Failed {
+            name: String::new(),
+            detail: e.to_string(),
+        })??;
+        Extractor::detect()
+            .extract_all(&jobs, progress, &mut stop)
+            .await
+    }
 }
 
 /// A lister and an engine for one set of connection settings.
@@ -52,6 +106,8 @@ pub trait BackendFactory: Send + 'static {
     type Engine: Engine;
     /// The lister type.
     type Lister: RemoteLister;
+    /// The extractor.
+    type Unpacker: Unpacker;
 
     /// Builds a backend.
     fn build(
@@ -63,6 +119,9 @@ pub trait BackendFactory: Send + 'static {
     /// Forgets the seedbox's recorded host key, so the next connection
     /// records the new one.
     fn forget_host_key(&self) -> std::io::Result<()>;
+
+    /// The extractor to use.
+    fn unpacker(&self) -> Self::Unpacker;
 }
 
 /// The real backend: SSH scanning and lftp downloads.
@@ -75,6 +134,7 @@ pub struct LftpBackend {
 impl BackendFactory for LftpBackend {
     type Engine = LftpEngine;
     type Lister = RemoteScanner;
+    type Unpacker = SevenZipUnpacker;
 
     fn build(
         &self,
@@ -96,5 +156,9 @@ impl BackendFactory for LftpBackend {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
+    }
+
+    fn unpacker(&self) -> SevenZipUnpacker {
+        SevenZipUnpacker
     }
 }

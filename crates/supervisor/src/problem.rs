@@ -43,6 +43,8 @@ pub enum ProblemId {
     DiskFull,
     /// lftp is missing.
     EngineMissing,
+    /// 7-Zip (the extractor) is missing.
+    ExtractorMissing,
     /// A download keeps failing.
     DownloadFailing(String),
     /// A download can't write to the local folder.
@@ -200,6 +202,21 @@ impl Problem {
             ]),
             actions: vec![FixAction::RecheckDiskSpace],
             blocks_downloads: true,
+        }
+    }
+
+    pub(crate) fn extractor_missing(detail: String) -> Self {
+        Self {
+            id: ProblemId::ExtractorMissing,
+            title: "7-Zip, the extraction program, isn't installed".into(),
+            detail,
+            steps: steps(&[
+                "If you use the Docker image or Unraid, update the container: 7-Zip comes with it.",
+                "On Debian or Ubuntu, run: sudo apt install 7zip 7zip-rar (7zip-rar is in the non-free or multiverse section and adds RAR support).",
+                "Press Try again now afterwards. Downloads carry on meanwhile.",
+            ]),
+            actions: vec![FixAction::RetryNow],
+            blocks_downloads: false,
         }
     }
 

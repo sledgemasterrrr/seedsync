@@ -259,3 +259,59 @@ async fn retry_gives_up_fast_on_errors_retrying_cannot_fix() {
         "must not back off on auth errors"
     );
 }
+
+#[tokio::test]
+async fn delete_entry_removes_only_the_named_item() {
+    let Some(s) = server() else { return };
+    let mut c = SshClient::new(s.target());
+    let dir = RemoteDir::new(&mut c).await;
+    let p = seedsync_remote::ssh::shell_quote(&dir.path);
+    sh(
+        &mut c,
+        &format!(
+            "cd {p} && mkdir -p 'Show S01/Sub' keep && echo x > 'Show S01/Sub/e1.mkv' \
+             && echo y > \"it's -rf.txt\" && echo z > keep/k.txt && echo w > ../outside-{n}.txt",
+            n = dir.path.rsplit('/').next().unwrap()
+        ),
+    )
+    .await;
+    let mut scanner = RemoteScanner::new(c, &dir.path);
+    scanner.delete_entry("Show S01").await.unwrap();
+    scanner.delete_entry("it's -rf.txt").await.unwrap();
+    // Missing already: rm -rf is fine with that.
+    scanner.delete_entry("not-there").await.unwrap();
+    for bad in ["..", ".", "", "keep/k.txt", "../outside"] {
+        let err = scanner.delete_entry(bad).await.unwrap_err();
+        assert!(err.to_string().contains("refused"), "{bad:?}: {err}");
+    }
+    let names: Vec<String> = scanner
+        .scan()
+        .await
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(names, ["keep"]);
+    let outside = format!(
+        "{}/../outside-{}.txt",
+        dir.path,
+        dir.path.rsplit('/').next().unwrap()
+    );
+    let out = scanner
+        .client()
+        .exec(
+            &format!(
+                "cat {} && rm -f {0}",
+                seedsync_remote::ssh::shell_quote(&outside)
+            ),
+            T,
+        )
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "w");
+
+    let mut missing = RemoteScanner::new(SshClient::new(s.target()), "/no/such/folder/here");
+    let err = missing.delete_entry("x").await.unwrap_err();
+    assert!(matches!(err, RemoteError::RemotePathMissing(_)), "{err}");
+}

@@ -52,9 +52,11 @@ pub struct Decision {
     pub queue: Vec<String>,
     /// Names skipped only because they were downloaded before.
     pub skipped_previously_downloaded: Vec<String>,
+    /// Names to extract automatically (auto-extract on).
+    pub extract: Vec<String>,
 }
 
-/// Decides what to queue. `previous` is the model from the last pass (empty
+/// Decides what to queue and what to extract. `previous` is the model from the last pass (empty
 /// on the first pass, which makes every file a candidate, as before).
 pub fn decide(
     previous: &[ModelFile],
@@ -69,15 +71,39 @@ pub fn decide(
     }
     let before: BTreeMap<&str, &ModelFile> =
         previous.iter().map(|f| (f.name.as_str(), f)).collect();
+    let matches = |file: &ModelFile| {
+        !settings.patterns_only || patterns.iter().any(|p| p.matches(&file.name))
+    };
     for file in current {
-        let candidate = match before.get(file.name.as_str()) {
+        let old = before.get(file.name.as_str());
+
+        // Extract: new files, or files that just finished downloading (but
+        // not ones that went back from Extracting, which means it failed).
+        let extract_candidate = match old {
+            None => true,
+            Some(old) => {
+                !matches!(old.state, FileState::Downloaded | FileState::Extracting)
+                    && file.state == FileState::Downloaded
+            }
+        };
+        if settings.auto_extract
+            && extract_candidate
+            && file.state == FileState::Downloaded
+            && file.local_size.is_some_and(|s| s > 0)
+            && file.is_extractable
+            && matches(file)
+        {
+            decision.extract.push(file.name.clone());
+        }
+
+        let candidate = match old {
             None => true,
             Some(old) => old.remote_size != file.remote_size,
         };
         if !candidate || file.remote_size.is_none() || file.state != FileState::Default {
             continue;
         }
-        if settings.patterns_only && !patterns.iter().any(|p| p.matches(&file.name)) {
+        if !matches(file) {
             continue;
         }
         if history.is_protected(file) {
@@ -191,5 +217,60 @@ mod tests {
         let mut h = DownloadHistory::default();
         h.downloaded.insert("Season".into(), Some(100));
         assert_eq!(decide(&prev, &cur, &on(), &[], &h).queue, ["Season"]);
+    }
+
+    fn archive(name: &str, state: FileState) -> ModelFile {
+        let mut f = file(name, Some(10), state);
+        f.local_size = Some(10);
+        f.is_extractable = true;
+        f
+    }
+
+    #[test]
+    fn auto_extract_follows_v0_8_6() {
+        let h = DownloadHistory::default();
+        // Just finished downloading: extract.
+        let prev = [archive("a.rar", FileState::Downloading)];
+        let cur = [archive("a.rar", FileState::Downloaded)];
+        assert_eq!(decide(&prev, &cur, &on(), &[], &h).extract, ["a.rar"]);
+        // A failed extraction (Extracting -> Downloaded) is not retried.
+        let prev = [archive("a.rar", FileState::Extracting)];
+        assert!(decide(&prev, &cur, &on(), &[], &h).extract.is_empty());
+        // Already downloaded on the last pass: nothing new.
+        let prev = [archive("a.rar", FileState::Downloaded)];
+        assert!(decide(&prev, &cur, &on(), &[], &h).extract.is_empty());
+        // New on this pass (first pass after start): extract.
+        assert_eq!(decide(&[], &cur, &on(), &[], &h).extract, ["a.rar"]);
+        // Not archives, not downloaded, or empty: never.
+        let mut plain = archive("a.mkv", FileState::Downloaded);
+        plain.is_extractable = false;
+        let mut empty = archive("e.zip", FileState::Downloaded);
+        empty.local_size = Some(0);
+        let cur2 = [
+            plain,
+            empty,
+            archive("x.zip", FileState::Extracted),
+            archive("q.zip", FileState::Default),
+        ];
+        assert!(decide(&[], &cur2, &on(), &[], &h).extract.is_empty());
+    }
+
+    #[test]
+    fn auto_extract_respects_its_switches_and_patterns() {
+        let h = DownloadHistory::default();
+        let cur = [
+            archive("Show.rar", FileState::Downloaded),
+            archive("other.rar", FileState::Downloaded),
+        ];
+        let mut s = on();
+        s.auto_extract = false;
+        assert!(decide(&[], &cur, &s, &[], &h).extract.is_empty());
+        s.auto_extract = true;
+        s.enabled = false;
+        assert!(decide(&[], &cur, &s, &[], &h).extract.is_empty());
+        s.enabled = true;
+        s.patterns_only = true;
+        let p = [AutoQueuePattern::new("show").unwrap()];
+        assert_eq!(decide(&[], &cur, &s, &p, &h).extract, ["Show.rar"]);
     }
 }

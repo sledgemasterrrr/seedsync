@@ -6,7 +6,7 @@
   import PreviouslyDownloaded from "../lib/PreviouslyDownloaded.svelte";
   import ProblemCard from "../lib/ProblemCard.svelte";
   import { go, live } from "../lib/state.svelte";
-  import type { QueueView } from "../lib/types";
+  import type { ExtractView, QueueView } from "../lib/types";
 
   let search = $state("");
   let filter = $state<Filter>("all");
@@ -15,6 +15,8 @@
   const snap = $derived(live.snapshot);
   const files = $derived(snap?.files ?? []);
   const queueByName = $derived(new Map<string, QueueView>((snap?.queue ?? []).map((q) => [q.name, q])));
+  const extractByName = $derived(new Map<string, ExtractView>((snap?.extractions ?? []).map((x) => [x.name, x])));
+  const deleting = $derived(new Set(snap?.deleting ?? []));
 
   const counts = $derived.by(() => {
     const c: Record<Filter, number> = { all: 0, active: 0, seedbox: 0, done: 0, local: 0 };
@@ -111,7 +113,12 @@
         <div class="empty">No files match.</div>
       {:else}
         {#each shown as file (file.name)}
-          <FileRow {file} queue={queueByName.get(file.name)} remoteKnown={snap.last_remote_scan_at != null} />
+          <FileRow
+            {file}
+            queue={queueByName.get(file.name)}
+            extraction={extractByName.get(file.name)}
+            deleting={deleting.has(file.name)}
+            remoteKnown={snap.last_remote_scan_at != null} />
         {/each}
       {/if}
     </div>

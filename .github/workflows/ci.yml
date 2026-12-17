@@ -51,17 +51,21 @@ jobs:
       - run: cargo run --locked -- --version
 
   integration:
-    name: Integration tests (real SSH server, lftp, fault injection)
+    name: Integration tests (real SSH server, lftp, 7-Zip, fault injection)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install lftp and the OpenSSH client
+      - name: Install lftp, the OpenSSH client, 7-Zip and rar
+        # 7zip-rar and rar (used to build RAR test archives) are in multiverse.
         run: |
+          sudo add-apt-repository -y -n universe
+          sudo add-apt-repository -y -n multiverse
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lftp openssh-client
+          sudo apt-get install -y --no-install-recommends lftp openssh-client 7zip 7zip-rar rar
           lftp --version | head -n 1
+          7z i | sed -n 1p
       - name: Mount a 10 MB disk for the disk-full test
         run: |
           sudo mkdir -p /mnt/seedsync-small
@@ -75,10 +79,12 @@ jobs:
       - name: Run all tests against it
         env:
           SEEDSYNC_REQUIRE_SSH_TESTS: "1"
+          SEEDSYNC_REQUIRE_EXTRACT_TESTS: "1"
         run: cargo test --workspace --locked
       - name: Run them twice more to catch flaky behaviour
         env:
           SEEDSYNC_REQUIRE_SSH_TESTS: "1"
+          SEEDSYNC_REQUIRE_EXTRACT_TESTS: "1"
         run: |
           cargo test --workspace --locked -- --test-threads=4
           cargo test --workspace --locked -- --test-threads=1

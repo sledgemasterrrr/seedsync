@@ -6,19 +6,36 @@
   import { bytes, duration, percent, speed } from "./format";
   import Icon from "./Icon.svelte";
   import { attempt } from "./state.svelte";
-  import type { FileCommand, ModelFile, QueueView } from "./types";
+  import type { ExtractView, FileCommand, ModelFile, QueueView } from "./types";
 
   let {
     file,
     depth = 0,
     queue,
+    extraction,
+    deleting = false,
     remoteKnown = true,
-  }: { file: ModelFile; depth?: number; queue?: QueueView | undefined; remoteKnown?: boolean } = $props();
+  }: {
+    file: ModelFile;
+    depth?: number;
+    queue?: QueueView | undefined;
+    extraction?: ExtractView | undefined;
+    deleting?: boolean;
+    remoteKnown?: boolean;
+  } = $props();
 
   let open = $state(false);
   let busy = $state(false);
 
-  const label = $derived(stateLabel(file, remoteKnown));
+  const label = $derived(
+    deleting
+      ? { text: "Deleting…", tone: "warn" }
+      : file.state === "extracting" && extraction && !extraction.running
+        ? { text: "Waiting to extract", tone: "info" }
+        : stateLabel(file, remoteKnown),
+  );
+  const extractingNow = $derived(file.state === "extracting" && extraction?.running === true);
+  const extractError = $derived(extraction?.error && file.state !== "extracting" ? extraction.error : null);
   const total = $derived(file.remote_size ?? file.local_size);
   const done = $derived(file.state === "downloading" ? (file.transferred_size ?? file.local_size) : file.local_size);
   const pct = $derived(percent(done, file.remote_size));
@@ -56,7 +73,7 @@
       [
         { command: "queue", label: downloadLabel, icon: "download", primary: true },
         { command: "stop", label: "Stop", icon: "stop", primary: false },
-        { command: "extract", label: "Extract", icon: "archive", primary: false },
+        { command: "extract", label: extractError ? "Try extracting again" : "Extract", icon: "archive", primary: false },
       ] as const
     ).filter(
       (a) =>
@@ -109,7 +126,22 @@
   </div>
 
   <div class="progress">
-    {#if showBar}
+    {#if extractingNow}
+      <div
+        class="bar"
+        role="progressbar"
+        aria-label="Extracting"
+        aria-valuenow={extraction?.percent ?? 0}
+        aria-valuemin="0"
+        aria-valuemax="100"
+      >
+        <span style:width="{extraction?.percent ?? 0}%" class="moving extract"></span>
+      </div>
+      <div class="sizes">
+        <span>Extracting{extraction?.percent != null ? ` · ${extraction.percent}%` : "…"}</span>
+        <span>{bytes(total)}</span>
+      </div>
+    {:else if showBar}
       <div class="bar" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin="0" aria-valuemax="100">
         <span style:width="{pct}%" class:moving={file.state === "downloading"}></span>
       </div>
@@ -127,7 +159,7 @@
   <div class="actions">
     {#if depth === 0}
       {#each mainActions as a (a.command)}
-        <button class="small" class:primary={a.primary} disabled={busy} onclick={() => run(a.command)}>
+        <button class="small" class:primary={a.primary} disabled={busy || deleting} onclick={() => run(a.command)}>
           <Icon name={a.icon} size={14} />{a.label}
         </button>
       {/each}
@@ -138,7 +170,7 @@
             aria-label="More actions for {file.name}"
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            disabled={busy}
+            disabled={busy || deleting}
             onclick={() => (menuOpen = !menuOpen)}>⋯</button
           >
           {#if menuOpen}
@@ -161,6 +193,13 @@
       {/if}
     {/if}
   </div>
+
+  {#if extractError}
+    <div class="retry error">
+      <Icon name="alert" size={13} />
+      Couldn't extract: {extractError}. Fix it and press "Try extracting again".
+    </div>
+  {/if}
 
   {#if queue && !queue.running && (queue.last_error || queue.attempts > 0)}
     <div class="retry">
@@ -308,6 +347,12 @@
   }
   .menu button:hover {
     background: var(--surface-2);
+  }
+  .bar span.extract {
+    background-color: var(--info);
+  }
+  .retry.error {
+    color: var(--bad);
   }
   .retry {
     grid-column: 1 / -1;

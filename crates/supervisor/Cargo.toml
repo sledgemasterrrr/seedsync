@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 rand = "0.10.5"
 seedsync-core.workspace = true
+seedsync-extract.workspace = true
 seedsync-store.workspace = true
 seedsync-remote.workspace = true
 seedsync-transfer.workspace = true

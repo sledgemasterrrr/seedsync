@@ -4,11 +4,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use seedsync_core::{AutoQueuePattern, Command, FileState, ScannedFile, Settings};
+use seedsync_extract::ExtractError;
 use seedsync_remote::RemoteError;
 use seedsync_store::Store;
 use seedsync_supervisor::{
-    Backend, BackendFactory, FixAction, ProblemId, RemoteLister, RemoteState, Snapshot,
-    SupervisorConfig, SupervisorHandle, spawn,
+    Backend, BackendFactory, FixAction, ProblemId, ProgressFn, RemoteLister, RemoteState, Snapshot,
+    SupervisorConfig, SupervisorHandle, Unpacker, spawn,
 };
 use seedsync_transfer::{
     Engine, StopHandle, Transfer, TransferError, TransferErrorKind as K, TransferJob,
@@ -32,6 +33,16 @@ enum Plan {
     Hang,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Unpack {
+    /// Report progress, write `<name>.unpacked` next to it and finish.
+    Succeed,
+    /// Fail at once with this error.
+    Fail(fn() -> ExtractError),
+    /// Wait until stopped.
+    Hang,
+}
+
 #[derive(Debug, Default)]
 struct World {
     remote: Vec<ScannedFile>,
@@ -42,6 +53,11 @@ struct World {
     running_now: usize,
     max_running: usize,
     forgot_key: bool,
+    unpack_plans: HashMap<String, VecDeque<Unpack>>,
+    unpacked: Vec<String>,
+    unpacking_now: usize,
+    max_unpacking: usize,
+    deleted_remote: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +79,15 @@ impl Fake {
     fn started(&self, name: &str) -> usize {
         self.with(|w| w.started.iter().filter(|n| *n == name).count())
     }
+    fn plan_unpack(&self, name: &str, plans: &[Unpack]) {
+        self.with(|w| {
+            w.unpack_plans
+                .insert(name.into(), plans.iter().cloned().collect())
+        });
+    }
+    fn unpacked(&self, name: &str) -> usize {
+        self.with(|w| w.unpacked.iter().filter(|n| *n == name).count())
+    }
 }
 
 #[derive(Debug)]
@@ -82,6 +107,58 @@ impl RemoteLister for FakeLister {
         Some("SHA256:fake".into())
     }
     async fn disconnect(&mut self) {}
+    async fn delete(&mut self, name: &str) -> Result<(), RemoteError> {
+        self.0.with(|w| {
+            w.deleted_remote.push(name.to_owned());
+            w.remote.retain(|f| f.name != name);
+        });
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct FakeUnpacker(Fake);
+
+impl Unpacker for FakeUnpacker {
+    async fn unpack(
+        &self,
+        _local_root: PathBuf,
+        name: String,
+        out_base: PathBuf,
+        mut progress: ProgressFn,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<(), ExtractError> {
+        let plan = self.0.with(|w| {
+            w.unpacked.push(name.clone());
+            w.unpacking_now += 1;
+            w.max_unpacking = w.max_unpacking.max(w.unpacking_now);
+            w.unpack_plans
+                .get_mut(&name)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(Unpack::Succeed)
+        });
+        let result = match plan {
+            Unpack::Succeed => {
+                progress(50);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                progress(100);
+                std::fs::write(out_base.join(format!("{name}.unpacked")), b"x").unwrap();
+                Ok(())
+            }
+            Unpack::Fail(make) => Err(make()),
+            Unpack::Hang => {
+                progress(10);
+                while !*stop.borrow() {
+                    if stop.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Err(ExtractError::Stopped)
+            }
+        };
+        self.0.with(|w| w.unpacking_now -= 1);
+        result
+    }
 }
 
 #[derive(Debug)]
@@ -178,6 +255,7 @@ fn write_tree(dir: &Path, f: &ScannedFile) {
 impl BackendFactory for Fake {
     type Engine = FakeEngine;
     type Lister = FakeLister;
+    type Unpacker = FakeUnpacker;
     fn build(&self, _: &Settings, _: Option<String>) -> Backend<FakeEngine, FakeLister> {
         Backend {
             engine: FakeEngine(self.clone()),
@@ -187,6 +265,9 @@ impl BackendFactory for Fake {
     fn forget_host_key(&self) -> std::io::Result<()> {
         self.with(|w| w.forgot_key = true);
         Ok(())
+    }
+    fn unpacker(&self) -> FakeUnpacker {
+        FakeUnpacker(self.clone())
     }
 }
 
@@ -838,5 +919,297 @@ async fn snapshot_serializes_for_the_web_ui() {
     let json = serde_json::to_string(&*snap).unwrap();
     assert!(json.contains("\"state\":\"connected\""), "{json}");
     assert!(!json.contains("pw"), "no secrets in the snapshot");
+    h.shutdown().await;
+}
+
+// ---------- extraction and delete ----------
+
+fn no_auto_extract(env: &Env) {
+    let mut s = settings(&env.local);
+    s.autoqueue.auto_extract = false;
+    let (mut store, _) = Store::open(&env.config_dir).unwrap();
+    store.save_settings(&s).unwrap();
+}
+
+fn extracted_list(env: &Env) -> std::collections::BTreeSet<String> {
+    let (store, _) = Store::open(&env.config_dir).unwrap();
+    store.files(seedsync_store::FileList::Extracted).unwrap()
+}
+
+#[tokio::test]
+async fn manual_extract_is_remembered_across_restarts() {
+    let env = Env::new();
+    no_auto_extract(&env);
+    env.fake.set_remote(vec![file("a.rar", 5)]);
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "a.rar") == Some(FileState::Downloaded)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(env.fake.unpacked("a.rar"), 0, "auto-extract is off");
+
+    h.command("a.rar", Command::Extract).await.unwrap();
+    let snap = wait_for(&h, "extracted", |s| {
+        state(s, "a.rar") == Some(FileState::Extracted)
+    })
+    .await;
+    assert!(snap.notices.iter().any(|n| n.text == "Extracted 'a.rar'"));
+    assert!(snap.extractions.is_empty(), "{:?}", snap.extractions);
+    assert!(env.local.join("a.rar.unpacked").exists());
+    h.shutdown().await;
+    assert!(extracted_list(&env).contains("a.rar"));
+
+    let h = env.start();
+    wait_for(&h, "still extracted after a restart", |s| {
+        state(s, "a.rar") == Some(FileState::Extracted)
+    })
+    .await;
+    h.shutdown().await;
+    assert_eq!(env.fake.unpacked("a.rar"), 1);
+}
+
+#[tokio::test]
+async fn archives_are_extracted_after_download_once() {
+    let env = Env::new();
+    env.fake
+        .set_remote(vec![file("b.zip", 5), file("movie.mkv", 5)]);
+    let h = env.start();
+    wait_for(&h, "extracted", |s| {
+        state(s, "b.zip") == Some(FileState::Extracted)
+            && state(s, "movie.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.fake.unpacked("b.zip"), 1);
+    assert_eq!(env.fake.unpacked("movie.mkv"), 0, "not an archive");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_extraction_waits_for_the_user() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("c.7z", 5)]);
+    env.fake.plan_unpack(
+        "c.7z",
+        &[
+            Unpack::Fail(|| ExtractError::Damaged {
+                name: "c.7z".into(),
+                detail: "Unexpected end of archive".into(),
+            }),
+            Unpack::Succeed,
+        ],
+    );
+    let h = env.start();
+    let snap = wait_for(&h, "failure shown", |s| {
+        s.extractions
+            .iter()
+            .any(|x| x.name == "c.7z" && !x.running && x.error.is_some())
+    })
+    .await;
+    assert_eq!(state(&snap, "c.7z"), Some(FileState::Downloaded));
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.starts_with("Couldn't extract 'c.7z'"))
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.fake.unpacked("c.7z"), 1, "no automatic retry loop");
+
+    h.command("c.7z", Command::Extract).await.unwrap();
+    let snap = wait_for(&h, "extracted on the second try", |s| {
+        state(s, "c.7z") == Some(FileState::Extracted)
+    })
+    .await;
+    assert!(snap.extractions.is_empty(), "error cleared");
+    assert_eq!(env.fake.unpacked("c.7z"), 2);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_7zip_shows_a_problem_and_try_again_works() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("d.zip", 5)]);
+    env.fake.plan_unpack(
+        "d.zip",
+        &[
+            Unpack::Fail(|| ExtractError::ToolMissing("7z")),
+            Unpack::Succeed,
+        ],
+    );
+    let h = env.start();
+    let snap = wait_for(&h, "problem", |s| {
+        has_problem(s, &ProblemId::ExtractorMissing)
+    })
+    .await;
+    let p = snap
+        .problems
+        .iter()
+        .find(|p| p.id == ProblemId::ExtractorMissing)
+        .unwrap();
+    assert_eq!(p.actions, [FixAction::RetryNow]);
+    assert!(!p.blocks_downloads);
+
+    // "Installed it, try again."
+    h.fix(FixAction::RetryNow).await.unwrap();
+    wait_for(&h, "extracted and problem gone", |s| {
+        state(s, "d.zip") == Some(FileState::Extracted)
+            && !has_problem(s, &ProblemId::ExtractorMissing)
+    })
+    .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn extractions_run_one_at_a_time() {
+    let env = Env::new();
+    env.fake
+        .set_remote((0..4).map(|i| file(&format!("e{i}.zip"), 3)).collect());
+    let h = env.start();
+    wait_for(&h, "all extracted", |s| {
+        s.files.iter().filter(|f| f.name.ends_with(".zip")).count() == 4
+            && s.files
+                .iter()
+                .filter(|f| f.name.ends_with(".zip"))
+                .all(|f| f.state == FileState::Extracted)
+    })
+    .await;
+    assert_eq!(env.fake.with(|w| w.max_unpacking), 1);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleting_the_local_copy_does_not_download_it_again() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a.mkv", 10)]);
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    h.command("a.mkv", Command::DeleteLocal).await.unwrap();
+    let snap = wait_for(&h, "deleted", |s| {
+        state(s, "a.mkv") == Some(FileState::Deleted) && s.deleting.is_empty()
+    })
+    .await;
+    assert!(!env.local.join("a.mkv").exists());
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.contains("Deleted 'a.mkv'")),
+        "{:?}",
+        snap.notices
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.fake.started("a.mkv"), 1, "still protected");
+    // Nothing left locally to delete.
+    assert!(h.command("a.mkv", Command::DeleteLocal).await.is_err());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleting_a_local_folder_removes_all_of_it() {
+    let env = Env::new();
+    env.fake.set_remote(vec![ScannedFile::dir(
+        "Show",
+        Some(1),
+        vec![
+            file("e1", 4),
+            ScannedFile::dir("Extras", Some(1), vec![file("x", 2)]),
+        ],
+    )]);
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "Show") == Some(FileState::Downloaded)
+    })
+    .await;
+    // A link inside must be removed, never followed.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("keep"), b"keep").unwrap();
+    std::os::unix::fs::symlink(outside.path(), env.local.join("Show/link")).unwrap();
+
+    h.command("Show", Command::DeleteLocal).await.unwrap();
+    wait_for(&h, "deleted", |s| {
+        state(s, "Show") == Some(FileState::Deleted)
+    })
+    .await;
+    assert!(!env.local.join("Show").exists());
+    assert!(outside.path().join("keep").exists());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleting_on_the_seedbox() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a.mkv", 10)]);
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    h.command("a.mkv", Command::DeleteRemote).await.unwrap();
+    let snap = wait_for(&h, "gone from the seedbox", |s| {
+        s.files
+            .iter()
+            .any(|f| f.name == "a.mkv" && !f.exists_remotely() && f.exists_locally())
+            && s.deleting.is_empty()
+    })
+    .await;
+    assert_eq!(env.fake.with(|w| w.deleted_remote.clone()), ["a.mkv"]);
+    assert!(env.local.join("a.mkv").exists(), "local copy kept");
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.contains("Deleted 'a.mkv'")),
+        "{:?}",
+        snap.notices
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_stops_a_running_extraction() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("big.rar", 5)]);
+    env.fake.plan_unpack("big.rar", &[Unpack::Hang]);
+    let h = env.start();
+    let snap = wait_for(&h, "extracting", |s| {
+        s.extractions
+            .iter()
+            .any(|x| x.name == "big.rar" && x.running && x.percent == Some(10))
+    })
+    .await;
+    assert_eq!(state(&snap, "big.rar"), Some(FileState::Extracting));
+    // A file that is being extracted can't be deleted or extracted twice.
+    assert!(h.command("big.rar", Command::DeleteLocal).await.is_err());
+    assert!(h.command("big.rar", Command::Extract).await.is_err());
+
+    tokio::time::timeout(Duration::from_secs(5), h.shutdown())
+        .await
+        .expect("shutdown waits for the extraction to stop, not forever");
+    assert_eq!(env.fake.with(|w| w.unpacking_now), 0);
+    assert!(!extracted_list(&env).contains("big.rar"));
+}
+
+#[tokio::test]
+async fn extraction_error_goes_away_with_the_file() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("f.zip", 5)]);
+    env.fake.plan_unpack(
+        "f.zip",
+        &[Unpack::Fail(|| {
+            ExtractError::PasswordProtected("f.zip".into())
+        })],
+    );
+    let h = env.start();
+    wait_for(&h, "failure shown", |s| {
+        s.extractions.iter().any(|x| x.error.is_some())
+    })
+    .await;
+    h.command("f.zip", Command::DeleteLocal).await.unwrap();
+    wait_for(&h, "error cleared", |s| {
+        state(s, "f.zip") == Some(FileState::Deleted) && s.extractions.is_empty()
+    })
+    .await;
     h.shutdown().await;
 }

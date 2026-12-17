@@ -71,6 +71,13 @@ export interface Notice {
   text: string;
 }
 
+export interface ExtractView {
+  name: string;
+  running: boolean;
+  percent: number | null;
+  error: string | null;
+}
+
 export interface Snapshot {
   files: ModelFile[];
   remote: RemoteState;
@@ -86,6 +93,8 @@ export interface Snapshot {
   previously_downloaded: PreviouslyDownloaded[];
   patterns: string[];
   notices: Notice[];
+  extractions: ExtractView[];
+  deleting: string[];
 }
 
 export interface LogLine {

@@ -1756,6 +1756,10 @@ name = "seedsync-extract"
 version = "0.1.0"
 dependencies = [
  "seedsync-core",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1789,6 +1793,7 @@ version = "0.1.0"
 dependencies = [
  "rand",
  "seedsync-core",
+ "seedsync-extract",
  "seedsync-remote",
  "seedsync-store",
  "seedsync-test-support",

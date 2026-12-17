@@ -38,8 +38,8 @@ pub struct ModelInputs<'a> {
 
 /// True if the name looks like an archive SeedSync can extract.
 pub fn is_archive_name(name: &str) -> bool {
-    const EXT: [&str; 11] = [
-        "7z", "bz2", "gz", "lz", "rar", "tar", "tgz", "tbz2", "zip", "zipx", "xz",
+    const EXT: [&str; 13] = [
+        "7z", "bz2", "gz", "lz", "rar", "tar", "tgz", "tbz", "tbz2", "txz", "zip", "zipx", "xz",
     ];
     match name.rsplit_once('.') {
         // A leading dot alone is a hidden file, not an extension.
