@@ -11,12 +11,18 @@ cargo clippy --all-targets -- -D warnings     # lint, same as CI
 cargo run -- --version                        # run the binary
 ```
 
-## Integration tests (real SSH server)
+## Integration tests (real SSH server and lftp)
 
-The tests in `crates/remote/tests` talk to a real OpenSSH server in Docker
-and inject network faults through a small proxy: cut links, a seedbox that
-refuses connections for a while, and added latency. Without a server they
-are skipped.
+The tests in `crates/remote/tests` and `crates/transfer/tests` talk to a real
+OpenSSH server in Docker and inject network faults through a small proxy
+(`crates/test-support`): cut links, a seedbox that refuses connections for a
+while, and added latency. The transfer tests run real lftp downloads and
+check every file byte for byte with SHA-256. Without a server they are
+skipped.
+
+They need `lftp` (4.9 or newer), `ssh` and `ssh-keygen` installed. The
+disk-full test also needs a small file system; point
+`SEEDSYNC_TEST_SMALL_DISK` at a folder on one (CI mounts a 10 MB tmpfs).
 
 ```sh
 eval "$(tests/e2e/ssh-test-server.sh start)"
@@ -31,7 +37,7 @@ tests/e2e/ssh-test-server.sh stop
 | Format | Unformatted code |
 | Lint | Clippy warnings, `unwrap`/`expect` outside tests |
 | Unit tests on x86_64 and arm64 | Logic errors on both CPU types |
-| Integration tests | Real SSH logins, scans, reconnects, outages, slow links; run three times |
+| Integration tests | Real SSH logins, scans and lftp downloads checked by SHA-256; stop and resume, cut links, outages, slow links, wrong password, changed host key, full disk; run three times |
 | Dependency audit | Known vulnerabilities, unmaintained crates, license problems, unknown sources |
 | Docs | Broken doc links |
 | Release build | Optimised build works and starts |
