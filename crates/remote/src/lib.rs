@@ -15,4 +15,4 @@ pub mod ssh;
 pub use error::{ErrorClass, RemoteError};
 pub use local_scan::{LocalScan, LocalScanner};
 pub use remote_scan::{ListMode, RemoteScan, RemoteScanner};
-pub use ssh::{Auth, ExecOutput, SshClient, SshTarget};
+pub use ssh::{Auth, DEFAULT_WINDOW, ExecOutput, SftpStream, SshClient, SshTarget};

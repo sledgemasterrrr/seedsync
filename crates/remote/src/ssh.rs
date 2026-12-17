@@ -15,6 +15,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+/// The SSH channel window russh and OpenSSH use by default (2 MiB).
+pub const DEFAULT_WINDOW: u32 = 2 * 1024 * 1024;
+
+/// A byte stream to an SFTP server running on the seedbox.
+pub type SftpStream = russh::ChannelStream<client::Msg>;
+
 /// How to log in.
 #[derive(Debug, Clone)]
 pub enum Auth {
@@ -68,6 +74,10 @@ pub struct SshTarget {
     pub keepalive_max: usize,
     /// Largest command output kept in memory.
     pub max_output: usize,
+    /// How much data the seedbox may send ahead before waiting for us (the
+    /// SSH channel window). Bigger keeps a fast, far-away link busy; the
+    /// native SFTP engine raises it.
+    pub window_size: u32,
 }
 
 impl SshTarget {
@@ -83,6 +93,7 @@ impl SshTarget {
             keepalive_interval: Duration::from_secs(15),
             keepalive_max: 3,
             max_output: 256 * 1024 * 1024,
+            window_size: DEFAULT_WINDOW,
         }
     }
 
@@ -243,6 +254,31 @@ impl SshClient {
         result
     }
 
+    /// Opens an SFTP session on this connection, connecting first if needed.
+    /// Each call opens a new channel; several can share one connection.
+    pub async fn open_sftp(&mut self) -> Result<SftpStream, RemoteError> {
+        if !self.is_connected() {
+            self.connect().await?;
+        }
+        let Some(handle) = self.handle.as_ref() else {
+            return Err(RemoteError::Ssh(russh::Error::Disconnect));
+        };
+        let after = self.target.connect_timeout;
+        let result = match tokio::time::timeout(after, open_subsystem(handle, "sftp")).await {
+            Ok(r) => r,
+            Err(_) => Err(RemoteError::CommandTimeout {
+                command: "sftp".into(),
+                after,
+            }),
+        };
+        if let Err(e) = &result
+            && e.is_temporary()
+        {
+            self.drop_connection().await;
+        }
+        result
+    }
+
     /// Closes the connection, if any.
     pub async fn close(&mut self) {
         if let Some(h) = self.handle.take() {
@@ -286,6 +322,7 @@ async fn connect_and_login(
         keepalive_interval: Some(t.keepalive_interval),
         keepalive_max: t.keepalive_max,
         nodelay: true,
+        window_size: t.window_size,
         ..client::Config::default()
     });
     let stream = tokio::net::TcpStream::connect((t.host.as_str(), t.port))
@@ -423,6 +460,33 @@ async fn login_keys(
         return Err(RemoteError::NoKey(detail));
     }
     Ok(false)
+}
+
+async fn open_subsystem(handle: &Handle<Handler>, name: &str) -> Result<SftpStream, RemoteError> {
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(RemoteError::Ssh)?;
+    channel
+        .request_subsystem(true, name)
+        .await
+        .map_err(RemoteError::Ssh)?;
+    // Wait for the server's answer, so "no SFTP on this server" is a clear
+    // error instead of a hang later.
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Success) => return Ok(channel.into_stream()),
+            Some(ChannelMsg::Failure) => {
+                return Err(RemoteError::CommandFailed {
+                    command: name.to_owned(),
+                    exit: None,
+                    stderr: format!("the seedbox refused to start {name}"),
+                });
+            }
+            Some(_) => {}
+            None => return Err(RemoteError::Ssh(russh::Error::Disconnect)),
+        }
+    }
 }
 
 async fn run_command(

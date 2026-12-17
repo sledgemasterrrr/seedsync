@@ -145,6 +145,7 @@ pub struct FaultProxy {
     pub port: u16,
     refuse: Arc<AtomicBool>,
     latency_ms: Arc<std::sync::atomic::AtomicU64>,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
     conns: Arc<Mutex<Vec<JoinHandle<()>>>>,
     accept: JoinHandle<()>,
 }
@@ -156,9 +157,15 @@ impl FaultProxy {
         let port = listener.local_addr().unwrap().port();
         let refuse = Arc::new(AtomicBool::new(false));
         let latency_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let conns: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
         let accept = {
-            let (refuse, latency_ms, conns) = (refuse.clone(), latency_ms.clone(), conns.clone());
+            let (refuse, latency_ms, delay_ms, conns) = (
+                refuse.clone(),
+                latency_ms.clone(),
+                delay_ms.clone(),
+                conns.clone(),
+            );
             tokio::spawn(async move {
                 loop {
                     let Ok((inbound, _)) = listener.accept().await else {
@@ -170,6 +177,7 @@ impl FaultProxy {
                     }
                     let up = upstream.clone();
                     let lat = latency_ms.clone();
+                    let delay = delay_ms.load(Ordering::SeqCst);
                     let task = tokio::spawn(async move {
                         let Ok(outbound) = TcpStream::connect(up).await else {
                             return;
@@ -178,7 +186,11 @@ impl FaultProxy {
                         let (ro, wo) = outbound.into_split();
                         // Both directions run inside this task, so aborting
                         // it closes both sockets.
-                        tokio::join!(pipe(ri, wo, lat.clone()), pipe(ro, wi, lat));
+                        if delay > 0 {
+                            tokio::join!(delay_line(ri, wo, delay), delay_line(ro, wi, delay));
+                        } else {
+                            tokio::join!(pipe(ri, wo, lat.clone()), pipe(ro, wi, lat));
+                        }
                     });
                     conns.lock().await.push(task);
                 }
@@ -188,6 +200,7 @@ impl FaultProxy {
             port,
             refuse,
             latency_ms,
+            delay_ms,
             conns,
             accept,
         }
@@ -196,6 +209,13 @@ impl FaultProxy {
     /// Adds this much delay to every chunk, both ways.
     pub fn set_latency(&self, ms: u64) {
         self.latency_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Makes new connections behave like a far-away link: every byte
+    /// arrives `ms` later, each way, with no cap on speed (unlike
+    /// [`FaultProxy::set_latency`], which slows every chunk down).
+    pub fn set_delay(&self, ms: u64) {
+        self.delay_ms.store(ms, Ordering::SeqCst);
     }
 
     /// Cuts every open connection, like a dropped link.
@@ -247,4 +267,36 @@ async fn pipe(
             return;
         }
     }
+}
+
+/// Forwards bytes, each chunk released `ms` after it was read, while
+/// reading goes on: pure delay, no throughput cap.
+async fn delay_line(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    ms: u64,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(4096);
+    let reader = async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = match from.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            let due = tokio::time::Instant::now() + Duration::from_millis(ms);
+            if tx.send((due, buf[..n].to_vec())).await.is_err() {
+                return;
+            }
+        }
+    };
+    let writer = async move {
+        while let Some((due, data)) = rx.recv().await {
+            tokio::time::sleep_until(due).await;
+            if to.write_all(&data).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::join!(reader, writer);
 }

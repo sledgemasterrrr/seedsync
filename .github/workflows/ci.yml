@@ -149,6 +149,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
       - run: ./target/release/seedsync --version
+      - run: ./target/release/seedsync benchmark --help
       - name: Serves the embedded UI
         run: |
           cfg=$(mktemp -d)

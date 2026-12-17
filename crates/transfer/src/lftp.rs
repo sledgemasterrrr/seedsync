@@ -467,11 +467,20 @@ fn error_message(output: &str, status: ExitStatus) -> String {
 }
 
 /// Refuses jobs lftp can't express safely, before anything starts.
+/// Refuses a name that isn't one plain file or folder name.
+pub(crate) fn validate_name(name: &str) -> Result<(), TransferError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        return Err(TransferError::new(
+            TransferErrorKind::RemoteMissing,
+            format!("'{}' is not a valid file name", name.escape_debug()),
+        ));
+    }
+    Ok(())
+}
+
 fn validate(config: &LftpConfig, job: &TransferJob) -> Result<(), TransferError> {
     let bad = |what: &str| TransferError::new(TransferErrorKind::RemoteMissing, what.to_owned());
-    if job.name.is_empty() || job.name == "." || job.name == ".." || job.name.contains('/') {
-        return Err(bad(&format!("'{}' is not a valid file name", job.name)));
-    }
+    validate_name(&job.name)?;
     if has_line_break(&job.name) || has_line_break(&job.remote_dir) {
         // lftp's command line can't carry a line break, even quoted.
         return Err(bad(&format!(
@@ -523,7 +532,7 @@ fn has_line_break(s: &str) -> bool {
     s.contains(['\n', '\r', '\0'])
 }
 
-async fn check_free_space(job: &TransferJob) -> Result<(), TransferError> {
+pub(crate) async fn check_free_space(job: &TransferJob) -> Result<(), TransferError> {
     let Some(size) = job.expected_size else {
         return Ok(());
     };

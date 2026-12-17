@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use seedsync_core::{AutoQueuePattern, Command, FileState, ScannedFile, Settings};
+use seedsync_core::{AutoQueuePattern, Command, FileState, ScannedFile, Settings, TransferEngine};
 use seedsync_extract::ExtractError;
 use seedsync_remote::RemoteError;
 use seedsync_store::Store;
@@ -58,6 +58,7 @@ struct World {
     unpacking_now: usize,
     max_unpacking: usize,
     deleted_remote: Vec<String>,
+    engines_used: Vec<TransferEngine>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,7 +163,7 @@ impl Unpacker for FakeUnpacker {
 }
 
 #[derive(Debug)]
-struct FakeEngine(Fake);
+struct FakeEngine(Fake, TransferEngine);
 
 #[derive(Debug)]
 struct FakeTransfer {
@@ -178,6 +179,7 @@ impl Engine for FakeEngine {
     async fn start(&self, job: &TransferJob) -> Result<FakeTransfer, TransferError> {
         let plan = self.0.with(|w| {
             w.started.push(job.name.clone());
+            w.engines_used.push(self.1);
             w.running_now += 1;
             w.max_running = w.max_running.max(w.running_now);
             w.plans
@@ -256,9 +258,9 @@ impl BackendFactory for Fake {
     type Engine = FakeEngine;
     type Lister = FakeLister;
     type Unpacker = FakeUnpacker;
-    fn build(&self, _: &Settings, _: Option<String>) -> Backend<FakeEngine, FakeLister> {
+    fn build(&self, settings: &Settings, _: Option<String>) -> Backend<FakeEngine, FakeLister> {
         Backend {
-            engine: FakeEngine(self.clone()),
+            engine: FakeEngine(self.clone(), settings.lftp.transfer_engine),
             lister: FakeLister(self.clone()),
         }
     }
@@ -788,6 +790,31 @@ async fn user_stop_and_queue_commands() {
     .await;
     assert!(h.command("nope", Command::Queue).await.is_err());
     assert!(h.command("a", Command::Stop).await.is_err());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn switching_the_engine_applies_to_the_next_download() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 5)]);
+    let h = env.start();
+    wait_for(&h, "a downloaded", |s| {
+        state(s, "a") == Some(FileState::Downloaded)
+    })
+    .await;
+
+    let mut s = settings(&env.local);
+    s.lftp.transfer_engine = TransferEngine::Native;
+    h.update_settings(s).await.unwrap();
+    env.fake.set_remote(vec![file("a", 5), file("b", 5)]);
+    wait_for(&h, "b downloaded", |s| {
+        state(s, "b") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(
+        env.fake.with(|w| w.engines_used.clone()),
+        [TransferEngine::Lftp, TransferEngine::Native]
+    );
     h.shutdown().await;
 }
 

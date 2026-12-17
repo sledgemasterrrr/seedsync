@@ -18,7 +18,7 @@ pub use file::{Command, CommandError, FileState, ModelError, ModelFile};
 pub use model::{ActiveTransfer, ModelInputs, build_model, is_archive_name};
 pub use pattern::{AutoQueuePattern, PatternError};
 pub use scan::{FlatEntry, ScannedFile, build_tree};
-pub use settings::{Secret, SettingError, Settings};
+pub use settings::{Secret, SettingError, Settings, TransferEngine};
 
 /// The version of this SeedSync build, taken from the workspace `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

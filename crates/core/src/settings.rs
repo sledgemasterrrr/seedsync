@@ -139,6 +139,34 @@ impl SettingValue for NonZeroU16 {
     }
 }
 
+/// Which program moves the bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferEngine {
+    /// lftp, as in SeedSync v0.8.6.
+    #[default]
+    Lftp,
+    /// SeedSync's own SFTP downloader.
+    Native,
+}
+
+impl SettingValue for TransferEngine {
+    fn parse(text: &str) -> Result<Self, &'static str> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "lftp" => Ok(Self::Lftp),
+            "native" => Ok(Self::Native),
+            _ => Err("must be lftp or native"),
+        }
+    }
+    fn format(&self) -> String {
+        match self {
+            Self::Lftp => "lftp",
+            Self::Native => "native",
+        }
+        .to_owned()
+    }
+}
+
 const fn nz32(n: u32) -> NonZeroU32 {
     match NonZeroU32::new(n) {
         Some(v) => v,
@@ -252,6 +280,9 @@ section! {
         num_max_total_connections: u32 = 16,
         /// Download to a temporary name and rename when done.
         use_temp_file: bool = false,
+        /// Which downloader to use. New in the Rust version; lftp unless
+        /// changed.
+        transfer_engine: TransferEngine = TransferEngine::Lftp,
     }
 }
 
@@ -435,7 +466,17 @@ mod tests {
             s.set(section, key, &value).unwrap();
         }
         assert_eq!(s, Settings::default());
-        assert_eq!(Settings::default().entries().len(), 2 + 14 + 5 + 1 + 3);
+        assert_eq!(Settings::default().entries().len(), 2 + 15 + 5 + 1 + 3);
+    }
+
+    #[test]
+    fn transfer_engine_reads_and_writes_as_words() {
+        let mut s = Settings::default();
+        assert_eq!(s.get("Lftp", "transfer_engine").unwrap(), "lftp");
+        s.set("Lftp", "transfer_engine", " Native ").unwrap();
+        assert_eq!(s.lftp.transfer_engine, TransferEngine::Native);
+        assert_eq!(s.get("Lftp", "transfer_engine").unwrap(), "native");
+        assert!(s.set("Lftp", "transfer_engine", "ftp").is_err());
     }
 
     #[test]

@@ -125,6 +125,13 @@
                   <span class="track"></span>
                   <span class="label">{f.label}</span>
                 </label>
+              {:else if f.kind === "select"}
+                <label for={k} class="label">{f.label}</label>
+                <select id={k} bind:value={values[k]}>
+                  {#each f.options ?? [] as o (o.value)}
+                    <option value={o.value}>{o.label}</option>
+                  {/each}
+                </select>
               {:else}
                 <label for={k} class="label">{f.label}</label>
                 <input
@@ -230,7 +237,8 @@
     color: var(--bad);
   }
   .field.missing input,
-  .field.invalid input {
+  .field.invalid input,
+  .field.invalid select {
     border-color: var(--bad);
   }
   .field.missing .label::after {

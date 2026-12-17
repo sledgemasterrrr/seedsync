@@ -265,3 +265,25 @@ async fn extracts_after_download_and_deletes_on_both_sides() {
     assert!(!e.local.join("Pack").exists());
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn native_engine_syncs_through_the_whole_app() {
+    let Some(s) = server() else { return };
+    let e = env(&s).await;
+    let mut settings = e.settings(&s, &s.host, s.port);
+    settings.lftp.transfer_engine = seedsync_core::TransferEngine::Native;
+    let h = e.start(&settings);
+    let snap = wait_for(&h, "everything downloaded", 120, all_done).await;
+    assert!(snap.problems.is_empty(), "{:?}", snap.problems);
+    e.assert_same(&s, "big.bin").await;
+    e.assert_same(&s, "Show S01").await;
+    h.shutdown().await;
+    // The native engine checked the same host key the scan pinned.
+    let (store, _) = Store::open(&e.config_dir).unwrap();
+    assert!(
+        store
+            .value(seedsync_supervisor::HOST_KEY)
+            .unwrap()
+            .is_some()
+    );
+}
