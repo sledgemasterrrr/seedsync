@@ -1,7 +1,18 @@
+# Rust
+/target
+
+# Editors
 .idea
+.vscode
+
+# UI
+node_modules
+/ui/dist
+
+# Legacy app
 *.pyc
-/build
+/legacy/build
 .venv
 package-lock.json
-src/python/build
-src/python/site
+/legacy/src/python/build
+/legacy/src/python/site

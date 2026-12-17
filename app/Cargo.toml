@@ -1,0 +1,21 @@
+[package]
+name = "seedsync"
+description = "SeedSync: fast, self-healing sync from your seedbox."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+seedsync-core.workspace = true
+seedsync-web.workspace = true
+seedsync-supervisor.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "seedsync"
+path = "src/main.rs"
