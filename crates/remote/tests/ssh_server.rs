@@ -1,129 +1,16 @@
 //! Integration tests against a real OpenSSH server.
 //!
-//! They need a server to talk to, set through environment variables:
-//!
-//! - `SEEDSYNC_TEST_SSH_HOST`, `SEEDSYNC_TEST_SSH_PORT`
-//! - `SEEDSYNC_TEST_SSH_USER`, `SEEDSYNC_TEST_SSH_PASSWORD`
-//!
-//! CI starts `linuxserver/openssh-server` in Docker for this. Without the
-//! variables the tests are skipped, unless `SEEDSYNC_REQUIRE_SSH_TESTS=1`
-//! (set in CI) makes a missing server a failure.
-//!
-//! Network faults are injected with a small TCP proxy between the client and
-//! the server that can add latency, cut every connection, or refuse new ones
-//! for a while (a seedbox reboot).
+//! The server settings and the fault-injecting proxy come from
+//! `seedsync-test-support`; see its docs for the environment variables.
 
 // Test helpers outside `#[test]` functions: panicking on failure is the point.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use seedsync_core::{Backoff, ScannedFile, Secret};
-use seedsync_remote::{
-    Auth, ErrorClass, ListMode, RemoteError, RemoteScanner, SshClient, SshTarget,
-};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use seedsync_remote::{Auth, ErrorClass, ListMode, RemoteError, RemoteScanner, SshClient};
+use seedsync_test_support::{FaultProxy, RemoteDir, T, server, sh};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
-
-const T: Duration = Duration::from_secs(30);
-
-struct Server {
-    host: String,
-    port: u16,
-    user: String,
-    password: String,
-}
-
-fn server() -> Option<Server> {
-    let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    match (
-        get("SEEDSYNC_TEST_SSH_HOST"),
-        get("SEEDSYNC_TEST_SSH_PORT"),
-        get("SEEDSYNC_TEST_SSH_USER"),
-        get("SEEDSYNC_TEST_SSH_PASSWORD"),
-    ) {
-        (Some(host), Some(port), Some(user), Some(password)) => Some(Server {
-            host,
-            port: port.parse().expect("SEEDSYNC_TEST_SSH_PORT must be a port"),
-            user,
-            password,
-        }),
-        _ => {
-            assert!(
-                get("SEEDSYNC_REQUIRE_SSH_TESTS").is_none(),
-                "SEEDSYNC_REQUIRE_SSH_TESTS is set but the SSH test server variables are missing"
-            );
-            eprintln!("skipping: no SSH test server configured");
-            None
-        }
-    }
-}
-
-impl Server {
-    fn target(&self) -> SshTarget {
-        self.target_via(&self.host.clone(), self.port)
-    }
-    fn target_via(&self, host: &str, port: u16) -> SshTarget {
-        let mut t = SshTarget::new(
-            host,
-            port,
-            &self.user,
-            Auth::Password(Secret::new(&self.password)),
-        );
-        t.connect_timeout = Duration::from_secs(10);
-        t
-    }
-}
-
-/// A unique scratch folder on the server, removed on drop (best effort).
-struct RemoteDir {
-    path: String,
-    target: SshTarget,
-}
-
-impl RemoteDir {
-    async fn new(client: &mut SshClient) -> Self {
-        let out = client
-            .exec("mktemp -d \"$HOME/seedsync-test.XXXXXXXX\"", T)
-            .await
-            .unwrap();
-        assert!(out.success(), "{}", out.stderr_text());
-        let path = String::from_utf8(out.stdout).unwrap().trim().to_owned();
-        Self {
-            path,
-            target: client.target().clone(),
-        }
-    }
-}
-
-impl Drop for RemoteDir {
-    fn drop(&mut self) {
-        let path = self.path.clone();
-        let target = self.target.clone();
-        let _ = std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async move {
-                let mut c = SshClient::new(target);
-                let _ = c
-                    .exec(
-                        &format!("rm -rf {}", seedsync_remote::ssh::shell_quote(&path)),
-                        T,
-                    )
-                    .await;
-                c.close().await;
-            });
-        })
-        .join();
-    }
-}
-
-async fn sh(client: &mut SshClient, cmd: &str) {
-    let out = client.exec(cmd, T).await.unwrap();
-    assert!(out.success(), "{cmd}: {}", out.stderr_text());
-}
+use tokio::net::TcpListener;
 
 /// Creates a tree with awkward names, a partial-download status file and a
 /// folder symlink loop.
@@ -293,103 +180,6 @@ async fn command_timeout_then_recovers() {
     assert_eq!(c.connect_count(), 2, "a timed-out link is replaced");
 }
 
-// ---------- fault injection ----------
-
-/// A TCP proxy that can add latency, cut all connections, or refuse new ones.
-struct FaultProxy {
-    port: u16,
-    refuse: Arc<AtomicBool>,
-    latency_ms: Arc<std::sync::atomic::AtomicU64>,
-    conns: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    accept: JoinHandle<()>,
-}
-
-impl FaultProxy {
-    async fn start(upstream: (String, u16)) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let refuse = Arc::new(AtomicBool::new(false));
-        let latency_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let conns: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
-        let accept = {
-            let (refuse, latency_ms, conns) = (refuse.clone(), latency_ms.clone(), conns.clone());
-            tokio::spawn(async move {
-                loop {
-                    let Ok((inbound, _)) = listener.accept().await else {
-                        return;
-                    };
-                    if refuse.load(Ordering::SeqCst) {
-                        drop(inbound);
-                        continue;
-                    }
-                    let up = upstream.clone();
-                    let lat = latency_ms.clone();
-                    let task = tokio::spawn(async move {
-                        let Ok(outbound) = TcpStream::connect(up).await else {
-                            return;
-                        };
-                        let (ri, wi) = inbound.into_split();
-                        let (ro, wo) = outbound.into_split();
-                        // Both directions run inside this task, so aborting
-                        // it closes both sockets.
-                        tokio::join!(pipe(ri, wo, lat.clone()), pipe(ro, wi, lat));
-                    });
-                    conns.lock().await.push(task);
-                }
-            })
-        };
-        Self {
-            port,
-            refuse,
-            latency_ms,
-            conns,
-            accept,
-        }
-    }
-
-    fn set_latency(&self, ms: u64) {
-        self.latency_ms.store(ms, Ordering::SeqCst);
-    }
-
-    /// Cuts every open connection, like a dropped link.
-    async fn cut_all(&self) {
-        for task in self.conns.lock().await.drain(..) {
-            task.abort();
-        }
-    }
-
-    fn set_refusing(&self, on: bool) {
-        self.refuse.store(on, Ordering::SeqCst);
-    }
-}
-
-impl Drop for FaultProxy {
-    fn drop(&mut self) {
-        self.accept.abort();
-    }
-}
-
-async fn pipe(
-    mut from: tokio::net::tcp::OwnedReadHalf,
-    mut to: tokio::net::tcp::OwnedWriteHalf,
-    latency_ms: Arc<std::sync::atomic::AtomicU64>,
-) {
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = match from.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => n,
-        };
-        let ms = latency_ms.load(Ordering::SeqCst);
-        if ms > 0 {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-        }
-        if to.write_all(&buf[..n]).await.is_err() {
-            return;
-        }
-    }
-}
-
 #[tokio::test]
 async fn reconnects_after_the_link_is_cut() {
     let Some(s) = server() else { return };
@@ -424,18 +214,11 @@ async fn scan_survives_a_seedbox_outage() {
     // The seedbox "reboots": every link drops and new ones are refused for
     // a few seconds.
     proxy.cut_all().await;
-    proxy.set_refusing(true);
+    let restore = proxy.refuse_for(Duration::from_secs(3));
     let fast = Backoff {
         initial: Duration::from_millis(300),
         max: Duration::from_secs(1),
         ..Backoff::default()
-    };
-    let restore = {
-        let refuse = proxy.refuse.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            refuse.store(false, Ordering::SeqCst);
-        })
     };
     let scan = scanner.scan_with_retry(fast, 30).await.unwrap();
     expected_top(&scan.files);

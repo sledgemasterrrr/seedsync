@@ -9,6 +9,7 @@ members = [
     "crates/extract",
     "crates/supervisor",
     "crates/web",
+    "crates/test-support",
 ]
 
 [workspace.package]
@@ -27,6 +28,7 @@ seedsync-transfer = { path = "crates/transfer" }
 seedsync-extract = { path = "crates/extract" }
 seedsync-supervisor = { path = "crates/supervisor" }
 seedsync-web = { path = "crates/web" }
+seedsync-test-support = { path = "crates/test-support" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

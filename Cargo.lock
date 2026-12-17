@@ -1487,6 +1487,7 @@ dependencies = [
  "rand",
  "russh",
  "seedsync-core",
+ "seedsync-test-support",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1516,10 +1517,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "seedsync-transfer"
+name = "seedsync-test-support"
 version = "0.1.0"
 dependencies = [
  "seedsync-core",
+ "seedsync-remote",
+ "tokio",
+]
+
+[[package]]
+name = "seedsync-transfer"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "seedsync-core",
+ "seedsync-remote",
+ "seedsync-test-support",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

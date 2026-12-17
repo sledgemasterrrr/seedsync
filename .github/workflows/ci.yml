@@ -51,12 +51,23 @@ jobs:
       - run: cargo run --locked -- --version
 
   integration:
-    name: Integration tests (real SSH server, fault injection)
+    name: Integration tests (real SSH server, lftp, fault injection)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install lftp and the OpenSSH client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lftp openssh-client
+          lftp --version | head -n 1
+      - name: Mount a 10 MB disk for the disk-full test
+        run: |
+          sudo mkdir -p /mnt/seedsync-small
+          sudo mount -t tmpfs -o size=10m tmpfs /mnt/seedsync-small
+          sudo chown "$(id -u):$(id -g)" /mnt/seedsync-small
+          echo "SEEDSYNC_TEST_SMALL_DISK=/mnt/seedsync-small" >> "$GITHUB_ENV"
       - name: Build tests
         run: cargo test --workspace --locked --no-run
       - name: Start SSH test server

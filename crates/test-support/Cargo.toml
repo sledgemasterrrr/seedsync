@@ -1,0 +1,17 @@
+[package]
+name = "seedsync-test-support"
+description = "Helpers for integration tests: SSH test server settings, scratch folders and a fault-injecting TCP proxy."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+seedsync-core.workspace = true
+seedsync-remote.workspace = true
+tokio = { version = "1.54.2", features = ["full"] }
+
+[lints]
+workspace = true
