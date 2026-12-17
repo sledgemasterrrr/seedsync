@@ -119,6 +119,46 @@ impl RemoteScanner {
         })
     }
 
+    /// Deletes one top-level file or folder in the scanned folder, like
+    /// `rm -rf`. The name must be a single path segment, and the command
+    /// changes into the seedbox folder first, so nothing outside it can be
+    /// touched even if the name is odd.
+    pub async fn delete_entry(&mut self, name: &str) -> Result<(), RemoteError> {
+        let refuse = |why: &str| RemoteError::CommandFailed {
+            command: "delete".to_owned(),
+            exit: None,
+            stderr: format!("refused to delete '{name}': {why}"),
+        };
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+        {
+            return Err(refuse("not a single file or folder name"));
+        }
+        if self.remote_path.trim().is_empty() {
+            return Err(refuse("the seedbox folder is not set"));
+        }
+        let command = format!(
+            "cd -- {} || exit {NO_DIR_EXIT}; rm -rf -- {}",
+            shell_quote(&self.remote_path),
+            shell_quote(name)
+        );
+        let out = self.client.exec(&command, Duration::from_secs(600)).await?;
+        if out.exit_status == Some(NO_DIR_EXIT) {
+            return Err(RemoteError::RemotePathMissing(self.remote_path.clone()));
+        }
+        if !out.success() {
+            return Err(RemoteError::CommandFailed {
+                command: "delete".to_owned(),
+                exit: out.exit_status,
+                stderr: out.stderr_text(),
+            });
+        }
+        Ok(())
+    }
+
     /// Scans, retrying temporary errors with backoff, up to `max_attempts`
     /// tries in total. Errors that retrying can't fix return at once.
     pub async fn scan_with_retry(

@@ -51,17 +51,21 @@ jobs:
       - run: cargo run --locked -- --version
 
   integration:
-    name: Integration tests (real SSH server, lftp, fault injection)
+    name: Integration tests (real SSH server, lftp, 7-Zip, fault injection)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install lftp and the OpenSSH client
+      - name: Install lftp, the OpenSSH client, 7-Zip and rar
+        # 7zip-rar and rar (used to build RAR test archives) are in multiverse.
         run: |
+          sudo add-apt-repository -y -n universe
+          sudo add-apt-repository -y -n multiverse
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lftp openssh-client
+          sudo apt-get install -y --no-install-recommends lftp openssh-client 7zip 7zip-rar rar
           lftp --version | head -n 1
+          7z i | sed -n 1p
       - name: Mount a 10 MB disk for the disk-full test
         run: |
           sudo mkdir -p /mnt/seedsync-small
@@ -75,10 +79,12 @@ jobs:
       - name: Run all tests against it
         env:
           SEEDSYNC_REQUIRE_SSH_TESTS: "1"
+          SEEDSYNC_REQUIRE_EXTRACT_TESTS: "1"
         run: cargo test --workspace --locked
       - name: Run them twice more to catch flaky behaviour
         env:
           SEEDSYNC_REQUIRE_SSH_TESTS: "1"
+          SEEDSYNC_REQUIRE_EXTRACT_TESTS: "1"
         run: |
           cargo test --workspace --locked -- --test-threads=4
           cargo test --workspace --locked -- --test-threads=1
@@ -106,15 +112,53 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps --locked
 
-  release:
-    name: Release build
+  ui:
+    name: Web UI (type check, build)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+      - name: Type and accessibility check (warnings fail)
+        run: npm run check
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
+          retention-days: 7
+
+  release:
+    name: Release build (with the web UI)
+    runs-on: ubuntu-latest
+    needs: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
       - run: ./target/release/seedsync --version
+      - name: Serves the embedded UI
+        run: |
+          cfg=$(mktemp -d)
+          SEEDSYNC_CONFIG_DIR="$cfg" SEEDSYNC_BIND=127.0.0.1 ./target/release/seedsync &
+          pid=$!
+          for i in $(seq 1 50); do curl -fsS http://127.0.0.1:8800/healthz && break; sleep 0.2; done
+          curl -fsS http://127.0.0.1:8800/api/about | tee /dev/stderr | grep -q '"ui_built":true'
+          curl -fsS http://127.0.0.1:8800/ | grep -q '/assets/index-'
+          kill -TERM "$pid"
+          wait "$pid"
       - name: Binary size
         run: ls -lh target/release/seedsync
 

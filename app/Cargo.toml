@@ -10,9 +10,12 @@ publish.workspace = true
 
 [dependencies]
 seedsync-core.workspace = true
-seedsync-web.workspace = true
-seedsync-supervisor.workspace = true
 seedsync-store.workspace = true
+seedsync-supervisor.workspace = true
+seedsync-web.workspace = true
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 
 [lints]
 workspace = true

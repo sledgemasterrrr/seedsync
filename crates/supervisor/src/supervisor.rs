@@ -7,14 +7,17 @@
 //! backoff, pause until fixed, or drop the job, and the user always sees
 //! which one happened and how to fix it.
 
-use crate::backend::{BackendFactory, RemoteLister};
+use crate::backend::{BackendFactory, RemoteLister, Unpacker};
 use crate::problem::{FixAction, Problem, ProblemId};
-use crate::snapshot::{Activity, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot};
+use crate::snapshot::{
+    Activity, ExtractView, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot,
+};
 use seedsync_core::autoqueue::{DownloadHistory, decide};
 use seedsync_core::model::{ActiveTransfer, ModelInputs, build_model};
 use seedsync_core::{
     AutoQueuePattern, Backoff, Command, FileState, ModelFile, ScannedFile, Settings,
 };
+use seedsync_extract::ExtractError;
 use seedsync_remote::{ErrorClass, LocalScanner, RemoteError};
 use seedsync_store::{FileList, QueueEntry, Store};
 use seedsync_transfer::{
@@ -88,6 +91,9 @@ enum Request {
     UpdateSettings {
         settings: Box<Settings>,
         reply: Reply,
+    },
+    GetSettings {
+        reply: oneshot::Sender<Settings>,
     },
     AddPattern {
         pattern: AutoQueuePattern,
@@ -164,6 +170,21 @@ impl SupervisorHandle {
         .await
     }
 
+    /// The settings in use.
+    pub async fn settings(&self) -> Result<Settings, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Request::GetSettings { reply })
+            .await
+            .map_err(|_| GONE.to_owned())?;
+        rx.await.map_err(|_| GONE.to_owned())
+    }
+
+    /// True while the supervisor is running.
+    pub fn is_alive(&self) -> bool {
+        !self.tx.is_closed()
+    }
+
     /// Adds an auto-queue pattern.
     pub async fn add_pattern(&self, pattern: AutoQueuePattern) -> Result<(), String> {
         self.ask(|reply| Request::AddPattern { pattern, reply })
@@ -214,6 +235,26 @@ enum Event<R> {
         name: String,
         result: Result<(), TransferError>,
     },
+    ExtractProgress {
+        name: String,
+        percent: u8,
+    },
+    ExtractEnded {
+        name: String,
+        result: Result<(), ExtractError>,
+    },
+    Deleted {
+        name: String,
+        on_seedbox: bool,
+        result: Result<(), String>,
+    },
+}
+
+#[derive(Debug)]
+struct Extracting {
+    name: String,
+    percent: Option<u8>,
+    stop: watch::Sender<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +321,14 @@ struct Supervisor<F: BackendFactory> {
 
     queue: VecDeque<QueueItem>,
     running: HashMap<String, Running>,
+    unpacker: Arc<F::Unpacker>,
+    extract_queue: VecDeque<String>,
+    extracting: Option<Extracting>,
+    /// Last failure per name; auto-extract doesn't retry these.
+    extract_errors: BTreeMap<String, String>,
+    /// Names that failed only because 7-Zip is missing (retried on Retry now).
+    extract_waiting_for_tool: BTreeSet<String>,
+    deleting: BTreeSet<String>,
     problems: BTreeMap<ProblemId, Problem>,
     notices: VecDeque<Notice>,
     skips_logged: BTreeSet<String>,
@@ -324,6 +373,7 @@ impl<F: BackendFactory> Supervisor<F> {
         }
         let pinned = store.value(HOST_KEY).ok().flatten();
         let backend = factory.build(&settings, pinned);
+        let unpacker = Arc::new(factory.unpacker());
         let (events_tx, events_rx) = mpsc::channel(256);
         let now = Instant::now();
         let mut s = Self {
@@ -359,6 +409,12 @@ impl<F: BackendFactory> Supervisor<F> {
             model: Vec::new(),
             prev_model_for_autoqueue: Vec::new(),
             running: HashMap::new(),
+            unpacker,
+            extract_queue: VecDeque::new(),
+            extracting: None,
+            extract_errors: BTreeMap::new(),
+            extract_waiting_for_tool: BTreeSet::new(),
+            deleting: BTreeSet::new(),
             problems: BTreeMap::new(),
             notices: VecDeque::new(),
             skips_logged: BTreeSet::new(),
@@ -376,10 +432,12 @@ impl<F: BackendFactory> Supervisor<F> {
             dirty: true,
         };
         if !s.queue.is_empty() {
-            s.notice(format!(
-                "Resuming {} download(s) from before the restart",
-                s.queue.len()
-            ));
+            let n = s.queue.len();
+            s.notice(if n == 1 {
+                "Picking up 1 download from before the restart".to_owned()
+            } else {
+                format!("Picking up {n} downloads from before the restart")
+            });
         }
         s
     }
@@ -408,6 +466,7 @@ impl<F: BackendFactory> Supervisor<F> {
             if self.dirty {
                 self.rebuild();
                 self.schedule();
+                self.schedule_extract();
                 self.publish();
                 self.dirty = false;
             }
@@ -632,6 +691,19 @@ impl<F: BackendFactory> Supervisor<F> {
                 }
             }
             Event::Ended { name, result } => self.on_transfer_ended(name, result),
+            Event::ExtractProgress { name, percent } => {
+                if let Some(x) = self.extracting.as_mut()
+                    && x.name == name
+                {
+                    x.percent = Some(percent);
+                }
+            }
+            Event::ExtractEnded { name, result } => self.on_extract_ended(name, result),
+            Event::Deleted {
+                name,
+                on_seedbox,
+                result,
+            } => self.on_deleted(name, on_seedbox, result),
         }
     }
 
@@ -843,6 +915,10 @@ impl<F: BackendFactory> Supervisor<F> {
                 let r = self.update_settings(*settings).await;
                 let _ = reply.send(r);
             }
+            Request::GetSettings { reply } => {
+                self.dirty = false;
+                let _ = reply.send(self.settings.clone());
+            }
             Request::AddPattern { pattern, reply } => {
                 let r = self
                     .store
@@ -888,9 +964,13 @@ impl<F: BackendFactory> Supervisor<F> {
                 }
                 Ok(())
             }
-            Command::Extract | Command::DeleteLocal | Command::DeleteRemote => {
-                Err(format!("{} arrives in a later update", command.as_str()))
+            Command::Extract => {
+                self.extract_errors.remove(name);
+                self.enqueue_extract(name);
+                Ok(())
             }
+            Command::DeleteLocal => self.delete_local(name),
+            Command::DeleteRemote => self.delete_remote(name),
         }
     }
 
@@ -915,6 +995,10 @@ impl<F: BackendFactory> Supervisor<F> {
                 self.remote_failures = 0;
                 for q in &mut self.queue {
                     q.retry_at = None;
+                }
+                for name in std::mem::take(&mut self.extract_waiting_for_tool) {
+                    self.extract_errors.remove(&name);
+                    self.enqueue_extract(&name);
                 }
                 self.notice("Retrying now".into());
             }
@@ -977,6 +1061,11 @@ impl<F: BackendFactory> Supervisor<F> {
                 || a.remote_path != b.remote_path
                 || a.local_path != b.local_path
         };
+        // Turning auto-queue on or widening it applies to files already
+        // listed, the same as adding a pattern (v0.8.6 did this on restart).
+        if self.settings.autoqueue != settings.autoqueue {
+            self.prev_model_for_autoqueue.clear();
+        }
         let address_changed = self.settings.lftp.remote_address != settings.lftp.remote_address
             || self.settings.lftp.remote_port != settings.lftp.remote_port;
         self.settings = settings;
@@ -1165,6 +1254,199 @@ impl<F: BackendFactory> Supervisor<F> {
         });
     }
 
+    // ---------- extraction ----------
+
+    fn extract_out_base(&self) -> PathBuf {
+        let c = &self.settings.controller;
+        if c.use_local_path_as_extract_path {
+            PathBuf::from(&self.settings.lftp.local_path)
+        } else {
+            PathBuf::from(&c.extract_path)
+        }
+    }
+
+    fn enqueue_extract(&mut self, name: &str) {
+        let busy = self.extracting.as_ref().is_some_and(|x| x.name == name)
+            || self.extract_queue.iter().any(|n| n == name);
+        if !busy {
+            self.extract_queue.push_back(name.to_owned());
+            self.dirty = true;
+        }
+    }
+
+    /// One extraction at a time, like v0.8.6: they are disk-heavy and
+    /// running several at once is slower overall.
+    fn schedule_extract(&mut self) {
+        if self.extracting.is_some() {
+            return;
+        }
+        let Some(name) = self.extract_queue.pop_front() else {
+            return;
+        };
+        let (stop_tx, stop_rx) = watch::channel(false);
+        self.extracting = Some(Extracting {
+            name: name.clone(),
+            percent: None,
+            stop: stop_tx,
+        });
+        self.dirty = true;
+        info!(%name, "extracting");
+        let local_root = PathBuf::from(&self.settings.lftp.local_path);
+        let out_base = self.extract_out_base();
+        let unpacker = self.unpacker.clone();
+        let tx = self.events_tx.clone();
+        let progress_tx = tx.clone();
+        let progress_name = name.clone();
+        tokio::spawn(async move {
+            let progress = Box::new(move |percent: u8| {
+                // Dropping a progress update when busy is fine.
+                let _ = progress_tx.try_send(Event::ExtractProgress {
+                    name: progress_name.clone(),
+                    percent,
+                });
+            });
+            let result = unpacker
+                .unpack(local_root, name.clone(), out_base, progress, stop_rx)
+                .await;
+            let _ = tx.send(Event::ExtractEnded { name, result }).await;
+        });
+    }
+
+    fn on_extract_ended(&mut self, name: String, result: Result<(), ExtractError>) {
+        if self.extracting.as_ref().is_some_and(|x| x.name == name) {
+            self.extracting = None;
+        }
+        match result {
+            Ok(()) => {
+                info!(%name, "extracted");
+                self.extracted.insert(name.clone());
+                if let Err(e) = self.store.add_file(FileList::Extracted, &name) {
+                    self.set_problem(Problem::database(e.to_string()));
+                }
+                self.extract_errors.remove(&name);
+                self.clear_problem(&ProblemId::ExtractorMissing);
+                self.notice(format!("Extracted '{name}'"));
+                // The extracted files show up in the local folder.
+                self.next_local_scan = Instant::now();
+            }
+            Err(ExtractError::Stopped) => {}
+            Err(e) => {
+                warn!(%name, error = %e, "extraction failed");
+                if matches!(e, ExtractError::ToolMissing(_)) {
+                    self.set_problem(Problem::extractor_missing(e.to_string()));
+                    self.extract_waiting_for_tool.insert(name.clone());
+                }
+                let text = match e {
+                    ExtractError::ToolMissing(_) => format!("Couldn't extract '{name}': {e}"),
+                    // These messages already name the file.
+                    _ => e.to_string(),
+                };
+                self.notice(text);
+                self.extract_errors.insert(name, e.to_string());
+            }
+        }
+        self.dirty = true;
+    }
+
+    // ---------- deleting ----------
+
+    fn delete_local(&mut self, name: &str) -> Result<(), String> {
+        if !is_plain_name(name) {
+            return Err(format!("'{name}' is not a single file or folder name"));
+        }
+        if self.settings.lftp.local_path.is_empty() {
+            return Err("the download folder is not set".into());
+        }
+        if !self.deleting.insert(name.to_owned()) {
+            return Ok(());
+        }
+        let path = PathBuf::from(&self.settings.lftp.local_path).join(name);
+        let tx = self.events_tx.clone();
+        let name = name.to_owned();
+        info!(%name, "deleting local copy");
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                // symlink_metadata: a link is removed itself, never followed.
+                let meta = std::fs::symlink_metadata(&path)?;
+                if meta.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx
+                .send(Event::Deleted {
+                    name,
+                    on_seedbox: false,
+                    result,
+                })
+                .await;
+        });
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn delete_remote(&mut self, name: &str) -> Result<(), String> {
+        if !is_plain_name(name) {
+            return Err(format!("'{name}' is not a single file or folder name"));
+        }
+        if !self.deleting.insert(name.to_owned()) {
+            return Ok(());
+        }
+        // Its own connection, with the same pinned host key, so a delete
+        // never waits for (or disturbs) a scan.
+        let pinned = self.store.value(HOST_KEY).ok().flatten();
+        let mut lister = self.factory.build(&self.settings, pinned).lister;
+        let tx = self.events_tx.clone();
+        let name = name.to_owned();
+        info!(%name, "deleting on the seedbox");
+        tokio::spawn(async move {
+            let result = lister.delete(&name).await.map_err(|e| e.to_string());
+            lister.disconnect().await;
+            let _ = tx
+                .send(Event::Deleted {
+                    name,
+                    on_seedbox: true,
+                    result,
+                })
+                .await;
+        });
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn on_deleted(&mut self, name: String, on_seedbox: bool, result: Result<(), String>) {
+        self.deleting.remove(&name);
+        let place = if on_seedbox {
+            "the seedbox"
+        } else {
+            "this computer"
+        };
+        match result {
+            Ok(()) => {
+                info!(%name, on_seedbox, "deleted");
+                self.notice(format!("Deleted '{name}' from {place}"));
+                if on_seedbox {
+                    if let Some(remote) = self.remote.as_mut() {
+                        remote.retain(|f| f.name != name);
+                    }
+                    self.next_remote_scan = Instant::now();
+                } else {
+                    self.local.retain(|f| f.name != name);
+                    self.next_local_scan = Instant::now();
+                }
+            }
+            Err(e) => {
+                warn!(%name, on_seedbox, error = %e, "delete failed");
+                self.notice(format!("Couldn't delete '{name}' from {place}: {e}"));
+            }
+        }
+        self.dirty = true;
+    }
+
     // ---------- model ----------
 
     fn model_file(&self, name: &str) -> Option<&ModelFile> {
@@ -1203,6 +1485,12 @@ impl<F: BackendFactory> Supervisor<F> {
             );
         }
         let downloaded: BTreeSet<String> = self.history.downloaded.keys().cloned().collect();
+        let extracting: BTreeSet<String> = self
+            .extract_queue
+            .iter()
+            .chain(self.extracting.as_ref().map(|x| &x.name))
+            .cloned()
+            .collect();
         let remote = self.remote.as_deref().unwrap_or(&[]);
         self.model = build_model(ModelInputs {
             remote,
@@ -1210,8 +1498,34 @@ impl<F: BackendFactory> Supervisor<F> {
             active: Some(&active),
             downloaded: Some(&downloaded),
             extracted: Some(&self.extracted),
-            extracting: None,
+            extracting: Some(&extracting),
         });
+
+        // A file deleted locally is no longer extracted; if it comes back it
+        // gets extracted again (as in v0.8.6). Only once the local folder has
+        // been scanned: before that every file looks deleted.
+        let pruned: Vec<String> = if self.local_scanned {
+            self.model
+                .iter()
+                .filter(|f| f.state == FileState::Deleted && self.extracted.contains(&f.name))
+                .map(|f| f.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if self.local_scanned {
+            // Forget extraction failures for files that are no longer here.
+            let model = &self.model;
+            let here = |n: &String| model.iter().any(|f| &f.name == n && f.local_size.is_some());
+            self.extract_errors.retain(|n, _| here(n));
+            self.extract_waiting_for_tool.retain(|n| here(n));
+        }
+        for name in pruned {
+            self.extracted.remove(&name);
+            if let Err(e) = self.store.remove_file(FileList::Extracted, &name) {
+                self.set_problem(Problem::database(e.to_string()));
+            }
+        }
 
         // Files that reached Downloaded by any route are remembered (as in
         // SeedSync v0.8.6), so moving them away later doesn't re-download.
@@ -1240,6 +1554,12 @@ impl<F: BackendFactory> Supervisor<F> {
             for name in d.queue {
                 info!(%name, "auto-queued");
                 self.enqueue(&name, false);
+            }
+            for name in d.extract {
+                if !self.extract_errors.contains_key(&name) {
+                    info!(%name, "auto-extract");
+                    self.enqueue_extract(&name);
+                }
             }
             for name in d.skipped_previously_downloaded {
                 if self.skips_logged.insert(name.clone()) {
@@ -1299,7 +1619,18 @@ impl<F: BackendFactory> Supervisor<F> {
             remote: self.remote_state.clone(),
             last_remote_scan_at: self.last_remote_scan_at,
             activity,
-            problems: self.problems.values().cloned().collect(),
+            problems: {
+                // While the seedbox is down every download fails for that
+                // one reason; show the cause once, not a card per download.
+                let seedbox_down = self.problems.contains_key(&ProblemId::SeedboxUnreachable);
+                self.problems
+                    .iter()
+                    .filter(|(id, _)| {
+                        !(seedbox_down && matches!(id, ProblemId::DownloadFailing(_)))
+                    })
+                    .map(|(_, p)| p.clone())
+                    .collect()
+            },
             queue,
             previously_downloaded,
             patterns: self
@@ -1308,6 +1639,37 @@ impl<F: BackendFactory> Supervisor<F> {
                 .map(|p| p.as_str().to_owned())
                 .collect(),
             notices: self.notices.iter().cloned().collect(),
+            extractions: {
+                let mut v: Vec<ExtractView> = Vec::new();
+                if let Some(x) = &self.extracting {
+                    v.push(ExtractView {
+                        name: x.name.clone(),
+                        running: true,
+                        percent: x.percent,
+                        error: None,
+                    });
+                }
+                v.extend(self.extract_queue.iter().map(|n| ExtractView {
+                    name: n.clone(),
+                    running: false,
+                    percent: None,
+                    error: None,
+                }));
+                v.extend(
+                    self.extract_errors
+                        .iter()
+                        .filter(|(n, _)| !v.iter().any(|x| &x.name == *n))
+                        .map(|(n, e)| ExtractView {
+                            name: n.clone(),
+                            running: false,
+                            percent: None,
+                            error: Some(e.clone()),
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                v
+            },
+            deleting: self.deleting.iter().cloned().collect(),
         };
         self.snapshot_tx.send_replace(Arc::new(snap));
     }
@@ -1345,8 +1707,11 @@ impl<F: BackendFactory> Supervisor<F> {
         for name in &names {
             self.stop_running(name, StopReason::Shutdown);
         }
+        if let Some(x) = &self.extracting {
+            let _ = x.stop.send(true);
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !self.running.is_empty() && Instant::now() < deadline {
+        while (!self.running.is_empty() || self.extracting.is_some()) && Instant::now() < deadline {
             match tokio::time::timeout_at(deadline, self.events_rx.recv()).await {
                 Ok(Some(Event::Started { name, stop })) => {
                     stop.stop();
@@ -1357,6 +1722,7 @@ impl<F: BackendFactory> Supervisor<F> {
                 Ok(Some(Event::Ended { name, .. })) => {
                     self.running.remove(&name);
                 }
+                Ok(Some(Event::ExtractEnded { .. })) => self.extracting = None,
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break,
             }
@@ -1364,4 +1730,14 @@ impl<F: BackendFactory> Supervisor<F> {
         self.save_queue();
         info!("supervisor stopped");
     }
+}
+
+/// A single file or folder name: nothing that could point elsewhere.
+fn is_plain_name(name: &str) -> bool {
+    !(name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0'))
 }

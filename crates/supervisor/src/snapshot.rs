@@ -68,6 +68,19 @@ pub struct PreviouslyDownloaded {
     pub protected: bool,
 }
 
+/// An extraction that is running, waiting, or failed last time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExtractView {
+    /// File or folder name.
+    pub name: String,
+    /// True while extracting; false while waiting for its turn or failed.
+    pub running: bool,
+    /// Progress in percent, when known.
+    pub percent: Option<u8>,
+    /// Why the last try failed.
+    pub error: Option<String>,
+}
+
 /// A line in the activity feed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Notice {
@@ -98,4 +111,8 @@ pub struct Snapshot {
     pub patterns: Vec<String>,
     /// Recent events, oldest first.
     pub notices: Vec<Notice>,
+    /// Extractions running, waiting or failed.
+    pub extractions: Vec<ExtractView>,
+    /// Names being deleted right now.
+    pub deleting: Vec<String>,
 }

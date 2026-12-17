@@ -1,8 +1,7 @@
-//! SeedSync entry point.
-//!
-//! The full service arrives as the plan's sections land. For now the binary
-//! can report its version and import settings and state from SeedSync v0.8.6,
-//! so an import can be checked against a real config folder.
+//! SeedSync entry point: runs the service (supervisor plus web UI), or
+//! imports settings and state from SeedSync v0.8.6.
+
+mod run;
 
 use seedsync_core::Settings;
 use seedsync_store::{FileList, Store};
@@ -11,13 +10,23 @@ use std::process::ExitCode;
 
 const HELP: &str = "\
 Usage:
-  seedsync --version
+  seedsync [run] [--config-dir <DIR>]
   seedsync import-legacy --from <OLD_CONFIG_DIR> --config-dir <NEW_CONFIG_DIR>
+  seedsync --version
 
 Commands:
+  run             Start SeedSync and its web UI (the default). The config
+                  folder is --config-dir, else $SEEDSYNC_CONFIG_DIR, else
+                  /config when it exists (Docker), else ~/.config/seedsync.
+                  A SeedSync v0.8.6 settings.cfg found there is imported on
+                  first start; the old files are kept as they are.
   import-legacy   Import settings.cfg, controller.persist and autoqueue.persist
                   from SeedSync v0.8.6 into the new database. The old files are
                   only read, never changed.
+
+Environment:
+  SEEDSYNC_BIND   Address the web UI listens on (default 0.0.0.0)
+  RUST_LOG        Log detail, for example debug
 
 Options:
   -V, --version   Print version
@@ -26,7 +35,21 @@ Options:
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None | Some("--version" | "-V") => {
+        None | Some("run" | "--config-dir") => {
+            let rest = if args.first().map(String::as_str) == Some("run") {
+                &args[1..]
+            } else {
+                &args[..]
+            };
+            match run::main(rest) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("--version" | "-V") => {
             println!("{} {}", seedsync_core::APP_NAME, seedsync_core::VERSION);
             ExitCode::SUCCESS
         }

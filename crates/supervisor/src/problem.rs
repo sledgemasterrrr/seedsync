@@ -43,6 +43,8 @@ pub enum ProblemId {
     DiskFull,
     /// lftp is missing.
     EngineMissing,
+    /// 7-Zip (the extractor) is missing.
+    ExtractorMissing,
     /// A download keeps failing.
     DownloadFailing(String),
     /// A download can't write to the local folder.
@@ -68,6 +70,19 @@ pub struct Problem {
     pub blocks_downloads: bool,
 }
 
+/// The words the Settings page uses for a setting key.
+fn setting_name(key: &str) -> &str {
+    match key {
+        "remote_address" => "seedbox address",
+        "remote_username" => "user name",
+        "remote_password" => "password",
+        "remote_path" => "seedbox folder",
+        "local_path" => "download folder",
+        "extract_path" => "extract folder",
+        other => other,
+    }
+}
+
 fn steps(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -77,10 +92,17 @@ impl Problem {
         Self {
             id: ProblemId::NotConfigured,
             title: "SeedSync isn't set up yet".into(),
-            detail: format!("missing: {}", missing.join(", ")),
+            detail: format!(
+                "Still needed: {}.",
+                missing
+                    .iter()
+                    .map(|k| setting_name(k))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             steps: steps(&[
                 "Open Settings.",
-                "Fill in the seedbox address, user name, password (or turn on SSH key), the seedbox folder and the local folder.",
+                "Fill in the seedbox address, user name, password (or turn on SSH key), the seedbox folder and the download folder.",
                 "Save. SeedSync connects straight away.",
             ]),
             actions: vec![FixAction::OpenSettings],
@@ -180,6 +202,21 @@ impl Problem {
             ]),
             actions: vec![FixAction::RecheckDiskSpace],
             blocks_downloads: true,
+        }
+    }
+
+    pub(crate) fn extractor_missing(detail: String) -> Self {
+        Self {
+            id: ProblemId::ExtractorMissing,
+            title: "7-Zip, the extraction program, isn't installed".into(),
+            detail,
+            steps: steps(&[
+                "If you use the Docker image or Unraid, update the container: 7-Zip comes with it.",
+                "On Debian or Ubuntu, run: sudo apt install 7zip 7zip-rar (7zip-rar is in the non-free or multiverse section and adds RAR support).",
+                "Press Try again now afterwards. Downloads carry on meanwhile.",
+            ]),
+            actions: vec![FixAction::RetryNow],
+            blocks_downloads: false,
         }
     }
 

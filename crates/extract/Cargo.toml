@@ -1,6 +1,6 @@
 [package]
 name = "seedsync-extract"
-description = "Archive extraction with progress reporting."
+description = "Archive extraction (rar, zip, 7z, tar and more) with progress reporting."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,13 @@ publish.workspace = true
 
 [dependencies]
 seedsync-core.workspace = true
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["process", "io-util", "sync", "time", "macros", "rt"] }
+tracing = "0.1.45"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["full"] }
 
 [lints]
 workspace = true

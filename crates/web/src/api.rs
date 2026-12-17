@@ -1,0 +1,407 @@
+//! The REST API and the live event stream.
+//!
+//! All changes are `POST`/`PUT`/`DELETE` with a JSON body, never a `GET`
+//! with values in the URL (SeedSync v0.8.6 sent settings, including the
+//! password, that way). Requests that change something must be JSON and,
+//! when the browser sends an `Origin`, come from this same host: a web page
+//! on another site can't make the browser change SeedSync's settings.
+
+use crate::AppState;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use futures_util::stream::{self, Stream, StreamExt};
+use seedsync_core::{AutoQueuePattern, Command, Settings};
+use seedsync_supervisor::FixAction;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::time::Duration;
+use tokio_stream::wrappers::{BroadcastStream, WatchStream};
+
+/// An error answer: `{"error": "..."}` with a status code.
+#[derive(Debug)]
+pub struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn bad(msg: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, msg.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+type ApiResult<T = Json<Value>> = Result<T, ApiError>;
+
+fn ok() -> ApiResult {
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/status", get(status))
+        .route("/api/stream", get(stream))
+        .route("/api/logs", get(logs))
+        .route("/api/about", get(about))
+        .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/settings/test", post(test_connection))
+        .route("/api/files/{name}/{command}", post(file_command))
+        .route("/api/files/{name}/protection", put(set_protection))
+        .route("/api/fix", post(fix))
+        .route("/api/autoqueue/patterns", post(add_pattern))
+        .route("/api/autoqueue/patterns/{pattern}", delete(remove_pattern))
+        .route("/healthz", get(health))
+}
+
+/// Refuses cross-site requests that change things. Browsers always send
+/// `Origin` on cross-site POST/PUT/DELETE; a different host means another
+/// site is trying. JSON is also required, which a plain HTML form can't send.
+pub(crate) fn check_write(method: &Method, headers: &HeaderMap) -> Result<(), ApiError> {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return Ok(());
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let origin_host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+        if origin_host != host {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "request from another site refused".into(),
+            ));
+        }
+    }
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if !is_json {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send JSON (Content-Type: application/json)".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn status(State(s): State<AppState>) -> Response {
+    Json(&*s.supervisor.snapshot()).into_response()
+}
+
+/// Server-Sent Events: a `snapshot` event on every change (at most every
+/// 250 ms) and a `log` event per log line. Browsers reconnect on their own.
+async fn stream(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let snapshots = WatchStream::new(s.supervisor.subscribe())
+        .throttle_last(Duration::from_millis(250))
+        .map(|snap| {
+            Ok(Event::default()
+                .event("snapshot")
+                .json_data(&*snap)
+                .unwrap_or_default())
+        });
+    let logs = BroadcastStream::new(s.logs.subscribe()).filter_map(|line| async move {
+        // A slow client that missed lines just carries on; it can reload them.
+        line.ok().map(|l| {
+            Ok(Event::default()
+                .event("log")
+                .json_data(&l)
+                .unwrap_or_default())
+        })
+    });
+    Sse::new(stream::select(snapshots, logs))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+trait ThrottleLast: Stream + Sized {
+    /// Passes the newest item at most once per `every`.
+    fn throttle_last(self, every: Duration) -> impl Stream<Item = Self::Item>;
+}
+
+impl<S: Stream + Unpin + Send + 'static> ThrottleLast for S
+where
+    S::Item: Send,
+{
+    fn throttle_last(self, every: Duration) -> impl Stream<Item = S::Item> {
+        stream::unfold(
+            (self, None::<tokio::time::Instant>),
+            move |(mut inner, last)| async move {
+                let item = inner.next().await?;
+                if let Some(last) = last {
+                    tokio::time::sleep_until(last + every).await;
+                }
+                // Skip anything that arrived while waiting; keep the newest.
+                let mut item = item;
+                while let Some(Some(newer)) = futures_util::FutureExt::now_or_never(inner.next()) {
+                    item = newer;
+                }
+                Some((item, (inner, Some(tokio::time::Instant::now()))))
+            },
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    #[serde(default)]
+    after: u64,
+}
+
+async fn logs(State(s): State<AppState>, Query(q): Query<LogsQuery>) -> Response {
+    Json(s.logs.since(q.after)).into_response()
+}
+
+async fn about(State(s): State<AppState>) -> Response {
+    let lftp = seedsync_transfer::lftp_version(std::path::Path::new("lftp"))
+        .await
+        .ok();
+    Json(json!({
+        "app": seedsync_core::APP_NAME,
+        "version": seedsync_core::VERSION,
+        "lftp_version": lftp,
+        "ui_built": env!("SEEDSYNC_UI_BUILT") == "1",
+        "config_dir": s.config_dir.as_ref().map(|p| p.display().to_string()),
+    }))
+    .into_response()
+}
+
+async fn health(State(s): State<AppState>) -> Response {
+    if s.supervisor.is_alive() {
+        (StatusCode::OK, "ok").into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "supervisor stopped").into_response()
+    }
+}
+
+/// One setting as the UI sees it.
+#[derive(Serialize)]
+struct SettingView {
+    key: &'static str,
+    /// Text value. Always empty for a secret.
+    value: String,
+    secret: bool,
+    /// For a secret: whether one is saved.
+    has_value: bool,
+}
+
+fn settings_view(settings: &Settings) -> BTreeMap<&'static str, Vec<SettingView>> {
+    let mut out: BTreeMap<&'static str, Vec<SettingView>> = BTreeMap::new();
+    for (section, key, value) in settings.entries() {
+        let secret = Settings::is_secret(section, key);
+        out.entry(section).or_default().push(SettingView {
+            key,
+            has_value: !value.is_empty(),
+            value: if secret { String::new() } else { value },
+            secret,
+        });
+    }
+    out
+}
+
+async fn get_settings(State(s): State<AppState>) -> ApiResult<Response> {
+    let settings = s.supervisor.settings().await.map_err(ApiError::bad)?;
+    let missing: Vec<String> = settings
+        .missing_required()
+        .iter()
+        .map(|(s, k)| format!("{s}.{k}"))
+        .collect();
+    Ok(Json(json!({ "sections": settings_view(&settings), "missing": missing })).into_response())
+}
+
+/// `{"Lftp": {"remote_address": "box.example", ...}, ...}`. Keys left out
+/// keep their value; an empty secret keeps the saved one.
+type SettingsPatch = BTreeMap<String, BTreeMap<String, String>>;
+
+fn apply_patch(mut settings: Settings, patch: &SettingsPatch) -> Result<Settings, Vec<Value>> {
+    let mut errors = Vec::new();
+    for (section, values) in patch {
+        for (key, value) in values {
+            if Settings::is_secret(section, key) && value.is_empty() {
+                continue;
+            }
+            if let Err(e) = settings.set(section, key, value) {
+                errors.push(json!({ "section": section, "key": key, "error": e.to_string() }));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(settings)
+    } else {
+        Err(errors)
+    }
+}
+
+async fn put_settings(
+    State(s): State<AppState>,
+    Json(patch): Json<SettingsPatch>,
+) -> ApiResult<Response> {
+    let current = s.supervisor.settings().await.map_err(ApiError::bad)?;
+    match apply_patch(current, &patch) {
+        Ok(new) => {
+            s.supervisor
+                .update_settings(new)
+                .await
+                .map_err(ApiError::bad)?;
+            Ok(Json(json!({ "ok": true })).into_response())
+        }
+        Err(errors) => Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "some values are invalid", "fields": errors })),
+        )
+            .into_response()),
+    }
+}
+
+/// Tries the connection with the given (unsaved) settings: login, then the
+/// seedbox folder. Answers with a plain result for the Settings page.
+async fn test_connection(
+    State(s): State<AppState>,
+    Json(patch): Json<SettingsPatch>,
+) -> ApiResult<Response> {
+    let current = s.supervisor.settings().await.map_err(ApiError::bad)?;
+    let settings = match apply_patch(current, &patch) {
+        Ok(v) => v,
+        Err(errors) => {
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "error": "some values are invalid", "fields": errors })),
+            )
+                .into_response());
+        }
+    };
+    let missing = settings.missing_required();
+    if let Some((_, key)) = missing.iter().find(|(_, k)| *k != "local_path") {
+        return Ok(Json(
+            json!({ "ok": false, "step": "settings", "message": format!("{key} is empty") }),
+        )
+        .into_response());
+    }
+    let mut target = seedsync_remote::SshTarget::from_settings(&settings);
+    target.connect_timeout = Duration::from_secs(15);
+    let mut scanner = seedsync_remote::RemoteScanner::new(
+        seedsync_remote::SshClient::new(target),
+        settings.lftp.remote_path.clone(),
+    )
+    .with_timeout(Duration::from_secs(60));
+    let result = scanner.scan().await;
+    let fingerprint = scanner.client().host_key_fingerprint();
+    scanner.client().close().await;
+    let body = match result {
+        Ok(scan) => json!({
+            "ok": true,
+            "message": format!("Connected. The seedbox folder has {} items.", scan.files.len()),
+            "host_key": fingerprint,
+        }),
+        Err(e) => {
+            json!({ "ok": false, "step": format!("{:?}", e.class()).to_lowercase(), "message": e.to_string() })
+        }
+    };
+    Ok(Json(body).into_response())
+}
+
+async fn file_command(
+    State(s): State<AppState>,
+    Path((name, command)): Path<(String, String)>,
+) -> ApiResult {
+    let sup = &s.supervisor;
+    let result = match command.as_str() {
+        "queue" => sup.command(&name, Command::Queue).await,
+        "stop" => sup.command(&name, Command::Stop).await,
+        "extract" => sup.command(&name, Command::Extract).await,
+        "delete-local" => sup.command(&name, Command::DeleteLocal).await,
+        "delete-remote" => sup.command(&name, Command::DeleteRemote).await,
+        "download-again" => sup.download_again(&name).await,
+        other => {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                format!("unknown command '{other}'"),
+            ));
+        }
+    };
+    result.map_err(ApiError::bad)?;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct Protection {
+    protected: bool,
+}
+
+async fn set_protection(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(p): Json<Protection>,
+) -> ApiResult {
+    s.supervisor
+        .set_redownload_allowed(&name, !p.protected)
+        .await
+        .map_err(ApiError::bad)?;
+    ok()
+}
+
+async fn fix(State(s): State<AppState>, Json(action): Json<FixActionBody>) -> ApiResult {
+    s.supervisor
+        .fix(action.into_action()?)
+        .await
+        .map_err(ApiError::bad)?;
+    ok()
+}
+
+/// The fix buttons' JSON, the same shape the snapshot sends:
+/// `{"action": "restart_download", "name": "a.mkv"}`.
+#[derive(Deserialize)]
+struct FixActionBody {
+    action: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+impl FixActionBody {
+    fn into_action(self) -> Result<FixAction, ApiError> {
+        let name = || {
+            self.name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| ApiError::bad("this action needs a file name"))
+        };
+        Ok(match self.action.as_str() {
+            "retry_now" => FixAction::RetryNow,
+            "reconnect" => FixAction::Reconnect,
+            "restart_download" => FixAction::RestartDownload(name()?),
+            "clear_job" => FixAction::ClearJob(name()?),
+            "accept_new_host_key" => FixAction::AcceptNewHostKey,
+            "recheck_disk_space" => FixAction::RecheckDiskSpace,
+            "open_settings" => FixAction::OpenSettings,
+            other => return Err(ApiError::bad(format!("unknown action '{other}'"))),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct PatternBody {
+    pattern: String,
+}
+
+async fn add_pattern(State(s): State<AppState>, Json(body): Json<PatternBody>) -> ApiResult {
+    let p = AutoQueuePattern::new(body.pattern).map_err(|e| ApiError::bad(e.to_string()))?;
+    s.supervisor.add_pattern(p).await.map_err(ApiError::bad)?;
+    ok()
+}
+
+async fn remove_pattern(State(s): State<AppState>, Path(pattern): Path<String>) -> ApiResult {
+    let p = AutoQueuePattern::new(pattern).map_err(|e| ApiError::bad(e.to_string()))?;
+    s.supervisor
+        .remove_pattern(p)
+        .await
+        .map_err(ApiError::bad)?;
+    ok()
+}

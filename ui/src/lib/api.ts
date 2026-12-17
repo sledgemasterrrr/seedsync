@@ -1,0 +1,83 @@
+// Calls to the SeedSync server. Every call that changes something sends JSON
+// (the server refuses anything else, which blocks cross-site form posts).
+
+import type { About, FileCommand, FixAction, LogLine, SettingsResponse } from "./types";
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly body: unknown,
+  ) {
+    super(message);
+  }
+}
+
+const TIMEOUT_MS = 20_000;
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      signal: ctrl.signal,
+      headers: method === "GET" ? {} : { "Content-Type": "application/json" },
+      body: method === "GET" ? undefined : JSON.stringify(body ?? {}),
+    });
+  } catch (e) {
+    const timedOut = e instanceof DOMException && e.name === "AbortError";
+    throw new ApiError(
+      timedOut
+        ? "SeedSync took too long to answer. Check that it is still running."
+        : "Can't reach SeedSync. Check that it is still running.",
+      0,
+      null,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  if (!res.ok) {
+    const msg =
+      data && typeof data === "object" && "error" in data && typeof data.error === "string"
+        ? data.error
+        : `SeedSync answered with error ${res.status}`;
+    throw new ApiError(msg, res.status, data);
+  }
+  return data as T;
+}
+
+const seg = encodeURIComponent;
+
+export const api = {
+  about: () => request<About>("GET", "/api/about"),
+  logs: (after = 0) => request<LogLine[]>("GET", `/api/logs?after=${after}`),
+  settings: () => request<SettingsResponse>("GET", "/api/settings"),
+  saveSettings: (patch: Record<string, Record<string, string>>) =>
+    request<{ ok: true }>("PUT", "/api/settings", patch),
+  testConnection: (patch: Record<string, Record<string, string>>) =>
+    request<{ ok: boolean; message: string; step?: string; host_key?: string }>(
+      "POST",
+      "/api/settings/test",
+      patch,
+    ),
+  file: (name: string, command: FileCommand) =>
+    request<{ ok: true }>("POST", `/api/files/${seg(name)}/${command}`),
+  setProtected: (name: string, isProtected: boolean) =>
+    request<{ ok: true }>("PUT", `/api/files/${seg(name)}/protection`, {
+      protected: isProtected,
+    }),
+  fix: (action: FixAction) => request<{ ok: true }>("POST", "/api/fix", action),
+  addPattern: (pattern: string) =>
+    request<{ ok: true }>("POST", "/api/autoqueue/patterns", { pattern }),
+  removePattern: (pattern: string) =>
+    request<{ ok: true }>("DELETE", `/api/autoqueue/patterns/${seg(pattern)}`),
+};
