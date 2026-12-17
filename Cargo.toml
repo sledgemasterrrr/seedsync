@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+    "app",
+    "crates/core",
+    "crates/store",
+    "crates/remote",
+    "crates/transfer",
+    "crates/extract",
+    "crates/supervisor",
+    "crates/web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/sledgemasterrrr/seedsync"
+publish = false
+
+[workspace.dependencies]
+seedsync-core = { path = "crates/core" }
+seedsync-store = { path = "crates/store" }
+seedsync-remote = { path = "crates/remote" }
+seedsync-transfer = { path = "crates/transfer" }
+seedsync-extract = { path = "crates/extract" }
+seedsync-supervisor = { path = "crates/supervisor" }
+seedsync-web = { path = "crates/web" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

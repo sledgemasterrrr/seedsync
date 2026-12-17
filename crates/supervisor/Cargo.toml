@@ -1,0 +1,19 @@
+[package]
+name = "seedsync-supervisor"
+description = "Queue, auto-queue, retries, watchdog and crash recovery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+seedsync-core.workspace = true
+seedsync-store.workspace = true
+seedsync-remote.workspace = true
+seedsync-transfer.workspace = true
+seedsync-extract.workspace = true
+
+[lints]
+workspace = true

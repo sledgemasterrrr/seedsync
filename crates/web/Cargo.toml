@@ -1,0 +1,16 @@
+[package]
+name = "seedsync-web"
+description = "REST API, live event stream and embedded web UI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+seedsync-core.workspace = true
+seedsync-supervisor.workspace = true
+
+[lints]
+workspace = true
