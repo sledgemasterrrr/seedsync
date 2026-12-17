@@ -1,0 +1,390 @@
+//! The file model: one entry per top-level file or folder on the seedbox or on
+//! local disk, with its sizes, progress and state.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Where a file is in its life cycle.
+///
+/// These are the same seven states as SeedSync v0.8.6, so the UI and the
+/// rules below behave exactly as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FileState {
+    /// Seen on the seedbox or locally, no action taken yet.
+    #[default]
+    Default,
+    /// A transfer is running.
+    Downloading,
+    /// Waiting for a free transfer slot.
+    Queued,
+    /// Fully downloaded.
+    Downloaded,
+    /// Was downloaded before, but the local copy is gone.
+    Deleted,
+    /// Archive extraction is running.
+    Extracting,
+    /// Downloaded and extracted.
+    Extracted,
+}
+
+impl FileState {
+    /// Every state, in the order SeedSync v0.8.6 numbered them.
+    pub const ALL: [FileState; 7] = [
+        FileState::Default,
+        FileState::Downloading,
+        FileState::Queued,
+        FileState::Downloaded,
+        FileState::Deleted,
+        FileState::Extracting,
+        FileState::Extracted,
+    ];
+
+    /// A short lowercase name, as used in the API and logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileState::Default => "default",
+            FileState::Downloading => "downloading",
+            FileState::Queued => "queued",
+            FileState::Downloaded => "downloaded",
+            FileState::Deleted => "deleted",
+            FileState::Extracting => "extracting",
+            FileState::Extracted => "extracted",
+        }
+    }
+}
+
+impl fmt::Display for FileState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Errors from building the file tree.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ModelError {
+    /// Only folders can have children.
+    #[error("cannot add '{child}' to '{parent}': '{parent}' is not a folder")]
+    NotADirectory { parent: String, child: String },
+    /// Names inside one folder must be unique.
+    #[error("'{parent}' already contains '{child}'")]
+    DuplicateChild { parent: String, child: String },
+    /// A file needs a name.
+    #[error("file name must not be empty")]
+    EmptyName,
+}
+
+/// A file or folder, with what we know about it on both sides.
+///
+/// Values can be briefly inconsistent, for example a folder's size may not
+/// match the sum of its children while a scan is half done. That is allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFile {
+    /// File or folder name (not a path).
+    pub name: String,
+    /// True for a folder.
+    pub is_dir: bool,
+    /// Current state.
+    pub state: FileState,
+    /// Size on the seedbox in bytes, `None` if it does not exist there.
+    pub remote_size: Option<u64>,
+    /// Size on local disk in bytes, `None` if it does not exist locally.
+    pub local_size: Option<u64>,
+    /// Bytes transferred by the running job, `None` if not transferring.
+    pub transferred_size: Option<u64>,
+    /// Transfer speed in bytes per second, `None` if not transferring.
+    pub downloading_speed: Option<u64>,
+    /// Estimated seconds left, `None` if unknown.
+    pub eta_secs: Option<u64>,
+    /// True if this is an archive or a folder that contains archives.
+    pub is_extractable: bool,
+    /// Local creation time, Unix seconds.
+    pub local_created: Option<i64>,
+    /// Local modification time, Unix seconds.
+    pub local_modified: Option<i64>,
+    /// Remote creation time, Unix seconds.
+    pub remote_created: Option<i64>,
+    /// Remote modification time, Unix seconds.
+    pub remote_modified: Option<i64>,
+    /// Children of a folder. Always empty for a file.
+    pub children: Vec<ModelFile>,
+}
+
+impl ModelFile {
+    /// A new file or folder in the default state with nothing known yet.
+    pub fn new(name: impl Into<String>, is_dir: bool) -> Result<Self, ModelError> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(ModelError::EmptyName);
+        }
+        Ok(Self {
+            name,
+            is_dir,
+            state: FileState::Default,
+            remote_size: None,
+            local_size: None,
+            transferred_size: None,
+            downloading_speed: None,
+            eta_secs: None,
+            is_extractable: false,
+            local_created: None,
+            local_modified: None,
+            remote_created: None,
+            remote_modified: None,
+            children: Vec::new(),
+        })
+    }
+
+    /// Adds a child to a folder. Fails for a file, or if the name is taken.
+    pub fn add_child(&mut self, child: ModelFile) -> Result<(), ModelError> {
+        if !self.is_dir {
+            return Err(ModelError::NotADirectory {
+                parent: self.name.clone(),
+                child: child.name,
+            });
+        }
+        if self.child(&child.name).is_some() {
+            return Err(ModelError::DuplicateChild {
+                parent: self.name.clone(),
+                child: child.name,
+            });
+        }
+        self.children.push(child);
+        Ok(())
+    }
+
+    /// The direct child with this name.
+    pub fn child(&self, name: &str) -> Option<&ModelFile> {
+        self.children.iter().find(|c| c.name == name)
+    }
+
+    /// True if the file exists on the seedbox.
+    pub fn exists_remotely(&self) -> bool {
+        self.remote_size.is_some()
+    }
+
+    /// True if the file exists on local disk.
+    pub fn exists_locally(&self) -> bool {
+        self.local_size.is_some()
+    }
+
+    /// Checks whether a command may run on this file right now.
+    ///
+    /// The rules match SeedSync v0.8.6 exactly, including its error wording
+    /// in spirit, so users see the same behaviour.
+    pub fn check_command(&self, command: Command) -> Result<(), CommandError> {
+        use FileState as S;
+        let in_states = |allowed: &[FileState]| {
+            if allowed.contains(&self.state) {
+                Ok(())
+            } else {
+                Err(CommandError::WrongState {
+                    command,
+                    name: self.name.clone(),
+                    state: self.state,
+                })
+            }
+        };
+        let remote = || {
+            if self.exists_remotely() {
+                Ok(())
+            } else {
+                Err(CommandError::NotOnRemote(self.name.clone()))
+            }
+        };
+        let local = || {
+            if self.exists_locally() {
+                Ok(())
+            } else {
+                Err(CommandError::NotOnLocal(self.name.clone()))
+            }
+        };
+        match command {
+            Command::Queue => remote(),
+            Command::Stop => in_states(&[S::Downloading, S::Queued]),
+            Command::Extract => {
+                in_states(&[S::Default, S::Downloaded, S::Extracted])?;
+                local()
+            }
+            Command::DeleteLocal => {
+                in_states(&[S::Default, S::Downloaded, S::Extracted])?;
+                local()
+            }
+            Command::DeleteRemote => {
+                in_states(&[S::Default, S::Downloaded, S::Extracted, S::Deleted])?;
+                remote()
+            }
+        }
+    }
+}
+
+/// An action a user (or auto-queue) can ask for on one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Command {
+    /// Start or queue a download.
+    Queue,
+    /// Stop a queued or running download.
+    Stop,
+    /// Extract archives.
+    Extract,
+    /// Delete the local copy.
+    DeleteLocal,
+    /// Delete the copy on the seedbox.
+    DeleteRemote,
+}
+
+impl Command {
+    /// Every command.
+    pub const ALL: [Command; 5] = [
+        Command::Queue,
+        Command::Stop,
+        Command::Extract,
+        Command::DeleteLocal,
+        Command::DeleteRemote,
+    ];
+
+    /// Words for error messages.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Command::Queue => "queue",
+            Command::Stop => "stop",
+            Command::Extract => "extract",
+            Command::DeleteLocal => "delete locally",
+            Command::DeleteRemote => "delete on the seedbox",
+        }
+    }
+}
+
+impl fmt::Display for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a command was refused. Messages are written for the user.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CommandError {
+    /// The file is in a state where the command makes no sense.
+    #[error("can't {command} '{name}' while it is {state}")]
+    WrongState {
+        command: Command,
+        name: String,
+        state: FileState,
+    },
+    /// The file is not on the seedbox.
+    #[error("'{0}' does not exist on the seedbox")]
+    NotOnRemote(String),
+    /// The file is not on local disk.
+    #[error("'{0}' does not exist locally")]
+    NotOnLocal(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(state: FileState, remote: bool, local: bool) -> ModelFile {
+        let mut f = ModelFile::new("a", false).unwrap();
+        f.state = state;
+        f.remote_size = remote.then_some(10);
+        f.local_size = local.then_some(10);
+        f
+    }
+
+    /// The full table of which command is allowed in which state, taken from
+    /// `Controller.__process_commands` in SeedSync v0.8.6. The file exists on
+    /// both sides here, so only the state decides.
+    #[test]
+    fn command_state_table_matches_legacy() {
+        use Command as C;
+        use FileState as S;
+        let allowed = |c: Command, s: FileState| -> bool {
+            match c {
+                C::Queue => true,
+                C::Stop => matches!(s, S::Downloading | S::Queued),
+                C::Extract | C::DeleteLocal => {
+                    matches!(s, S::Default | S::Downloaded | S::Extracted)
+                }
+                C::DeleteRemote => {
+                    matches!(s, S::Default | S::Downloaded | S::Extracted | S::Deleted)
+                }
+            }
+        };
+        for c in Command::ALL {
+            for s in FileState::ALL {
+                let got = file(s, true, true).check_command(c).is_ok();
+                assert_eq!(got, allowed(c, s), "{c:?} in {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn queue_needs_remote_file() {
+        let err = file(FileState::Default, false, true)
+            .check_command(Command::Queue)
+            .unwrap_err();
+        assert_eq!(err, CommandError::NotOnRemote("a".into()));
+    }
+
+    #[test]
+    fn extract_and_delete_local_need_local_file() {
+        for c in [Command::Extract, Command::DeleteLocal] {
+            let err = file(FileState::Default, true, false)
+                .check_command(c)
+                .unwrap_err();
+            assert_eq!(err, CommandError::NotOnLocal("a".into()));
+        }
+    }
+
+    #[test]
+    fn delete_remote_needs_remote_file() {
+        let err = file(FileState::Deleted, false, false)
+            .check_command(Command::DeleteRemote)
+            .unwrap_err();
+        assert_eq!(err, CommandError::NotOnRemote("a".into()));
+    }
+
+    #[test]
+    fn state_is_checked_before_existence() {
+        // Legacy checks state first, so a downloading file that is not local
+        // reports the state problem.
+        let err = file(FileState::Downloading, true, false)
+            .check_command(Command::Extract)
+            .unwrap_err();
+        assert!(matches!(err, CommandError::WrongState { .. }));
+        assert_eq!(err.to_string(), "can't extract 'a' while it is downloading");
+    }
+
+    #[test]
+    fn children_only_on_folders_and_unique() {
+        let mut f = ModelFile::new("f", false).unwrap();
+        let c = ModelFile::new("c", false).unwrap();
+        assert!(matches!(
+            f.add_child(c.clone()),
+            Err(ModelError::NotADirectory { .. })
+        ));
+        let mut d = ModelFile::new("d", true).unwrap();
+        d.add_child(c.clone()).unwrap();
+        assert!(matches!(
+            d.add_child(c),
+            Err(ModelError::DuplicateChild { .. })
+        ));
+        assert!(d.child("c").is_some());
+    }
+
+    #[test]
+    fn empty_name_rejected() {
+        assert_eq!(ModelFile::new("", false), Err(ModelError::EmptyName));
+    }
+
+    #[test]
+    fn state_serializes_as_snake_case() {
+        let json = serde_json::to_string(&FileState::Downloading).unwrap();
+        assert_eq!(json, "\"downloading\"");
+        for s in FileState::ALL {
+            let back: FileState = serde_json::from_str(&format!("\"{s}\"")).unwrap();
+            assert_eq!(back, s);
+        }
+    }
+}

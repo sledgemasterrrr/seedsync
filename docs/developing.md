@@ -11,6 +11,18 @@ cargo clippy --all-targets -- -D warnings     # lint, same as CI
 cargo run -- --version                        # run the binary
 ```
 
+## Checking an import from SeedSync v0.8.6
+
+Point the importer at a copy of your old config folder (the one holding
+`settings.cfg`). It only reads the old files.
+
+```sh
+cargo run -- import-legacy --from /path/to/old/config --config-dir /tmp/seedsync-new
+```
+
+It prints what was imported, any warnings, every setting (password hidden)
+and what still needs filling in.
+
 ## Layout
 
 | Path | What it is |
