@@ -197,7 +197,7 @@
   {#if extractError}
     <div class="retry error">
       <Icon name="alert" size={13} />
-      Couldn't extract: {extractError}. Fix it and press "Try extracting again".
+      {extractError}. Press "Try extracting again" once it's fixed.
     </div>
   {/if}
 

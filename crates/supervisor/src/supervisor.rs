@@ -1336,7 +1336,12 @@ impl<F: BackendFactory> Supervisor<F> {
                     self.set_problem(Problem::extractor_missing(e.to_string()));
                     self.extract_waiting_for_tool.insert(name.clone());
                 }
-                self.notice(format!("Couldn't extract '{name}': {e}"));
+                let text = match e {
+                    ExtractError::ToolMissing(_) => format!("Couldn't extract '{name}': {e}"),
+                    // These messages already name the file.
+                    _ => e.to_string(),
+                };
+                self.notice(text);
                 self.extract_errors.insert(name, e.to_string());
             }
         }

@@ -31,24 +31,24 @@ pub enum ExtractError {
     #[error("{0} is password protected; extract it by hand")]
     PasswordProtected(String),
     /// Broken or incomplete archive.
-    #[error("{name} is damaged or incomplete: {detail}")]
+    #[error("{name} can't be extracted because {detail}")]
     Damaged {
         /// Archive file name.
         name: String,
-        /// What the extractor said.
+        /// Why, in plain words.
         detail: String,
     },
     /// Out of space.
-    #[error("the disk is full while extracting {0}")]
+    #[error("The disk is full while extracting {0}")]
     DiskFull(String),
     /// Can't write the output.
-    #[error("no permission to write the extracted files of {0}")]
+    #[error("No permission to write the extracted files of {0}")]
     Permission(String),
     /// Stopped by SeedSync (shutdown).
-    #[error("extraction stopped")]
+    #[error("Extraction stopped")]
     Stopped,
     /// File system error reading the download.
-    #[error("can't read {path}: {source}")]
+    #[error("Can't read {path}: {source}")]
     Io {
         /// Path involved.
         path: String,
@@ -56,7 +56,7 @@ pub enum ExtractError {
         source: std::io::Error,
     },
     /// Anything else the extractor reported.
-    #[error("extracting {name} failed: {detail}")]
+    #[error("Extracting {name} failed: {detail}")]
     Failed {
         /// Archive file name.
         name: String,
@@ -299,47 +299,75 @@ fn classify_io(name: &str, path: &Path, e: &std::io::Error) -> ExtractError {
 /// Turns the extractor's error text into something a person can act on.
 fn classify(name: &str, stderr: &str) -> ExtractError {
     let lower = stderr.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    let name = name.to_owned();
+    if has(&["wrong password", "encrypted"]) {
+        ExtractError::PasswordProtected(name)
+    } else if has(&["no space left", "errno=28", "disk full"]) {
+        ExtractError::DiskFull(name)
+    } else if has(&["permission denied", "errno=13", "read-only file system"]) {
+        ExtractError::Permission(name)
+    } else if has(&[
+        "unexpected end",
+        "unexpected eof",
+        "missing volume",
+        "unavailable data",
+    ]) {
+        ExtractError::Damaged {
+            name,
+            detail: "parts of it are missing. The download may be incomplete, or a part of a \
+                     split archive is missing"
+                .into(),
+        }
+    } else if has(&[
+        "is not archive",
+        "cannot open the file as",
+        "not in gzip format",
+    ]) {
+        ExtractError::Damaged {
+            name,
+            detail: "it isn't a readable archive. The download may be incomplete or damaged".into(),
+        }
+    } else if has(&["data error", "crc failed", "headers error"]) {
+        ExtractError::Damaged {
+            name,
+            detail: "its contents are damaged (checksum error). Downloading it again may fix it"
+                .into(),
+        }
+    } else {
+        ExtractError::Failed {
+            name,
+            detail: tidy(stderr),
+        }
+    }
+}
+
+/// The first few lines of an unknown error, without "ERROR:" labels or
+/// full paths (only the last part of a path is kept).
+fn tidy(stderr: &str) -> String {
     let detail = stderr
         .lines()
-        .map(str::trim)
-        .filter(|l| {
-            !l.is_empty() && !l.eq_ignore_ascii_case("error:") && !l.starts_with("System ERROR")
+        .map(|l| {
+            let l = l.trim();
+            l.strip_prefix("ERROR:").unwrap_or(l).trim()
         })
+        .filter(|l| !l.is_empty() && !l.starts_with("System ERROR"))
         .take(3)
+        .map(|l| {
+            l.split(' ')
+                .map(|w| match w.rsplit_once('/') {
+                    Some((_, last)) if w.starts_with('/') && !last.is_empty() => last,
+                    _ => w,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .collect::<Vec<_>>()
         .join(" ");
-    let detail = if detail.is_empty() {
+    if detail.is_empty() {
         "no details given".to_owned()
     } else {
         detail
-    };
-    let name = name.to_owned();
-    if lower.contains("wrong password") || lower.contains("encrypted") {
-        ExtractError::PasswordProtected(name)
-    } else if lower.contains("no space left")
-        || lower.contains("errno=28")
-        || lower.contains("disk full")
-    {
-        ExtractError::DiskFull(name)
-    } else if lower.contains("permission denied")
-        || lower.contains("errno=13")
-        || lower.contains("read-only file system")
-    {
-        ExtractError::Permission(name)
-    } else if lower.contains("data error")
-        || lower.contains("crc failed")
-        || lower.contains("unexpected end")
-        || lower.contains("missing volume")
-        || lower.contains("unavailable data")
-        || lower.contains("headers error")
-        || lower.contains("is not archive")
-        || lower.contains("cannot open the file as")
-        || lower.contains("not in gzip format")
-        || lower.contains("unexpected eof")
-    {
-        ExtractError::Damaged { name, detail }
-    } else {
-        ExtractError::Failed { name, detail }
     }
 }
 
@@ -375,6 +403,23 @@ mod tests {
             ExtractError::DiskFull(_)
         ));
         let e = classify("a.zip", "\nERROR:\nsomething odd\n");
-        assert_eq!(e.to_string(), "extracting a.zip failed: something odd");
+        assert_eq!(e.to_string(), "Extracting a.zip failed: something odd");
+        let e = classify(
+            "a.zip",
+            "ERROR: /downloads/a.zip : odd thing in /downloads/x/a.zip\n",
+        );
+        assert_eq!(
+            e.to_string(),
+            "Extracting a.zip failed: a.zip : odd thing in a.zip"
+        );
+        let e = classify(
+            "P.rar",
+            "ERROR: /tmp/demo-dl/P.rar\nP.rar\nCannot open the file as archive\n",
+        );
+        assert_eq!(
+            e.to_string(),
+            "P.rar can't be extracted because it isn't a readable archive. The download may be \
+             incomplete or damaged"
+        );
     }
 }

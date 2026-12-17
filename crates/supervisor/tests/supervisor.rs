@@ -1011,7 +1011,9 @@ async fn failed_extraction_waits_for_the_user() {
     assert!(
         snap.notices
             .iter()
-            .any(|n| n.text.starts_with("Couldn't extract 'c.7z'"))
+            .any(|n| n.text == "c.7z can't be extracted because Unexpected end of archive"),
+        "{:?}",
+        snap.notices
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(env.fake.unpacked("c.7z"), 1, "no automatic retry loop");

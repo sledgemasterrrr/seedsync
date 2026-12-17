@@ -48,6 +48,9 @@
     if (a.paused_because) parts.push(`Downloads paused: ${a.paused_because}`);
     if (a.downloading) parts.push(`Downloading ${a.downloading}`);
     if (a.waiting) parts.push(`${a.waiting} waiting`);
+    const x = snap?.extractions.find((e) => e.running);
+    if (x) parts.push(`Extracting ${x.name}${x.percent != null ? ` (${x.percent}%)` : "…"}`);
+    if (snap?.deleting.length) parts.push(`Deleting ${snap.deleting.join(", ")}…`);
     if (a.scanning) parts.push("Scanning seedbox…");
     if (!parts.length) parts.push("Idle");
     return parts.join(" · ");
