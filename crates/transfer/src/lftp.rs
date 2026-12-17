@@ -162,6 +162,11 @@ pub struct LftpEngine {
     config: LftpConfig,
 }
 
+/// How often a running download checks free space.
+const DISK_CHECK_EVERY: Duration = Duration::from_secs(2);
+/// Less free space than this counts as a full disk.
+const DISK_FULL_BELOW: u64 = 1024 * 1024;
+
 /// Most bytes of lftp output kept for the error message.
 const MAX_OUTPUT: usize = 16 * 1024;
 
@@ -237,6 +242,7 @@ impl LftpEngine {
             stop_tx,
             stop_rx,
             stop_grace: self.config.stop_grace,
+            local_dir: job.local_dir.clone(),
             finished: false,
         })
     }
@@ -277,6 +283,7 @@ pub struct RunningTransfer {
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
     stop_grace: Duration,
+    local_dir: PathBuf,
     finished: bool,
 }
 
@@ -307,6 +314,11 @@ impl RunningTransfer {
     pub async fn wait(mut self) -> Result<(), TransferError> {
         let mut output = String::new();
         let mut lines_open = true;
+        // lftp doesn't always say the disk is full; it can just hang. So
+        // free space is watched too: no room on two checks in a row ends it.
+        let mut space = tokio::time::interval(DISK_CHECK_EVERY);
+        space.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut full_checks = 0u32;
         let ended = loop {
             tokio::select! {
                 line = self.lines.recv(), if lines_open => match line {
@@ -327,6 +339,18 @@ impl RunningTransfer {
                         break Ended::Stopped;
                     }
                 },
+                _ = space.tick() => {
+                    match progress::free_bytes(&self.local_dir) {
+                        Ok(free) if free < DISK_FULL_BELOW => {
+                            full_checks += 1;
+                            if full_checks >= 2 {
+                                push_bounded(&mut output, &format!("only {free} bytes free in {}", self.local_dir.display()));
+                                break Ended::DiskFull;
+                            }
+                        }
+                        _ => full_checks = 0,
+                    }
+                }
                 changed = self.stop_rx.changed() => {
                     if changed.is_err() || *self.stop_rx.borrow() {
                         break Ended::Stopped;
