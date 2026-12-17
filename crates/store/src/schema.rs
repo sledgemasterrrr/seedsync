@@ -7,7 +7,7 @@ use std::path::Path;
 
 /// Migrations in order. Index 0 takes version 0 to 1, and so on. Never edit a
 /// migration that has shipped; add a new one.
-const MIGRATIONS: &[&str] = &[
+pub(crate) const MIGRATIONS: &[&str] = &[
     // 1: initial schema
     "CREATE TABLE meta (
          key   TEXT PRIMARY KEY NOT NULL,
@@ -30,6 +30,18 @@ const MIGRATIONS: &[&str] = &[
      CREATE TABLE autoqueue_patterns (
          id      INTEGER PRIMARY KEY AUTOINCREMENT,
          pattern TEXT NOT NULL UNIQUE
+     ) STRICT;",
+    // 2: re-download protection and the persistent download queue
+    "ALTER TABLE downloaded_files ADD COLUMN remote_size INTEGER;
+     CREATE TABLE redownload_allowed (
+         name        TEXT PRIMARY KEY NOT NULL,
+         recorded_at INTEGER NOT NULL
+     ) STRICT;
+     CREATE TABLE queue (
+         name     TEXT PRIMARY KEY NOT NULL,
+         is_dir   INTEGER NOT NULL,
+         position INTEGER NOT NULL,
+         attempts INTEGER NOT NULL DEFAULT 0
      ) STRICT;",
 ];
 

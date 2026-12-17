@@ -1,0 +1,203 @@
+//! The whole backend against a real SSH server with real lftp: scan,
+//! auto-queue, download, restart mid-download, and re-download protection.
+//! Skipped without the test server (see `seedsync-test-support`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use seedsync_core::{FileState, Secret, Settings};
+use seedsync_remote::SshClient;
+use seedsync_store::Store;
+use seedsync_supervisor::{
+    LftpBackend, RemoteState, Snapshot, SupervisorConfig, SupervisorHandle, spawn,
+};
+use seedsync_test_support::{FaultProxy, RemoteDir, Server, T, server, sh};
+use sha2::{Digest, Sha256};
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+const BIG: u64 = 30 * 1024 * 1024;
+
+struct Env {
+    _remote: RemoteDir,
+    remote_root: String,
+    _dir: tempfile::TempDir,
+    config_dir: PathBuf,
+    local: PathBuf,
+}
+
+async fn env(s: &Server) -> Env {
+    let mut c = SshClient::new(s.target());
+    let remote = RemoteDir::new(&mut c).await;
+    let q = seedsync_remote::ssh::shell_quote(&remote.path);
+    sh(
+        &mut c,
+        &format!(
+            "cd {q} && head -c {BIG} /dev/urandom > big.bin && mkdir -p 'Show S01/Sub' && \
+             head -c 200000 /dev/urandom > 'Show S01/e01.mkv' && head -c 3000 /dev/urandom > 'Show S01/Sub/e02.nfo'"
+        ),
+    )
+    .await;
+    c.close().await;
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("downloads");
+    std::fs::create_dir_all(&local).unwrap();
+    Env {
+        remote_root: remote.path.clone(),
+        _remote: remote,
+        config_dir: dir.path().join("config"),
+        local,
+        _dir: dir,
+    }
+}
+
+impl Env {
+    fn settings(&self, s: &Server, host: &str, port: u16) -> Settings {
+        let nz = |v| NonZeroU32::new(v).unwrap();
+        let mut st = Settings::default();
+        st.lftp.remote_address = host.into();
+        st.lftp.remote_port = std::num::NonZeroU16::new(port).unwrap();
+        st.lftp.remote_username = s.user.clone();
+        st.lftp.remote_password = Secret::new(&s.password);
+        st.lftp.remote_path = self.remote_root.clone();
+        st.lftp.local_path = self.local.to_string_lossy().into_owned();
+        st.controller.interval_ms_remote_scan = nz(500);
+        st.controller.interval_ms_local_scan = nz(300);
+        st.controller.interval_ms_downloading_scan = nz(200);
+        st
+    }
+
+    fn start(&self, settings: &Settings) -> SupervisorHandle {
+        let (mut store, _) = Store::open(&self.config_dir).unwrap();
+        store.save_settings(settings).unwrap();
+        let backend = LftpBackend {
+            known_hosts: self.config_dir.join("known_hosts"),
+        };
+        spawn(store, backend, SupervisorConfig::default())
+    }
+
+    /// Checks local files against the seedbox with sha256 on both sides.
+    async fn assert_same(&self, s: &Server, name: &str) {
+        let mut c = SshClient::new(s.target());
+        let q = seedsync_remote::ssh::shell_quote(&format!("{}/{name}", self.remote_root));
+        let out = c
+            .exec(
+                &format!("find {q} -type f -exec sha256sum {{}} + | sort -k2"),
+                T,
+            )
+            .await
+            .unwrap();
+        c.close().await;
+        let remote = String::from_utf8(out.stdout).unwrap();
+        let mut n = 0;
+        for line in remote.lines() {
+            let (sum, path) = line.split_once("  ").unwrap();
+            let rel = path
+                .strip_prefix(&format!("{}/", self.remote_root))
+                .unwrap();
+            assert_eq!(sha256(&self.local.join(rel)), sum, "{rel}");
+            n += 1;
+        }
+        assert!(n > 0);
+    }
+}
+
+fn sha256(path: &Path) -> String {
+    Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+async fn wait_for(
+    h: &SupervisorHandle,
+    what: &str,
+    secs: u64,
+    cond: impl Fn(&Snapshot) -> bool,
+) -> Arc<Snapshot> {
+    let mut rx = h.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        {
+            let snap = rx.borrow_and_update().clone();
+            if cond(&snap) {
+                return snap;
+            }
+        }
+        if !matches!(
+            tokio::time::timeout_at(deadline, rx.changed()).await,
+            Ok(Ok(()))
+        ) {
+            panic!("timed out waiting for: {what}\n{:#?}", h.snapshot());
+        }
+    }
+}
+
+fn state(s: &Snapshot, name: &str) -> Option<FileState> {
+    s.files.iter().find(|f| f.name == name).map(|f| f.state)
+}
+
+fn all_done(s: &Snapshot) -> bool {
+    ["big.bin", "Show S01"]
+        .iter()
+        .all(|n| state(s, n) == Some(FileState::Downloaded))
+}
+
+#[tokio::test]
+async fn syncs_restarts_mid_download_and_protects_moved_files() {
+    let Some(s) = server() else { return };
+    let e = env(&s).await;
+
+    // A slow link so the restart lands mid-download.
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(5);
+    let slow = e.settings(&s, "127.0.0.1", proxy.port);
+    let h = e.start(&slow);
+    wait_for(&h, "downloading with bytes on disk", 60, |snap| {
+        snap.remote == RemoteState::Connected
+            && snap.files.iter().any(|f| {
+                f.name == "big.bin"
+                    && f.state == FileState::Downloading
+                    && f.local_size.unwrap_or(0) > 0
+            })
+    })
+    .await;
+    h.shutdown().await;
+    let partial = std::fs::metadata(e.local.join("big.bin")).unwrap().len();
+    assert!(partial < BIG, "restart must land mid-download");
+
+    // Restart on a direct link: the saved queue resumes and finishes.
+    let fast = e.settings(&s, &s.host, s.port);
+    let h = e.start(&fast);
+    let snap = wait_for(&h, "everything downloaded", 120, all_done).await;
+    assert!(snap.problems.is_empty(), "{:?}", snap.problems);
+    e.assert_same(&s, "big.bin").await;
+    e.assert_same(&s, "Show S01").await;
+    h.shutdown().await;
+
+    // Move an episode out, restart: it must not come back on its own.
+    std::fs::remove_file(e.local.join("Show S01/e01.mkv")).unwrap();
+    let h = e.start(&fast);
+    let snap = wait_for(&h, "listed as previously downloaded", 60, |snap| {
+        snap.previously_downloaded
+            .iter()
+            .any(|p| p.name == "Show S01" && p.protected)
+    })
+    .await;
+    assert!(snap.queue.is_empty());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !e.local.join("Show S01/e01.mkv").exists(),
+        "moved file came back"
+    );
+
+    // Download again brings it back.
+    h.download_again("Show S01").await.unwrap();
+    wait_for(&h, "downloaded again", 60, |snap| {
+        state(snap, "Show S01") == Some(FileState::Downloaded)
+    })
+    .await;
+    e.assert_same(&s, "Show S01").await;
+    h.shutdown().await;
+}

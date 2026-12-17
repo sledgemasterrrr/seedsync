@@ -247,6 +247,18 @@ impl LftpEngine {
 pub struct StopHandle(watch::Sender<bool>);
 
 impl StopHandle {
+    /// A new handle and the receiver an engine watches. For engines other
+    /// than lftp.
+    pub fn new() -> (Self, watch::Receiver<bool>) {
+        let (tx, rx) = watch::channel(false);
+        (Self(tx), rx)
+    }
+
+    /// True once [`StopHandle::stop`] was called.
+    pub fn is_stopped(&self) -> bool {
+        *self.0.borrow()
+    }
+
     /// Asks the transfer to stop. [`RunningTransfer::wait`] then returns
     /// [`TransferErrorKind::Stopped`]. What is on disk is kept, so a later
     /// start resumes.
