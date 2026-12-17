@@ -13,8 +13,8 @@
 </script>
 
 <section class="card">
-  <h2>SeedSync</h2>
-  <p class="muted">Syncs files from your seedbox to this machine over SSH, with automatic retries and repair.</p>
+  <h2>SeedSync Revamped</h2>
+  <p class="muted">Syncs files from your seedbox to this machine over SSH, with automatic retries and repair. A rewrite of SeedSync in Rust.</p>
   {#if error}
     <p class="bad">{error}</p>
   {:else if about}

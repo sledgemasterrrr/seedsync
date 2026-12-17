@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# SeedSync image for amd64 and arm64. Build from the repository root:
+# SeedSync Revamped image for amd64 and arm64. Build from the repository root:
 #   docker build -f packaging/docker/Dockerfile -t seedsync .
 #
 # Ubuntu 26.04 LTS is the base because it ships lftp 4.9.3 (the oldest
@@ -32,8 +32,8 @@ RUN rm -f rust-toolchain.toml \
 FROM ubuntu:26.04
 
 ARG VERSION=dev
-LABEL org.opencontainers.image.title="SeedSync" \
-      org.opencontainers.image.description="Fast, self-healing sync from your seedbox" \
+LABEL org.opencontainers.image.title="SeedSync Revamped" \
+      org.opencontainers.image.description="SeedSync rewritten in Rust: fast, self-healing sync from your seedbox" \
       org.opencontainers.image.source="https://github.com/sledgemasterrrr/seedsync" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}"

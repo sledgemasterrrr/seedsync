@@ -8,7 +8,7 @@
 # v0.8.6 used, so an upgrade picks up the old settings on first start.
 
 [Unit]
-Description=SeedSync: fast, self-healing sync from your seedbox
+Description=SeedSync Revamped: fast, self-healing sync from your seedbox
 Documentation=https://github.com/sledgemasterrrr/seedsync
 Wants=network-online.target
 After=network-online.target local-fs.target

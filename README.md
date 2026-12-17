@@ -1,6 +1,8 @@
-# SeedSync
+<p align="center"><img src="docs/images/logo.svg" alt="SeedSync Revamped" width="560"></p>
 
-SeedSync syncs files from a remote Linux server, like your seedbox, to your
+# SeedSync Revamped
+
+SeedSync Revamped is SeedSync rewritten in Rust. It syncs files from a remote Linux server, like your seedbox, to your
 local machine. It scans the remote side, queues new files (automatically if you
 like), downloads them fast and can extract archives when they land.
 

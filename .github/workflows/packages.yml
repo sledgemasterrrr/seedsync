@@ -18,9 +18,16 @@ permissions:
   contents: read
 
 env:
-  IMAGE: ghcr.io/${{ github.repository }}
+  IMAGE: ghcr.io/${{ github.repository_owner }}/seedsync-revamped
 
 jobs:
+  unraid:
+    name: Unraid template
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 packaging/unraid/check-template.py
+
   image:
     name: Docker image (${{ matrix.arch }})
     strategy:

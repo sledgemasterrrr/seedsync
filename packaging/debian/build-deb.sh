@@ -43,8 +43,8 @@ Suggests: 7zip-rar
 Section: net
 Priority: optional
 Homepage: https://github.com/sledgemasterrrr/seedsync
-Description: fast, self-healing sync from your seedbox
- SeedSync keeps a local folder in sync with a folder on your seedbox over
+Description: SeedSync Revamped: fast, self-healing sync from your seedbox
+ SeedSync Revamped is SeedSync rewritten in Rust. It keeps a local folder in sync with a folder on your seedbox over
  SSH (SFTP). It downloads new files automatically, resumes after any
  interruption, extracts archives and is run from a web page on port 8800.
  This version replaces SeedSync 0.8.6 and keeps its settings and history.

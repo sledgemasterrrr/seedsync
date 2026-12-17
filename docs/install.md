@@ -1,6 +1,6 @@
-# Installing SeedSync
+# Installing SeedSync Revamped
 
-SeedSync runs in Docker (amd64 and arm64, including Unraid) or as a
+SeedSync Revamped (SeedSync rewritten in Rust) runs in Docker (amd64 and arm64, including Unraid) or as a
 Debian/Ubuntu package. Either way, open `http://<server>:8800` afterwards
 and fill in the Settings page. Everything travels over SSH (SFTP), so the
 seedbox only needs SSH access.
@@ -9,7 +9,7 @@ seedbox only needs SSH access.
 
 1. In the Docker tab choose **Add Container** and paste this into
    **Template**:
-   `https://raw.githubusercontent.com/sledgemasterrrr/seedsync/master/packaging/unraid/seedsync.xml`
+   `https://raw.githubusercontent.com/sledgemasterrrr/seedsync/master/packaging/unraid/seedsync-revamped.xml`
 2. Check the two folders:
    - **Appdata** (`/config`): settings and history. To move over from
      SeedSync 0.8.6, point this at the old container's appdata folder.
@@ -30,7 +30,7 @@ docker run -d --name seedsync --restart unless-stopped \
   -e PUID=1000 -e PGID=1000 \
   -v /path/to/config:/config \
   -v /path/to/downloads:/downloads \
-  ghcr.io/sledgemasterrrr/seedsync:latest
+  ghcr.io/sledgemasterrrr/seedsync-revamped:latest
 ```
 
 | Setting | Meaning |

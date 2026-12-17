@@ -2,7 +2,7 @@
 
 | Folder | Ships | Tested by |
 | --- | --- | --- |
-| `docker/` | Docker image for amd64 and arm64 (`ghcr.io/sledgemasterrrr/seedsync`) | `docker/test-image.sh` |
+| `docker/` | Docker image for amd64 and arm64 (`ghcr.io/sledgemasterrrr/seedsync-revamped`) | `docker/test-image.sh` |
 | `unraid/` | Unraid template and icon | XML checked in CI |
 | `debian/` | Debian/Ubuntu package (`seedsync_<version>_<arch>.deb`) | `debian/test-deb.sh` |
 | `systemd/` | The service unit the Debian package installs | `systemd-analyze verify` in `test-deb.sh` |
