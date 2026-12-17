@@ -1,6 +1,8 @@
 //! SeedSync entry point: runs the service (supervisor plus web UI), or
-//! imports settings and state from SeedSync v0.8.6.
+//! imports settings and state from SeedSync v0.8.6, or times the two
+//! download engines against the seedbox.
 
+mod bench;
 mod run;
 
 use seedsync_core::Settings;
@@ -12,6 +14,7 @@ const HELP: &str = "\
 Usage:
   seedsync [run] [--config-dir <DIR>]
   seedsync import-legacy --from <OLD_CONFIG_DIR> --config-dir <NEW_CONFIG_DIR>
+  seedsync benchmark <NAME> [--runs <N>] [--dir <DIR>] [--config-dir <DIR>]
   seedsync --version
 
 Commands:
@@ -23,6 +26,9 @@ Commands:
   import-legacy   Import settings.cfg, controller.persist and autoqueue.persist
                   from SeedSync v0.8.6 into the new database. The old files are
                   only read, never changed.
+  benchmark       Download one seedbox file or folder with lftp and with
+                  SeedSync's own downloader and compare their speed
+                  (seedsync benchmark --help for details).
 
 Environment:
   SEEDSYNC_BIND   Address the web UI listens on (default 0.0.0.0)
@@ -68,6 +74,19 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("benchmark") => {
+            if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+                println!("{}", bench::HELP);
+                return ExitCode::SUCCESS;
+            }
+            match bench::main(&args[1..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(other) => {
             eprintln!("unknown argument: {other} (try --help)");
             ExitCode::from(2)

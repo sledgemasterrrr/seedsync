@@ -738,6 +738,9 @@ impl<F: BackendFactory> Supervisor<F> {
                     if let Err(e) = self.store.set_value(HOST_KEY, &key) {
                         self.set_problem(Problem::database(e.to_string()));
                     }
+                    // Downloads from now on check the same key (the native
+                    // engine logs in itself).
+                    self.engine = Arc::new(self.factory.build(&self.settings, Some(key)).engine);
                 }
             }
             Err(e) => {
@@ -1079,6 +1082,11 @@ impl<F: BackendFactory> Supervisor<F> {
             self.local.clear();
             self.local_scanned = false;
             self.rebuild_backend();
+        } else {
+            // Engine choice and its options apply to the next download;
+            // running ones keep the engine they started with.
+            let pinned = self.store.value(HOST_KEY).ok().flatten();
+            self.engine = Arc::new(self.factory.build(&self.settings, pinned).engine);
         }
         // Anything that was waiting on a setting gets another go.
         self.problems.retain(|id, _| {

@@ -11,7 +11,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, reload};
 
-fn config_dir(args: &[String]) -> Result<PathBuf, String> {
+pub(crate) fn config_dir(args: &[String]) -> Result<PathBuf, String> {
     match args {
         [] => {}
         [flag, dir] if flag == "--config-dir" => return Ok(PathBuf::from(dir)),

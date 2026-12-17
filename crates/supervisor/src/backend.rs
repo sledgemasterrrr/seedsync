@@ -1,10 +1,11 @@
 //! What the supervisor drives: a seedbox lister and a transfer engine, built
 //! from settings. Tests swap in fakes.
 
+use seedsync_core::TransferEngine;
 use seedsync_core::{ScannedFile, Settings};
 use seedsync_extract::{ExtractError, Extractor};
 use seedsync_remote::{RemoteError, RemoteScanner, SshClient, SshTarget};
-use seedsync_transfer::{Engine, LftpConfig, LftpEngine};
+use seedsync_transfer::{AnyEngine, Engine, LftpConfig, LftpEngine, SftpConfig, SftpEngine};
 use std::future::Future;
 use std::path::PathBuf;
 use tokio::sync::watch;
@@ -124,7 +125,7 @@ pub trait BackendFactory: Send + 'static {
     fn unpacker(&self) -> Self::Unpacker;
 }
 
-/// The real backend: SSH scanning and lftp downloads.
+/// The real backend: SSH scanning, and lftp or native SFTP downloads.
 #[derive(Debug, Clone)]
 pub struct LftpBackend {
     /// SeedSync's own known_hosts file for lftp's ssh.
@@ -132,7 +133,7 @@ pub struct LftpBackend {
 }
 
 impl BackendFactory for LftpBackend {
-    type Engine = LftpEngine;
+    type Engine = AnyEngine;
     type Lister = RemoteScanner;
     type Unpacker = SevenZipUnpacker;
 
@@ -140,14 +141,20 @@ impl BackendFactory for LftpBackend {
         &self,
         settings: &Settings,
         pinned_host_key: Option<String>,
-    ) -> Backend<LftpEngine, RemoteScanner> {
+    ) -> Backend<AnyEngine, RemoteScanner> {
         let mut target = SshTarget::from_settings(settings);
         target.pinned_host_key = pinned_host_key;
+        let engine = match settings.lftp.transfer_engine {
+            TransferEngine::Lftp => AnyEngine::Lftp(LftpEngine::new(LftpConfig::from_settings(
+                settings,
+                self.known_hosts.clone(),
+            ))),
+            // Same login and the same pinned host key as the seedbox scan.
+            TransferEngine::Native => {
+                AnyEngine::Native(SftpEngine::new(SftpConfig::new(target.clone())))
+            }
+        };
         let lister = RemoteScanner::new(SshClient::new(target), settings.lftp.remote_path.clone());
-        let engine = LftpEngine::new(LftpConfig::from_settings(
-            settings,
-            self.known_hosts.clone(),
-        ));
         Backend { engine, lister }
     }
 

@@ -2,7 +2,7 @@
 // and input type, grouped by what the user is trying to do. Keys match
 // crates/core/src/settings.rs.
 
-export type Kind = "text" | "number" | "bool" | "secret";
+export type Kind = "text" | "number" | "bool" | "secret" | "select";
 
 export interface Field {
   section: string;
@@ -12,6 +12,8 @@ export interface Field {
   kind: Kind;
   placeholder?: string;
   min?: number;
+  /** The choices for a "select" field. */
+  options?: { value: string; label: string }[];
   /** Only shown when this other bool field is on (true) or off (false). */
   when?: { key: string; is: boolean };
 }
@@ -105,6 +107,17 @@ export const GROUPS: Group[] = [
         label: "Download to a temporary name first",
         help: "Files get their real name only when complete, so other apps never pick up half a file.",
         kind: "bool",
+      },
+      {
+        section: L,
+        key: "transfer_engine",
+        label: "Download engine",
+        help: "lftp is the tried and tested default. SeedSync's own downloader also uses SFTP and is often faster on far-away seedboxes. Either one can finish a download the other started.",
+        kind: "select",
+        options: [
+          { value: "lftp", label: "lftp (default)" },
+          { value: "native", label: "SeedSync downloader" },
+        ],
       },
     ],
   },
