@@ -3,6 +3,8 @@
 //! download engines against the seedbox.
 
 mod bench;
+mod health;
+mod owner;
 mod run;
 
 use seedsync_core::Settings;
@@ -15,6 +17,7 @@ Usage:
   seedsync [run] [--config-dir <DIR>]
   seedsync import-legacy --from <OLD_CONFIG_DIR> --config-dir <NEW_CONFIG_DIR>
   seedsync benchmark <NAME> [--runs <N>] [--dir <DIR>] [--config-dir <DIR>]
+  seedsync healthcheck [--config-dir <DIR>]
   seedsync --version
 
 Commands:
@@ -29,9 +32,14 @@ Commands:
   benchmark       Download one seedbox file or folder with lftp and with
                   SeedSync's own downloader and compare their speed
                   (seedsync benchmark --help for details).
+  healthcheck     Exit 0 if the web UI of a running SeedSync answers (used by
+                  the Docker image's health check).
 
 Environment:
   SEEDSYNC_BIND   Address the web UI listens on (default 0.0.0.0)
+  SEEDSYNC_DEFAULT_LOCAL_PATH
+                  Download folder to use when none is set yet (the Docker
+                  image sets /downloads)
   RUST_LOG        Log detail, for example debug
 
 Options:
@@ -87,6 +95,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("healthcheck") => match health::main(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("unhealthy: {msg}");
+                ExitCode::FAILURE
+            }
+        },
         Some(other) => {
             eprintln!("unknown argument: {other} (try --help)");
             ExitCode::from(2)
@@ -116,14 +131,20 @@ fn import_legacy(args: &[String]) -> Result<(), String> {
         return Err(format!("{} is not a folder", from.display()));
     }
 
-    let (mut store, open) = Store::open(&config_dir).map_err(|e| e.to_string())?;
+    let result = import_into(&from, &config_dir);
+    owner::match_config_owner(&config_dir);
+    result
+}
+
+fn import_into(from: &std::path::Path, config_dir: &std::path::Path) -> Result<(), String> {
+    let (mut store, open) = Store::open(config_dir).map_err(|e| e.to_string())?;
     if let Some(moved) = open.moved_damaged_db_to {
         println!(
             "note: the existing database was damaged and was moved to {}",
             moved.display()
         );
     }
-    let report = store.import_legacy(&from).map_err(|e| e.to_string())?;
+    let report = store.import_legacy(from).map_err(|e| e.to_string())?;
     if report.found_nothing() {
         return Err(format!(
             "no SeedSync v0.8.6 files found in {}",

@@ -155,9 +155,13 @@ jobs:
           cfg=$(mktemp -d)
           SEEDSYNC_CONFIG_DIR="$cfg" SEEDSYNC_BIND=127.0.0.1 ./target/release/seedsync &
           pid=$!
-          for i in $(seq 1 50); do curl -fsS http://127.0.0.1:8800/healthz && break; sleep 0.2; done
-          curl -fsS http://127.0.0.1:8800/api/about | tee /dev/stderr | grep -q '"ui_built":true'
-          curl -fsS http://127.0.0.1:8800/ | grep -q '/assets/index-'
+          for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8800/healthz && break; sleep 0.2; done
+          ./target/release/seedsync healthcheck --config-dir "$cfg"
+          about=$(curl -fsS http://127.0.0.1:8800/api/about)
+          echo "$about"
+          grep -q '"ui_built":true' <<<"$about"
+          page=$(curl -fsS http://127.0.0.1:8800/)
+          grep -q '/assets/index-' <<<"$page"
           kill -TERM "$pid"
           wait "$pid"
       - name: Binary size

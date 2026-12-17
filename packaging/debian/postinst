@@ -1,0 +1,32 @@
+#!/bin/sh
+set -e
+# shellcheck source=/dev/null
+. /usr/share/debconf/confmodule
+
+OVERRIDE_DIR=/etc/systemd/system/seedsync.service.d
+OVERRIDE_FILE=$OVERRIDE_DIR/override.conf
+
+if [ "$1" = configure ]; then
+    db_get seedsync/username
+    user="$RET"
+    if [ -z "$user" ] || [ "$user" = root ]; then
+        rm -f "$OVERRIDE_FILE"
+    else
+        home=$(getent passwd "$user" | cut -d: -f6 || true)
+        if [ -z "$home" ]; then
+            echo "SeedSync: user '$user' does not exist; the service will run as root." >&2
+            echo "Run 'sudo dpkg-reconfigure seedsync' after creating the user." >&2
+            rm -f "$OVERRIDE_FILE"
+        else
+            mkdir -p "$OVERRIDE_DIR"
+            printf '[Service]\nUser=%s\nEnvironment="HOME=%s"\n' "$user" "$home" >"$OVERRIDE_FILE"
+        fi
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null || true
+        systemctl enable seedsync.service >/dev/null || true
+        systemctl restart seedsync.service || true
+    fi
+fi
+db_stop

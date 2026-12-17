@@ -1,0 +1,36 @@
+# SeedSync service, installed by the Debian package.
+#
+# It runs as the user picked when the package was installed (asked once,
+# like SeedSync v0.8.6). That choice is kept in
+# /etc/systemd/system/seedsync.service.d/override.conf; change it with
+#   sudo dpkg-reconfigure seedsync
+# Settings and history live in that user's ~/.seedsync, the same folder
+# v0.8.6 used, so an upgrade picks up the old settings on first start.
+
+[Unit]
+Description=SeedSync Revamped: fast, self-healing sync from your seedbox
+Documentation=https://github.com/sledgemasterrrr/seedsync
+Wants=network-online.target
+After=network-online.target local-fs.target
+
+[Service]
+Type=simple
+User=root
+Environment=HOME=/root
+ExecStart=/bin/sh -c 'exec /usr/bin/seedsync run --config-dir "$HOME/.seedsync"'
+Restart=on-failure
+RestartSec=5
+# SeedSync stops lftp itself and saves where every download got to.
+KillMode=mixed
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

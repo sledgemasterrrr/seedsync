@@ -24,7 +24,7 @@ pub use settings::{Secret, SettingError, Settings, TransferEngine};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The product name shown in logs and the UI.
-pub const APP_NAME: &str = "SeedSync";
+pub const APP_NAME: &str = "SeedSync Revamped";
 
 #[cfg(test)]
 mod tests {

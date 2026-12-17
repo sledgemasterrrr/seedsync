@@ -63,7 +63,7 @@
   <div class="inner">
     <a class="brand" href="#/files">
       <img src="/favicon.svg" alt="" width="26" height="26" />
-      <span>SeedSync</span>
+      <span>SeedSync Revamped</span>
     </a>
     <nav aria-label="Pages">
       {#each NAV as n (n.page)}
@@ -261,6 +261,9 @@
     width: 100%;
     height: auto;
     justify-content: flex-start;
+    flex-wrap: wrap;
+    white-space: normal;
+    text-align: left;
     padding: 10px 14px;
     margin-bottom: 16px;
     border-color: var(--warn);
