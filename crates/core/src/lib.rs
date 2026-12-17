@@ -1,7 +1,16 @@
 //! Core types shared by every SeedSync crate.
 //!
-//! This crate has no I/O. It will hold the file model, file states, events and
-//! settings types (plan section 2).
+//! This crate has no I/O. It holds the file model and file states, the rules for
+//! which commands are allowed in which state, auto-queue pattern matching and
+//! the settings types with their validation.
+
+pub mod file;
+pub mod pattern;
+pub mod settings;
+
+pub use file::{Command, CommandError, FileState, ModelError, ModelFile};
+pub use pattern::{AutoQueuePattern, PatternError};
+pub use settings::{Secret, SettingError, Settings};
 
 /// The version of this SeedSync build, taken from the workspace `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

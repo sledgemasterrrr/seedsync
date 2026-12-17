@@ -1,4 +1,449 @@
 //! Persistent storage for SeedSync state and settings.
 //!
-//! Planned (section 2): SQLite store in write-ahead-log mode, and a one-time
-//! importer for legacy `settings.cfg`, `controller.persist` and `autoqueue.persist`.
+//! Everything lives in one SQLite database (`seedsync.db`) in the config
+//! folder. Each change is a transaction, the database runs in write-ahead-log
+//! mode with full sync, and a damaged database is moved aside and replaced
+//! with a fresh one instead of stopping the app.
+//!
+//! [`legacy`] imports `settings.cfg`, `controller.persist` and
+//! `autoqueue.persist` from SeedSync v0.8.6 without touching the originals.
+
+pub mod legacy;
+mod schema;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use seedsync_core::{AutoQueuePattern, SettingError, Settings};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use legacy::ImportReport;
+
+/// File name of the database inside the config folder.
+pub const DB_FILE_NAME: &str = "seedsync.db";
+
+/// Errors from the store.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// SQLite failed.
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// A file could not be read, written or moved.
+    #[error("{action} {path}: {source}")]
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// The database was written by a newer SeedSync.
+    #[error(
+        "the database at {path} is from a newer SeedSync (schema {found}, this build knows {supported}); \
+         upgrade SeedSync or restore an older backup"
+    )]
+    TooNew {
+        path: PathBuf,
+        found: i64,
+        supported: i64,
+    },
+    /// A setting value was invalid.
+    #[error(transparent)]
+    Setting(#[from] SettingError),
+}
+
+/// What happened while opening the store.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OpenReport {
+    /// If the old database was damaged, where it was moved to. A fresh
+    /// database was created in its place.
+    pub moved_damaged_db_to: Option<PathBuf>,
+}
+
+/// Which list of file names a name belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileList {
+    /// Files that finished downloading.
+    Downloaded,
+    /// Files that were extracted.
+    Extracted,
+}
+
+impl FileList {
+    fn table(self) -> &'static str {
+        match self {
+            FileList::Downloaded => "downloaded_files",
+            FileList::Extracted => "extracted_files",
+        }
+    }
+}
+
+/// The SeedSync database.
+#[derive(Debug)]
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Opens or creates `seedsync.db` in `config_dir`.
+    ///
+    /// If the existing file is damaged it is renamed to
+    /// `seedsync.db.damaged.N` (with its `-wal` and `-shm` files) and a fresh
+    /// database is created, so the app keeps running. The report says so.
+    pub fn open(config_dir: &Path) -> Result<(Self, OpenReport), StoreError> {
+        std::fs::create_dir_all(config_dir).map_err(|source| StoreError::Io {
+            action: "creating",
+            path: config_dir.to_owned(),
+            source,
+        })?;
+        let path = config_dir.join(DB_FILE_NAME);
+        let mut report = OpenReport::default();
+        let store = match Self::open_file(&path) {
+            Ok(store) => store,
+            Err(err) if is_damage(&err) => {
+                report.moved_damaged_db_to = Some(move_aside(&path)?);
+                Self::open_file(&path)?
+            }
+            Err(err) => return Err(err),
+        };
+        Ok((store, report))
+    }
+
+    /// A store that lives only in memory, for tests.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        schema::migrate(&mut conn, Path::new(":memory:"))?;
+        Ok(Self { conn })
+    }
+
+    fn open_file(path: &Path) -> Result<Self, StoreError> {
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some(check),
+            )));
+        }
+        schema::migrate(&mut conn, path)?;
+        Ok(Self { conn })
+    }
+
+    // ---- settings ----
+
+    /// Loads settings. Keys not in the database get their defaults. A stored
+    /// value that is no longer valid also falls back to its default, and is
+    /// returned in the list so it can be logged.
+    pub fn load_settings(&self) -> Result<(Settings, Vec<SettingError>), StoreError> {
+        let mut settings = Settings::default();
+        let mut problems = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT section, key, value FROM settings ORDER BY section, key")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (section, key, value) = row?;
+            if let Err(e) = settings.set(&section, &key, &value) {
+                problems.push(e);
+            }
+        }
+        Ok((settings, problems))
+    }
+
+    /// Saves every setting in one transaction.
+    pub fn save_settings(&mut self, settings: &Settings) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        write_settings(&tx, settings)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Validates and saves one setting from text, and returns the updated
+    /// settings. Nothing is saved if the value is invalid.
+    pub fn set_setting(
+        &mut self,
+        section: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<Settings, StoreError> {
+        let (mut settings, _) = self.load_settings()?;
+        settings.set(section, key, value)?;
+        let stored = settings.get(section, key)?;
+        self.conn.execute(
+            "INSERT INTO settings (section, key, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT (section, key) DO UPDATE SET value = excluded.value",
+            params![section, key, stored],
+        )?;
+        Ok(settings)
+    }
+
+    // ---- downloaded and extracted file names ----
+
+    /// Records a file name in a list. Returns false if it was already there.
+    pub fn add_file(&self, list: FileList, name: &str) -> Result<bool, StoreError> {
+        let sql = format!(
+            "INSERT OR IGNORE INTO {} (name, recorded_at) VALUES (?1, ?2)",
+            list.table()
+        );
+        Ok(self.conn.execute(&sql, params![name, now()])? == 1)
+    }
+
+    /// Removes a file name from a list. Returns false if it was not there.
+    pub fn remove_file(&self, list: FileList, name: &str) -> Result<bool, StoreError> {
+        let sql = format!("DELETE FROM {} WHERE name = ?1", list.table());
+        Ok(self.conn.execute(&sql, params![name])? == 1)
+    }
+
+    /// Every file name in a list, sorted.
+    pub fn files(&self, list: FileList) -> Result<BTreeSet<String>, StoreError> {
+        let sql = format!("SELECT name FROM {}", list.table());
+        let mut stmt = self.conn.prepare(&sql)?;
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(names)
+    }
+
+    // ---- auto-queue patterns ----
+
+    /// Adds a pattern. Returns false if it was already there.
+    pub fn add_pattern(&self, pattern: &AutoQueuePattern) -> Result<bool, StoreError> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO autoqueue_patterns (pattern) VALUES (?1)",
+            params![pattern.as_str()],
+        )? == 1)
+    }
+
+    /// Removes a pattern. Returns false if it was not there.
+    pub fn remove_pattern(&self, pattern: &AutoQueuePattern) -> Result<bool, StoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM autoqueue_patterns WHERE pattern = ?1",
+            params![pattern.as_str()],
+        )? == 1)
+    }
+
+    /// Every pattern, in the order they were added. Rows that are no longer
+    /// valid patterns are skipped.
+    pub fn patterns(&self) -> Result<Vec<AutoQueuePattern>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT pattern FROM autoqueue_patterns ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(p) = AutoQueuePattern::new(row?) {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
+    // ---- legacy import ----
+
+    /// True once a legacy import has completed.
+    pub fn legacy_import_done(&self) -> Result<bool, StoreError> {
+        Ok(self.meta(legacy::META_IMPORTED_AT)?.is_some())
+    }
+
+    /// Imports SeedSync v0.8.6 files from `legacy_config_dir`. See [`legacy`].
+    pub fn import_legacy(&mut self, legacy_config_dir: &Path) -> Result<ImportReport, StoreError> {
+        legacy::import(self, legacy_config_dir)
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+}
+
+fn write_settings(conn: &Connection, settings: &Settings) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare(
+        "INSERT INTO settings (section, key, value) VALUES (?1, ?2, ?3)
+         ON CONFLICT (section, key) DO UPDATE SET value = excluded.value",
+    )?;
+    for (section, key, value) in settings.entries() {
+        stmt.execute(params![section, key, value])?;
+    }
+    Ok(())
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn is_damage(err: &StoreError) -> bool {
+    match err {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => matches!(
+            e.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        ),
+        _ => false,
+    }
+}
+
+/// Renames a damaged database and its side files to the first free
+/// `<name>.damaged.N` and returns the new path of the main file.
+fn move_aside(path: &Path) -> Result<PathBuf, StoreError> {
+    let base = path.as_os_str().to_owned();
+    let mut n = 1u32;
+    let target = loop {
+        let mut candidate = base.clone();
+        candidate.push(format!(".damaged.{n}"));
+        let candidate = PathBuf::from(candidate);
+        if !candidate.exists() {
+            break candidate;
+        }
+        n += 1;
+    };
+    for suffix in ["", "-wal", "-shm"] {
+        let mut from = base.clone();
+        from.push(suffix);
+        let from = PathBuf::from(from);
+        if !from.exists() {
+            continue;
+        }
+        let mut to = target.clone().into_os_string();
+        to.push(suffix);
+        std::fs::rename(&from, &to).map_err(|source| StoreError::Io {
+            action: "moving damaged database",
+            path: from.clone(),
+            source,
+        })?;
+    }
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pat(p: &str) -> AutoQueuePattern {
+        AutoQueuePattern::new(p).unwrap()
+    }
+
+    #[test]
+    fn fresh_store_has_default_settings() {
+        let store = Store::open_in_memory().unwrap();
+        let (settings, problems) = store.load_settings().unwrap();
+        assert_eq!(settings, Settings::default());
+        assert!(problems.is_empty());
+    }
+
+    #[test]
+    fn settings_round_trip_and_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        s.lftp.remote_address = "seedbox.example".into();
+        s.lftp.remote_password = seedsync_core::Secret::new("p%ss");
+        s.web.port = std::num::NonZeroU16::new(9999).unwrap();
+        {
+            let (mut store, report) = Store::open(dir.path()).unwrap();
+            assert_eq!(report, OpenReport::default());
+            store.save_settings(&s).unwrap();
+        }
+        let (store, _) = Store::open(dir.path()).unwrap();
+        assert_eq!(store.load_settings().unwrap().0, s);
+    }
+
+    #[test]
+    fn set_setting_validates_before_saving() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert!(store.set_setting("Web", "port", "0").is_err());
+        assert!(store.set_setting("Nope", "x", "1").is_err());
+        assert_eq!(store.load_settings().unwrap().0, Settings::default());
+        let s = store.set_setting("Web", "port", "8081").unwrap();
+        assert_eq!(s.web.port.get(), 8081);
+        assert_eq!(store.load_settings().unwrap().0.web.port.get(), 8081);
+    }
+
+    #[test]
+    fn bad_stored_value_falls_back_to_default() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO settings VALUES ('Web', 'port', 'garbage'), ('Old', 'x', '1')",
+                [],
+            )
+            .unwrap();
+        let (settings, problems) = store.load_settings().unwrap();
+        assert_eq!(settings.web.port.get(), 8800);
+        assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn file_lists() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.add_file(FileList::Downloaded, "a").unwrap());
+        assert!(!store.add_file(FileList::Downloaded, "a").unwrap());
+        assert!(store.add_file(FileList::Downloaded, "b").unwrap());
+        assert!(store.add_file(FileList::Extracted, "a").unwrap());
+        assert_eq!(
+            store.files(FileList::Downloaded).unwrap(),
+            BTreeSet::from(["a".to_owned(), "b".to_owned()])
+        );
+        assert!(store.remove_file(FileList::Downloaded, "a").unwrap());
+        assert!(!store.remove_file(FileList::Downloaded, "a").unwrap());
+        assert_eq!(store.files(FileList::Downloaded).unwrap().len(), 1);
+        assert_eq!(store.files(FileList::Extracted).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn patterns_keep_order_and_dedupe() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.add_pattern(&pat("b")).unwrap());
+        assert!(store.add_pattern(&pat("a")).unwrap());
+        assert!(!store.add_pattern(&pat("b")).unwrap());
+        assert_eq!(store.patterns().unwrap(), vec![pat("b"), pat("a")]);
+        assert!(store.remove_pattern(&pat("b")).unwrap());
+        assert!(!store.remove_pattern(&pat("b")).unwrap());
+        assert_eq!(store.patterns().unwrap(), vec![pat("a")]);
+    }
+
+    #[test]
+    fn damaged_database_is_moved_aside_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DB_FILE_NAME);
+        std::fs::write(&db, vec![0xAB; 8192]).unwrap();
+        let (store, report) = Store::open(dir.path()).unwrap();
+        let moved = report.moved_damaged_db_to.unwrap();
+        assert_eq!(moved, dir.path().join("seedsync.db.damaged.1"));
+        assert_eq!(std::fs::read(&moved).unwrap(), vec![0xAB; 8192]);
+        assert_eq!(store.load_settings().unwrap().0, Settings::default());
+        drop(store);
+        // A second damaged file goes to the next free name.
+        std::fs::write(&db, vec![0xCD; 8192]).unwrap();
+        let (_, report) = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            report.moved_damaged_db_to.unwrap(),
+            dir.path().join("seedsync.db.damaged.2")
+        );
+    }
+
+    #[test]
+    fn newer_schema_is_refused_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Store::open(dir.path()).unwrap());
+        {
+            let conn = Connection::open(dir.path().join(DB_FILE_NAME)).unwrap();
+            conn.pragma_update(None, "user_version", 999).unwrap();
+        }
+        let err = Store::open(dir.path()).unwrap_err();
+        assert!(
+            matches!(err, StoreError::TooNew { found: 999, .. }),
+            "{err}"
+        );
+    }
+}

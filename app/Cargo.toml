@@ -12,6 +12,7 @@ publish.workspace = true
 seedsync-core.workspace = true
 seedsync-web.workspace = true
 seedsync-supervisor.workspace = true
+seedsync-store.workspace = true
 
 [lints]
 workspace = true
