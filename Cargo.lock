@@ -1509,11 +1509,18 @@ dependencies = [
 name = "seedsync-supervisor"
 version = "0.1.0"
 dependencies = [
+ "rand",
  "seedsync-core",
- "seedsync-extract",
  "seedsync-remote",
  "seedsync-store",
+ "seedsync-test-support",
  "seedsync-transfer",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -1,0 +1,787 @@
+//! Supervisor behaviour with a scripted engine and seedbox, so every failure
+//! class can be produced on demand and checked quickly.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use seedsync_core::{AutoQueuePattern, Command, FileState, ScannedFile, Settings};
+use seedsync_remote::RemoteError;
+use seedsync_store::Store;
+use seedsync_supervisor::{
+    Backend, BackendFactory, FixAction, ProblemId, RemoteLister, RemoteState, Snapshot,
+    SupervisorConfig, SupervisorHandle, spawn,
+};
+use seedsync_transfer::{
+    Engine, StopHandle, Transfer, TransferError, TransferErrorKind as K, TransferJob,
+};
+use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+
+// ---------- a scripted seedbox and engine ----------
+
+#[derive(Debug, Clone, Copy)]
+enum Plan {
+    /// Write the file and finish.
+    Succeed,
+    /// Fail at once with this class.
+    Fail(K),
+    /// Write nothing and wait until stopped.
+    Hang,
+}
+
+#[derive(Debug, Default)]
+struct World {
+    remote: Vec<ScannedFile>,
+    remote_error: Option<fn() -> RemoteError>,
+    scans: usize,
+    plans: HashMap<String, VecDeque<Plan>>,
+    started: Vec<String>,
+    running_now: usize,
+    max_running: usize,
+    forgot_key: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Fake(Arc<Mutex<World>>);
+
+impl Fake {
+    fn new() -> Self {
+        Self(Arc::default())
+    }
+    fn with<T>(&self, f: impl FnOnce(&mut World) -> T) -> T {
+        f(&mut self.0.lock().unwrap())
+    }
+    fn set_remote(&self, files: Vec<ScannedFile>) {
+        self.with(|w| w.remote = files);
+    }
+    fn plan(&self, name: &str, plans: &[Plan]) {
+        self.with(|w| w.plans.insert(name.into(), plans.iter().cloned().collect()));
+    }
+    fn started(&self, name: &str) -> usize {
+        self.with(|w| w.started.iter().filter(|n| *n == name).count())
+    }
+}
+
+#[derive(Debug)]
+struct FakeLister(Fake);
+
+impl RemoteLister for FakeLister {
+    async fn scan(&mut self) -> Result<Vec<ScannedFile>, RemoteError> {
+        self.0.with(|w| {
+            w.scans += 1;
+            match w.remote_error {
+                Some(make) => Err(make()),
+                None => Ok(w.remote.clone()),
+            }
+        })
+    }
+    fn host_key(&mut self) -> Option<String> {
+        Some("SHA256:fake".into())
+    }
+    async fn disconnect(&mut self) {}
+}
+
+#[derive(Debug)]
+struct FakeEngine(Fake);
+
+#[derive(Debug)]
+struct FakeTransfer {
+    world: Fake,
+    plan: Plan,
+    job: TransferJob,
+    stop: StopHandle,
+    stop_rx: watch::Receiver<bool>,
+}
+
+impl Engine for FakeEngine {
+    type Running = FakeTransfer;
+    async fn start(&self, job: &TransferJob) -> Result<FakeTransfer, TransferError> {
+        let plan = self.0.with(|w| {
+            w.started.push(job.name.clone());
+            w.running_now += 1;
+            w.max_running = w.max_running.max(w.running_now);
+            w.plans
+                .get_mut(&job.name)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(Plan::Succeed)
+        });
+        let (stop, stop_rx) = StopHandle::new();
+        Ok(FakeTransfer {
+            world: self.0.clone(),
+            plan,
+            job: job.clone(),
+            stop,
+            stop_rx,
+        })
+    }
+}
+
+impl Transfer for FakeTransfer {
+    fn stop_handle(&self) -> StopHandle {
+        self.stop.clone()
+    }
+    async fn wait(mut self) -> Result<(), TransferError> {
+        let size = self.job.expected_size.unwrap_or(1);
+        let result = match self.plan {
+            Plan::Succeed => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                // Copy what the seedbox has under that name.
+                let remote = self
+                    .world
+                    .with(|w| w.remote.iter().find(|f| f.name == self.job.name).cloned());
+                match remote {
+                    Some(tree) => write_tree(&self.job.local_dir, &tree),
+                    None => std::fs::write(
+                        self.job.local_dir.join(&self.job.name),
+                        vec![0u8; size as usize],
+                    )
+                    .unwrap(),
+                }
+                Ok(())
+            }
+            Plan::Fail(kind) => Err(TransferError {
+                kind,
+                message: format!("scripted {kind:?}"),
+            }),
+            Plan::Hang => {
+                while !*self.stop_rx.borrow() {
+                    if self.stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Err(TransferError {
+                    kind: K::Stopped,
+                    message: "stopped".into(),
+                })
+            }
+        };
+        self.world.with(|w| w.running_now -= 1);
+        result
+    }
+}
+
+fn write_tree(dir: &Path, f: &ScannedFile) {
+    let path = dir.join(&f.name);
+    if f.is_dir {
+        std::fs::create_dir_all(&path).unwrap();
+        for c in &f.children {
+            write_tree(&path, c);
+        }
+    } else {
+        std::fs::write(path, vec![0u8; f.size as usize]).unwrap();
+    }
+}
+
+impl BackendFactory for Fake {
+    type Engine = FakeEngine;
+    type Lister = FakeLister;
+    fn build(&self, _: &Settings, _: Option<String>) -> Backend<FakeEngine, FakeLister> {
+        Backend {
+            engine: FakeEngine(self.clone()),
+            lister: FakeLister(self.clone()),
+        }
+    }
+    fn forget_host_key(&self) -> std::io::Result<()> {
+        self.with(|w| w.forgot_key = true);
+        Ok(())
+    }
+}
+
+// ---------- helpers ----------
+
+fn nz(v: u32) -> NonZeroU32 {
+    NonZeroU32::new(v).unwrap()
+}
+
+fn settings(local: &Path) -> Settings {
+    let mut s = Settings::default();
+    s.lftp.remote_address = "seedbox.test".into();
+    s.lftp.remote_username = "seed".into();
+    s.lftp.remote_password = seedsync_core::Secret::new("pw");
+    s.lftp.remote_path = "/data".into();
+    s.lftp.local_path = local.to_string_lossy().into_owned();
+    s.lftp.num_max_parallel_downloads = nz(2);
+    s.controller.interval_ms_remote_scan = nz(50);
+    s.controller.interval_ms_local_scan = nz(50);
+    s.controller.interval_ms_downloading_scan = nz(50);
+    s
+}
+
+fn config() -> SupervisorConfig {
+    SupervisorConfig {
+        stall_timeout: Duration::from_secs(30),
+        disk_recheck: Duration::from_millis(200),
+        problem_retry: Duration::from_secs(600),
+        backoff: seedsync_core::Backoff {
+            initial: Duration::from_millis(20),
+            max: Duration::from_millis(100),
+            ..Default::default()
+        },
+        attempts_before_problem: 3,
+        tick: Duration::from_millis(10),
+    }
+}
+
+struct Env {
+    _dir: tempfile::TempDir,
+    config_dir: PathBuf,
+    local: PathBuf,
+    fake: Fake,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let local = dir.path().join("downloads");
+        std::fs::create_dir_all(&local).unwrap();
+        let (mut store, _) = Store::open(&config_dir).unwrap();
+        store.save_settings(&settings(&local)).unwrap();
+        Self {
+            _dir: dir,
+            config_dir,
+            local,
+            fake: Fake::new(),
+        }
+    }
+
+    fn start(&self) -> SupervisorHandle {
+        self.start_with(config())
+    }
+
+    fn start_with(&self, config: SupervisorConfig) -> SupervisorHandle {
+        let (store, _) = Store::open(&self.config_dir).unwrap();
+        spawn(store, self.fake.clone(), config)
+    }
+}
+
+fn file(name: &str, size: u64) -> ScannedFile {
+    ScannedFile::file(name, size, Some(1))
+}
+
+async fn wait_for(
+    h: &SupervisorHandle,
+    what: &str,
+    cond: impl Fn(&Snapshot) -> bool,
+) -> Arc<Snapshot> {
+    let mut rx = h.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let snap = rx.borrow_and_update().clone();
+            if cond(&snap) {
+                return snap;
+            }
+        }
+        match tokio::time::timeout_at(deadline, rx.changed()).await {
+            Ok(Ok(())) => {}
+            _ => panic!(
+                "timed out waiting for: {what}\nlast snapshot: {:#?}",
+                h.snapshot()
+            ),
+        }
+    }
+}
+
+fn state(s: &Snapshot, name: &str) -> Option<FileState> {
+    s.files.iter().find(|f| f.name == name).map(|f| f.state)
+}
+
+fn has_problem(s: &Snapshot, id: &ProblemId) -> bool {
+    s.problems.iter().any(|p| &p.id == id)
+}
+
+// ---------- tests ----------
+
+#[tokio::test]
+async fn auto_queue_downloads_new_files_and_remembers_them() {
+    let env = Env::new();
+    env.fake.set_remote(vec![
+        file("a.mkv", 10),
+        ScannedFile::dir("Show", Some(1), vec![file("e1", 4)]),
+    ]);
+    let h = env.start();
+    let snap = wait_for(&h, "both downloaded", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloaded)
+            && state(s, "Show") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert!(snap.queue.is_empty());
+    assert!(snap.problems.is_empty(), "{:?}", snap.problems);
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.contains("Downloaded 'a.mkv'"))
+    );
+    h.shutdown().await;
+    let (store, _) = Store::open(&env.config_dir).unwrap();
+    let hist = store.download_history().unwrap();
+    assert_eq!(hist.get("a.mkv"), Some(&Some(10)));
+    assert_eq!(
+        store
+            .value(seedsync_supervisor::HOST_KEY)
+            .unwrap()
+            .as_deref(),
+        Some("SHA256:fake")
+    );
+}
+
+#[tokio::test]
+async fn moved_files_are_not_downloaded_again_until_asked() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a.mkv", 10)]);
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    h.shutdown().await;
+
+    // The user moves the file out, and SeedSync restarts (every file looks
+    // new to auto-queue after a restart).
+    std::fs::remove_file(env.local.join("a.mkv")).unwrap();
+    let h = env.start();
+    let snap = wait_for(&h, "listed as previously downloaded", |s| {
+        s.previously_downloaded
+            .iter()
+            .any(|p| p.name == "a.mkv" && p.protected)
+    })
+    .await;
+    assert_eq!(state(&snap, "a.mkv"), Some(FileState::Deleted));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.fake.started("a.mkv"), 1, "must not download again");
+
+    // One click brings it back.
+    h.download_again("a.mkv").await.unwrap();
+    wait_for(&h, "downloaded again", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(env.fake.started("a.mkv"), 2);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn protection_off_for_a_folder_lets_it_sync_again() {
+    let env = Env::new();
+    env.fake.set_remote(vec![ScannedFile::dir(
+        "Show",
+        Some(1),
+        vec![file("e1", 4), file("e2", 4)],
+    )]);
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "Show") == Some(FileState::Downloaded)
+    })
+    .await;
+    // Move one episode out: folder is partial, but protected.
+    std::fs::remove_file(env.local.join("Show/e1")).unwrap();
+    h.shutdown().await;
+    let h = env.start();
+    wait_for(&h, "protected", |s| {
+        s.previously_downloaded.iter().any(|p| p.name == "Show")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(env.fake.started("Show"), 1);
+    // A partly moved folder would have been picked up by the old rules; the
+    // skip is logged so the user knows why.
+    assert!(
+        h.snapshot()
+            .notices
+            .iter()
+            .any(|n| n.text.contains("Skipped 'Show'"))
+    );
+
+    h.set_redownload_allowed("Show", true).await.unwrap();
+    wait_for(&h, "synced again", |s| {
+        state(s, "Show") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(env.fake.started("Show"), 2);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn folder_that_grew_on_the_seedbox_downloads_the_new_part() {
+    let env = Env::new();
+    env.fake.set_remote(vec![ScannedFile::dir(
+        "Season",
+        Some(1),
+        vec![file("e1", 4)],
+    )]);
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "Season") == Some(FileState::Downloaded)
+    })
+    .await;
+    env.fake.set_remote(vec![ScannedFile::dir(
+        "Season",
+        Some(1),
+        vec![file("e1", 4), file("e2", 4)],
+    )]);
+    wait_for(&h, "second download", |_| env.fake.started("Season") == 2).await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn temporary_failures_retry_then_succeed() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 5)]);
+    env.fake.plan(
+        "a",
+        &[
+            Plan::Fail(K::Temporary),
+            Plan::Fail(K::Temporary),
+            Plan::Succeed,
+        ],
+    );
+    let h = env.start();
+    let snap = wait_for(&h, "downloaded", |s| {
+        state(s, "a") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(env.fake.started("a"), 3);
+    assert!(snap.notices.iter().any(|n| n.text.contains("retrying in")));
+    assert!(!has_problem(&snap, &ProblemId::DownloadFailing("a".into())));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn repeated_failures_show_a_problem_with_fix_buttons() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 5)]);
+    env.fake.plan("a", &[Plan::Fail(K::Temporary); 6]);
+    let h = env.start();
+    let snap = wait_for(&h, "problem shown", |s| {
+        has_problem(s, &ProblemId::DownloadFailing("a".into()))
+    })
+    .await;
+    let p = snap
+        .problems
+        .iter()
+        .find(|p| p.id == ProblemId::DownloadFailing("a".into()))
+        .unwrap();
+    assert!(p.actions.contains(&FixAction::RestartDownload("a".into())));
+    assert!(!p.steps.is_empty());
+    let q = snap.queue.iter().find(|q| q.name == "a").unwrap();
+    assert!(q.attempts >= 3 && q.last_error.is_some());
+
+    // Remove from queue works.
+    h.fix(FixAction::ClearJob("a".into())).await.unwrap();
+    let snap = wait_for(&h, "cleared", |s| s.queue.is_empty()).await;
+    assert!(!has_problem(&snap, &ProblemId::DownloadFailing("a".into())));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_refused_pauses_downloads_until_settings_change() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 5), file("b", 5)]);
+    env.fake.plan("a", &[Plan::Fail(K::Auth)]);
+    let mut cfg = config();
+    cfg.attempts_before_problem = 99;
+    let h = env.start_with(cfg);
+    let snap = wait_for(&h, "paused", |s| has_problem(s, &ProblemId::LoginRefused)).await;
+    assert!(snap.activity.paused_because.is_some());
+    // The next successful scan proves the login works again and resumes.
+    let snap = wait_for(&h, "resumed", |s| {
+        state(s, "a") == Some(FileState::Downloaded) && state(s, "b") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert!(!has_problem(&snap, &ProblemId::LoginRefused));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn seedbox_login_failure_is_not_hammered() {
+    let env = Env::new();
+    env.fake.with(|w| {
+        w.remote_error = Some(|| RemoteError::AuthFailed {
+            user: "seed".into(),
+            method: "password",
+        })
+    });
+    let h = env.start();
+    let snap = wait_for(&h, "login problem", |s| {
+        has_problem(s, &ProblemId::LoginRefused)
+    })
+    .await;
+    assert!(matches!(snap.remote, RemoteState::Failed { .. }));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        env.fake.with(|w| w.scans),
+        1,
+        "a refused login must not be retried in a loop"
+    );
+
+    // Fixing the password in settings tries again at once.
+    env.fake.with(|w| w.remote_error = None);
+    env.fake.set_remote(vec![file("a", 1)]);
+    let mut s = settings(&env.local);
+    s.lftp.remote_password = seedsync_core::Secret::new("new-pw");
+    h.update_settings(s).await.unwrap();
+    wait_for(&h, "recovered", |s| {
+        s.remote == RemoteState::Connected && s.problems.is_empty()
+    })
+    .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn unreachable_seedbox_retries_and_reports() {
+    let env = Env::new();
+    env.fake.with(|w| {
+        w.remote_error = Some(|| RemoteError::Connect {
+            host: "seedbox.test".into(),
+            port: 22,
+            source: std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+        })
+    });
+    let h = env.start();
+    let snap = wait_for(&h, "unreachable problem", |s| {
+        has_problem(s, &ProblemId::SeedboxUnreachable)
+    })
+    .await;
+    assert!(matches!(snap.remote, RemoteState::Retrying { .. }));
+    assert!(!snap.problems[0].blocks_downloads);
+    env.fake.with(|w| w.remote_error = None);
+    let snap = wait_for(&h, "reconnected", |s| s.remote == RemoteState::Connected).await;
+    assert!(!has_problem(&snap, &ProblemId::SeedboxUnreachable));
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.contains("Connected to the seedbox again"))
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn changed_host_key_needs_the_user_to_accept() {
+    let env = Env::new();
+    env.fake.with(|w| {
+        w.remote_error = Some(|| RemoteError::HostKeyChanged {
+            expected: "old".into(),
+            actual: "new".into(),
+        })
+    });
+    let h = env.start();
+    let snap = wait_for(&h, "host key problem", |s| {
+        has_problem(s, &ProblemId::HostKeyChanged)
+    })
+    .await;
+    let p = &snap.problems[0];
+    assert!(p.blocks_downloads && p.actions == [FixAction::AcceptNewHostKey]);
+    env.fake.with(|w| w.remote_error = None);
+    h.fix(FixAction::AcceptNewHostKey).await.unwrap();
+    wait_for(&h, "connected", |s| s.remote == RemoteState::Connected).await;
+    assert!(env.fake.with(|w| w.forgot_key));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_disk_pauses_then_resumes() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 5)]);
+    env.fake.plan("a", &[Plan::Fail(K::DiskFull)]);
+    let h = env.start();
+    wait_for(&h, "disk problem", |s| has_problem(s, &ProblemId::DiskFull)).await;
+    // Rechecks on its own after `disk_recheck` and carries on.
+    wait_for(&h, "resumed", |s| {
+        state(s, "a") == Some(FileState::Downloaded)
+    })
+    .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_remote_file_and_unwritable_folder() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("gone", 5), file("ro", 5)]);
+    env.fake.plan("gone", &[Plan::Fail(K::RemoteMissing)]);
+    env.fake.plan("ro", &[Plan::Fail(K::LocalPermission)]);
+    let h = env.start();
+    let snap = wait_for(&h, "both handled", |s| {
+        s.queue.is_empty() && has_problem(s, &ProblemId::LocalPermission("ro".into()))
+    })
+    .await;
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.contains("'gone' is no longer on the seedbox"))
+    );
+    // Restart download after fixing permissions.
+    h.fix(FixAction::RestartDownload("ro".into()))
+        .await
+        .unwrap();
+    wait_for(&h, "ro downloaded", |s| {
+        state(s, "ro") == Some(FileState::Downloaded)
+    })
+    .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn stalled_download_is_restarted() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 5)]);
+    env.fake.plan("a", &[Plan::Hang]);
+    let mut cfg = config();
+    cfg.stall_timeout = Duration::from_millis(300);
+    let h = env.start_with(cfg);
+    let snap = wait_for(&h, "restarted and done", |s| {
+        state(s, "a") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(env.fake.started("a"), 2);
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.contains("stopped making progress"))
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn user_stop_and_queue_commands() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 5)]);
+    env.fake.plan("a", &[Plan::Hang]);
+    let h = env.start();
+    wait_for(&h, "downloading", |s| {
+        state(s, "a") == Some(FileState::Downloading)
+    })
+    .await;
+    h.command("a", Command::Stop).await.unwrap();
+    let snap = wait_for(&h, "stopped", |s| {
+        state(s, "a") == Some(FileState::Default) && s.queue.is_empty()
+    })
+    .await;
+    assert!(snap.notices.iter().any(|n| n.text.contains("Stopped 'a'")));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        env.fake.started("a"),
+        1,
+        "a stopped file is not auto-queued again"
+    );
+
+    // Manual queue works; unknown files and wrong states are refused.
+    h.command("a", Command::Queue).await.unwrap();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "a") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert!(h.command("nope", Command::Queue).await.is_err());
+    assert!(h.command("a", Command::Stop).await.is_err());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_limit_is_respected() {
+    let env = Env::new();
+    env.fake
+        .set_remote((0..6).map(|i| file(&format!("f{i}"), 3)).collect());
+    let h = env.start();
+    wait_for(&h, "all done", |s| {
+        s.files.len() == 6 && s.files.iter().all(|f| f.state == FileState::Downloaded)
+    })
+    .await;
+    assert!(env.fake.with(|w| w.max_running) <= 2);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn patterns_only_and_disabled_auto_queue() {
+    let env = Env::new();
+    let mut s = settings(&env.local);
+    s.autoqueue.patterns_only = true;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    env.fake
+        .set_remote(vec![file("Show.S01E01.mkv", 3), file("other.iso", 3)]);
+    let h = env.start();
+    h.add_pattern(AutoQueuePattern::new("Show").unwrap())
+        .await
+        .unwrap();
+    wait_for(&h, "matching file downloaded", |s| {
+        state(s, "Show.S01E01.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(env.fake.started("other.iso"), 0);
+    assert_eq!(h.snapshot().patterns, ["Show"]);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn queue_survives_a_restart() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 5)]);
+    env.fake.plan("a", &[Plan::Hang]);
+    let h = env.start();
+    wait_for(&h, "downloading", |s| {
+        state(s, "a") == Some(FileState::Downloading)
+    })
+    .await;
+    // The queue is on disk before the download finishes, so even a crash
+    // (no clean shutdown) keeps it.
+    {
+        let (store, _) = Store::open(&env.config_dir).unwrap();
+        assert_eq!(store.queue().unwrap().len(), 1);
+    }
+    h.shutdown().await;
+
+    // Turn auto-queue off to prove the restart resumes from the saved queue.
+    let mut s = settings(&env.local);
+    s.autoqueue.enabled = false;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    let h = env.start();
+    let snap = wait_for(&h, "resumed and done", |s| {
+        state(s, "a") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.contains("Resuming 1 download"))
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn not_configured_says_what_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(dir.path()).unwrap();
+    let h = spawn(store, Fake::new(), config());
+    let snap = wait_for(&h, "setup problem", |s| {
+        has_problem(s, &ProblemId::NotConfigured)
+    })
+    .await;
+    let p = &snap.problems[0];
+    assert!(p.detail.contains("remote_address"), "{}", p.detail);
+    assert_eq!(p.actions, [FixAction::OpenSettings]);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn snapshot_serializes_for_the_web_ui() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 5)]);
+    let h = env.start();
+    let snap = wait_for(&h, "downloaded", |s| {
+        state(s, "a") == Some(FileState::Downloaded)
+    })
+    .await;
+    let json = serde_json::to_string(&*snap).unwrap();
+    assert!(json.contains("\"state\":\"connected\""), "{json}");
+    assert!(!json.contains("pw"), "no secrets in the snapshot");
+    h.shutdown().await;
+}

@@ -13,7 +13,7 @@ mod schema;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use seedsync_core::{AutoQueuePattern, SettingError, Settings};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -74,6 +74,17 @@ impl FileList {
             FileList::Extracted => "extracted_files",
         }
     }
+}
+
+/// One saved queue entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEntry {
+    /// File or folder name.
+    pub name: String,
+    /// True for a folder.
+    pub is_dir: bool,
+    /// Failed attempts so far.
+    pub attempts: u32,
 }
 
 /// The SeedSync database.
@@ -209,6 +220,124 @@ impl Store {
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<_, _>>()?;
         Ok(names)
+    }
+
+    // ---- download history and re-download protection ----
+
+    /// Records a finished download with the size it had on the seedbox, so
+    /// auto-queue can tell later whether the seedbox copy has grown.
+    pub fn record_download(&self, name: &str, remote_size: Option<u64>) -> Result<(), StoreError> {
+        let size = remote_size.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+        self.conn.execute(
+            "INSERT INTO downloaded_files (name, recorded_at, remote_size) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET recorded_at = excluded.recorded_at,
+                                             remote_size = excluded.remote_size",
+            params![name, now(), size],
+        )?;
+        Ok(())
+    }
+
+    /// Every downloaded name with its recorded seedbox size.
+    pub fn download_history(&self) -> Result<BTreeMap<String, Option<u64>>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, remote_size FROM downloaded_files")?;
+        let rows = stmt.query_map([], |r| {
+            let size: Option<i64> = r.get(1)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                size.and_then(|s| u64::try_from(s).ok()),
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Turns re-download protection off (`allowed`) or back on for a name.
+    pub fn set_redownload_allowed(&self, name: &str, allowed: bool) -> Result<(), StoreError> {
+        if allowed {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO redownload_allowed (name, recorded_at) VALUES (?1, ?2)",
+                params![name, now()],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM redownload_allowed WHERE name = ?1",
+                params![name],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Names with re-download protection turned off.
+    pub fn redownload_allowed(&self) -> Result<BTreeSet<String>, StoreError> {
+        let mut stmt = self.conn.prepare("SELECT name FROM redownload_allowed")?;
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(names)
+    }
+
+    // ---- download queue (survives restarts) ----
+
+    /// Replaces the saved queue with `items`, in order. One transaction, so a
+    /// crash leaves either the old queue or the new one.
+    pub fn save_queue(&mut self, items: &[QueueEntry]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM queue", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO queue (name, is_dir, position, attempts) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (pos, item) in items.iter().enumerate() {
+                stmt.execute(params![
+                    item.name,
+                    item.is_dir,
+                    i64::try_from(pos).unwrap_or(i64::MAX),
+                    i64::from(item.attempts)
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The saved queue, in order.
+    pub fn queue(&self) -> Result<Vec<QueueEntry>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, is_dir, attempts FROM queue ORDER BY position")?;
+        let rows = stmt.query_map([], |r| {
+            let attempts: i64 = r.get(2)?;
+            Ok(QueueEntry {
+                name: r.get(0)?,
+                is_dir: r.get(1)?,
+                attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ---- small values ----
+
+    /// Reads a stored value, such as the seedbox's pinned host key.
+    pub fn value(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.meta(key)
+    }
+
+    /// Stores a small value.
+    pub fn set_value(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a small value.
+    pub fn remove_value(&self, key: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
     }
 
     // ---- auto-queue patterns ----
@@ -398,6 +527,75 @@ mod tests {
         assert!(!store.remove_file(FileList::Downloaded, "a").unwrap());
         assert_eq!(store.files(FileList::Downloaded).unwrap().len(), 1);
         assert_eq!(store.files(FileList::Extracted).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn download_history_and_protection() {
+        let store = Store::open_in_memory().unwrap();
+        store.add_file(FileList::Downloaded, "old").unwrap();
+        store.record_download("new", Some(42)).unwrap();
+        store.record_download("new", Some(50)).unwrap();
+        let h = store.download_history().unwrap();
+        assert_eq!(h.get("old"), Some(&None));
+        assert_eq!(h.get("new"), Some(&Some(50)));
+        assert!(store.files(FileList::Downloaded).unwrap().contains("new"));
+
+        store.set_redownload_allowed("new", true).unwrap();
+        store.set_redownload_allowed("new", true).unwrap();
+        assert_eq!(store.redownload_allowed().unwrap().len(), 1);
+        store.set_redownload_allowed("new", false).unwrap();
+        assert!(store.redownload_allowed().unwrap().is_empty());
+    }
+
+    #[test]
+    fn queue_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let items = vec![
+            QueueEntry {
+                name: "b".into(),
+                is_dir: true,
+                attempts: 2,
+            },
+            QueueEntry {
+                name: "a".into(),
+                is_dir: false,
+                attempts: 0,
+            },
+        ];
+        {
+            let (mut store, _) = Store::open(dir.path()).unwrap();
+            store.save_queue(&items).unwrap();
+            store.set_value("host_key", "SHA256:abc").unwrap();
+        }
+        let (mut store, _) = Store::open(dir.path()).unwrap();
+        assert_eq!(store.queue().unwrap(), items);
+        assert_eq!(
+            store.value("host_key").unwrap().as_deref(),
+            Some("SHA256:abc")
+        );
+        store.save_queue(&items[1..]).unwrap();
+        assert_eq!(store.queue().unwrap(), items[1..]);
+        store.remove_value("host_key").unwrap();
+        assert_eq!(store.value("host_key").unwrap(), None);
+    }
+
+    #[test]
+    fn version_1_database_upgrades_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(schema::MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO downloaded_files (name, recorded_at) VALUES ('kept', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let (store, _) = Store::open(dir.path()).unwrap();
+        assert_eq!(store.download_history().unwrap().get("kept"), Some(&None));
+        assert!(store.queue().unwrap().is_empty());
     }
 
     #[test]

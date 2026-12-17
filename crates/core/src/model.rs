@@ -1,0 +1,393 @@
+//! Builds the file model from what the scans found, what is transferring and
+//! what was downloaded before.
+//!
+//! The state rules are the ones SeedSync v0.8.6 uses (`model_builder.py`), so
+//! files land in the same states as before. Two differences: progress comes
+//! from bytes on disk instead of lftp's output, and archive names are matched
+//! without regard to case (`.RAR` counts).
+
+use crate::file::{FileState, ModelFile};
+use crate::scan::ScannedFile;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// A transfer the supervisor is running or waiting to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveTransfer {
+    /// True while the transfer runs, false while it waits in the queue.
+    pub running: bool,
+    /// Speed in bytes per second, if known.
+    pub speed: Option<u64>,
+}
+
+/// Everything the model is built from.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ModelInputs<'a> {
+    /// Top-level entries on the seedbox.
+    pub remote: &'a [ScannedFile],
+    /// Top-level entries in the local folder.
+    pub local: &'a [ScannedFile],
+    /// Queued and running transfers, by name.
+    pub active: Option<&'a HashMap<String, ActiveTransfer>>,
+    /// Names that finished downloading at some point.
+    pub downloaded: Option<&'a BTreeSet<String>>,
+    /// Names that were extracted.
+    pub extracted: Option<&'a BTreeSet<String>>,
+    /// Names being extracted right now.
+    pub extracting: Option<&'a BTreeSet<String>>,
+}
+
+/// True if the name looks like an archive SeedSync can extract.
+pub fn is_archive_name(name: &str) -> bool {
+    const EXT: [&str; 11] = [
+        "7z", "bz2", "gz", "lz", "rar", "tar", "tgz", "tbz2", "zip", "zipx", "xz",
+    ];
+    match name.rsplit_once('.') {
+        // A leading dot alone is a hidden file, not an extension.
+        Some((stem, ext)) if !stem.is_empty() => EXT.iter().any(|e| e.eq_ignore_ascii_case(ext)),
+        _ => false,
+    }
+}
+
+/// Builds the model: one entry per top-level name, sorted by name.
+///
+/// When the seedbox and the local folder disagree on whether a name is a
+/// file or a folder, the seedbox wins; the local side is ignored for that
+/// name (it can't be the same thing).
+pub fn build_model(inputs: ModelInputs<'_>) -> Vec<ModelFile> {
+    let empty_set = BTreeSet::new();
+    let empty_active = HashMap::new();
+    let active = inputs.active.unwrap_or(&empty_active);
+    let downloaded = inputs.downloaded.unwrap_or(&empty_set);
+    let extracted = inputs.extracted.unwrap_or(&empty_set);
+    let extracting = inputs.extracting.unwrap_or(&empty_set);
+
+    let remote: BTreeMap<&str, &ScannedFile> =
+        inputs.remote.iter().map(|f| (f.name.as_str(), f)).collect();
+    let local: BTreeMap<&str, &ScannedFile> =
+        inputs.local.iter().map(|f| (f.name.as_str(), f)).collect();
+    let mut names: BTreeSet<&str> = remote.keys().chain(local.keys()).copied().collect();
+    names.extend(active.keys().map(String::as_str));
+
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let r = remote.get(name).copied();
+        let mut l = local.get(name).copied();
+        let status = active.get(name);
+        let is_dir = match (r, l) {
+            (Some(r), _) => r.is_dir,
+            (None, Some(l)) => l.is_dir,
+            // Only queued, not seen by any scan yet: skip until a scan has it.
+            (None, None) => continue,
+        };
+        if l.is_some_and(|l| l.is_dir != is_dir) {
+            l = None;
+        }
+        let Some(mut file) = new_file(name, is_dir) else {
+            continue;
+        };
+        if let Some(status) = status {
+            file.state = if status.running {
+                FileState::Downloading
+            } else {
+                FileState::Queued
+            };
+        }
+        fill(&mut file, r, l);
+        if is_dir {
+            let top = file.state;
+            add_children(&mut file, r, l, top);
+        }
+        if let Some(status) = status.filter(|s| s.running) {
+            file.downloading_speed = status.speed;
+            if let (Some(speed), Some(total), Some(done)) =
+                (status.speed, file.remote_size, file.transferred_size)
+            {
+                file.eta_secs = eta(total.saturating_sub(done), speed);
+            }
+        }
+
+        if file.state == FileState::Default {
+            if fully_downloaded(&file) {
+                file.state = FileState::Downloaded;
+            } else if file.local_size.is_none() && downloaded.contains(name) {
+                file.state = FileState::Deleted;
+            }
+        }
+        if extracting.contains(name)
+            && matches!(file.state, FileState::Default | FileState::Downloaded)
+            && file.local_size.is_some()
+        {
+            file.state = FileState::Extracting;
+        }
+        if file.state == FileState::Downloaded && extracted.contains(name) {
+            file.state = FileState::Extracted;
+        }
+        out.push(file);
+    }
+    out
+}
+
+fn eta(remaining: u64, speed: u64) -> Option<u64> {
+    (speed > 0).then(|| remaining.div_ceil(speed))
+}
+
+fn new_file(name: &str, is_dir: bool) -> Option<ModelFile> {
+    ModelFile::new(name, is_dir).ok()
+}
+
+fn fill(file: &mut ModelFile, r: Option<&ScannedFile>, l: Option<&ScannedFile>) {
+    file.remote_size = r.map(|r| r.size);
+    file.local_size = l.map(|l| l.size);
+    file.remote_modified = r.and_then(|r| r.modified);
+    file.local_modified = l.and_then(|l| l.modified);
+    if !file.is_dir {
+        if let (Some(r), Some(l)) = (r, l) {
+            file.transferred_size = Some(l.size.min(r.size));
+        }
+        file.is_extractable = is_archive_name(&file.name);
+    } else if r.is_some() && l.is_some() {
+        file.transferred_size = Some(0);
+    }
+}
+
+/// Adds the children of a folder, summing transferred bytes and archive
+/// flags upwards.
+fn add_children(
+    dir: &mut ModelFile,
+    r: Option<&ScannedFile>,
+    l: Option<&ScannedFile>,
+    top_state: FileState,
+) {
+    let rc: BTreeMap<&str, &ScannedFile> = r
+        .map(|r| r.children.iter().map(|c| (c.name.as_str(), c)).collect())
+        .unwrap_or_default();
+    let lc: BTreeMap<&str, &ScannedFile> = l
+        .map(|l| l.children.iter().map(|c| (c.name.as_str(), c)).collect())
+        .unwrap_or_default();
+    let names: BTreeSet<&str> = rc.keys().chain(lc.keys()).copied().collect();
+    let mut transferred = 0u64;
+    let mut any_transferred = false;
+    for name in names {
+        let rch = rc.get(name).copied();
+        let mut lch = lc.get(name).copied();
+        let is_dir = rch.map_or_else(|| lch.is_some_and(|c| c.is_dir), |c| c.is_dir);
+        if lch.is_some_and(|c| c.is_dir != is_dir) {
+            lch = None;
+        }
+        let Some(mut child) = new_file(name, is_dir) else {
+            continue;
+        };
+        fill(&mut child, rch, lch);
+        child.state = if is_dir {
+            FileState::Default
+        } else {
+            match (rch, lch) {
+                (Some(rc), Some(lc)) if lc.size >= rc.size => FileState::Downloaded,
+                (Some(_), Some(_)) if top_state == FileState::Downloading => FileState::Downloading,
+                (Some(_), _) if matches!(top_state, FileState::Queued | FileState::Downloading) => {
+                    FileState::Queued
+                }
+                _ => FileState::Default,
+            }
+        };
+        if is_dir {
+            add_children(&mut child, rch, lch, top_state);
+        }
+        if let Some(t) = child.transferred_size {
+            transferred = transferred.saturating_add(t);
+            any_transferred = true;
+        }
+        dir.is_extractable |= child.is_extractable;
+        dir.children.push(child);
+    }
+    if any_transferred || dir.transferred_size.is_some() {
+        dir.transferred_size = Some(transferred);
+    }
+}
+
+/// A file whose local copy is at least the remote size, or a folder where
+/// every remote file is downloaded.
+fn fully_downloaded(file: &ModelFile) -> bool {
+    if !file.is_dir {
+        return matches!((file.local_size, file.remote_size), (Some(l), Some(r)) if l >= r);
+    }
+    if file.remote_size.is_none() {
+        return false;
+    }
+    fn all(dir: &ModelFile) -> bool {
+        dir.children.iter().all(|c| {
+            if c.is_dir {
+                all(c)
+            } else {
+                c.remote_size.is_none() || c.state == FileState::Downloaded
+            }
+        })
+    }
+    all(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(name: &str, size: u64) -> ScannedFile {
+        ScannedFile::file(name, size, Some(100))
+    }
+
+    fn d(name: &str, children: Vec<ScannedFile>) -> ScannedFile {
+        ScannedFile::dir(name, Some(100), children)
+    }
+
+    fn state_of(model: &[ModelFile], name: &str) -> FileState {
+        model
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.state)
+            .unwrap_or_else(|| panic!("{name} missing"))
+    }
+
+    #[test]
+    fn archive_names() {
+        for n in ["a.rar", "A.RAR", "x.tar.gz", "p.7z", "q.zipx"] {
+            assert!(is_archive_name(n), "{n}");
+        }
+        for n in [".rar", "movie.mkv", "rar", "a.r00x"] {
+            assert!(!is_archive_name(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn basic_states() {
+        let remote = [
+            f("new", 10),
+            f("done", 10),
+            f("partial", 10),
+            f("gone", 10),
+            d("Show", vec![f("e1", 5), f("e2", 5)]),
+        ];
+        let local = [
+            f("done", 10),
+            f("partial", 4),
+            f("local-only", 3),
+            d("Show", vec![f("e1", 5), f("e2", 5)]),
+        ];
+        let downloaded: BTreeSet<String> = ["gone".to_owned()].into();
+        let m = build_model(ModelInputs {
+            remote: &remote,
+            local: &local,
+            downloaded: Some(&downloaded),
+            ..Default::default()
+        });
+        assert_eq!(state_of(&m, "new"), FileState::Default);
+        assert_eq!(state_of(&m, "done"), FileState::Downloaded);
+        assert_eq!(state_of(&m, "partial"), FileState::Default);
+        assert_eq!(state_of(&m, "gone"), FileState::Deleted);
+        assert_eq!(state_of(&m, "local-only"), FileState::Default);
+        assert_eq!(state_of(&m, "Show"), FileState::Downloaded);
+        let partial = m.iter().find(|x| x.name == "partial").unwrap();
+        assert_eq!(partial.transferred_size, Some(4));
+        // Sorted by name.
+        let names: Vec<_> = m.iter().map(|x| x.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn folder_progress_and_child_states() {
+        let remote = [d(
+            "Show",
+            vec![f("e1.rar", 5), f("e2", 5), d("Sub", vec![f("e3", 7)])],
+        )];
+        let local = [d("Show", vec![f("e1.rar", 5), f("e2", 2)])];
+        let mut active = HashMap::new();
+        active.insert(
+            "Show".to_owned(),
+            ActiveTransfer {
+                running: true,
+                speed: Some(4),
+            },
+        );
+        let m = build_model(ModelInputs {
+            remote: &remote,
+            local: &local,
+            active: Some(&active),
+            ..Default::default()
+        });
+        let show = &m[0];
+        assert_eq!(show.state, FileState::Downloading);
+        assert_eq!(show.transferred_size, Some(7));
+        assert_eq!(show.remote_size, Some(17));
+        assert_eq!(show.eta_secs, Some(3)); // 10 left at 4/s
+        assert!(show.is_extractable);
+        assert_eq!(show.child("e1.rar").unwrap().state, FileState::Downloaded);
+        assert_eq!(show.child("e2").unwrap().state, FileState::Downloading);
+        assert_eq!(
+            show.child("Sub").unwrap().child("e3").unwrap().state,
+            FileState::Queued
+        );
+    }
+
+    #[test]
+    fn queued_extracting_extracted() {
+        let remote = [f("q", 10), f("x", 10), f("y", 10)];
+        let local = [f("x", 10), f("y", 10)];
+        let mut active = HashMap::new();
+        active.insert(
+            "q".to_owned(),
+            ActiveTransfer {
+                running: false,
+                speed: None,
+            },
+        );
+        active.insert(
+            "not-scanned-yet".to_owned(),
+            ActiveTransfer {
+                running: false,
+                speed: None,
+            },
+        );
+        let extracting: BTreeSet<String> = ["x".to_owned()].into();
+        let extracted: BTreeSet<String> = ["y".to_owned()].into();
+        let m = build_model(ModelInputs {
+            remote: &remote,
+            local: &local,
+            active: Some(&active),
+            extracting: Some(&extracting),
+            extracted: Some(&extracted),
+            ..Default::default()
+        });
+        assert_eq!(m.len(), 3);
+        assert_eq!(state_of(&m, "q"), FileState::Queued);
+        assert_eq!(state_of(&m, "x"), FileState::Extracting);
+        assert_eq!(state_of(&m, "y"), FileState::Extracted);
+    }
+
+    #[test]
+    fn partly_moved_folder_is_default_not_deleted() {
+        // The user moved one episode out: the folder is still there locally.
+        let remote = [d("Show", vec![f("e1", 5), f("e2", 5)])];
+        let local = [d("Show", vec![f("e2", 5)])];
+        let downloaded: BTreeSet<String> = ["Show".to_owned()].into();
+        let m = build_model(ModelInputs {
+            remote: &remote,
+            local: &local,
+            downloaded: Some(&downloaded),
+            ..Default::default()
+        });
+        assert_eq!(m[0].state, FileState::Default);
+    }
+
+    #[test]
+    fn file_folder_mismatch_trusts_the_seedbox() {
+        let remote = [f("x", 10)];
+        let local = [d("x", vec![f("y", 1)])];
+        let m = build_model(ModelInputs {
+            remote: &remote,
+            local: &local,
+            ..Default::default()
+        });
+        assert!(!m[0].is_dir);
+        assert_eq!(m[0].local_size, None);
+    }
+}

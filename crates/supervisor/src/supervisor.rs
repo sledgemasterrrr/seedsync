@@ -1,0 +1,1367 @@
+//! The supervisor: one task that owns all state and decides what runs.
+//!
+//! Scans and downloads run in their own tasks and report back through a
+//! channel, so the supervisor never waits on the network and the UI always
+//! gets a fresh [`Snapshot`]. Every failure is sorted into a class with a
+//! fixed response (see the reliability table in the plan): retry with
+//! backoff, pause until fixed, or drop the job, and the user always sees
+//! which one happened and how to fix it.
+
+use crate::backend::{BackendFactory, RemoteLister};
+use crate::problem::{FixAction, Problem, ProblemId};
+use crate::snapshot::{Activity, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot};
+use seedsync_core::autoqueue::{DownloadHistory, decide};
+use seedsync_core::model::{ActiveTransfer, ModelInputs, build_model};
+use seedsync_core::{
+    AutoQueuePattern, Backoff, Command, FileState, ModelFile, ScannedFile, Settings,
+};
+use seedsync_remote::{ErrorClass, LocalScanner, RemoteError};
+use seedsync_store::{FileList, QueueEntry, Store};
+use seedsync_transfer::{
+    Engine, StopHandle, Transfer, TransferError, TransferErrorKind, TransferJob, progress,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
+use tracing::{error, info, warn};
+
+/// Store key for the pinned seedbox host key.
+pub const HOST_KEY: &str = "remote_host_key";
+
+/// Timings that are not in the settings file.
+#[derive(Debug, Clone)]
+pub struct SupervisorConfig {
+    /// A download with no new bytes for this long is restarted.
+    pub stall_timeout: Duration,
+    /// How often to check free space while paused for a full disk.
+    pub disk_recheck: Duration,
+    /// How long to wait before trying a refused login or a missing folder
+    /// again on its own (settings changes and Retry now try at once).
+    pub problem_retry: Duration,
+    /// Waits between retries of temporary failures.
+    pub backoff: Backoff,
+    /// Failed attempts in a row before a download is shown as a problem.
+    pub attempts_before_problem: u32,
+    /// How often the supervisor checks its timers.
+    pub tick: Duration,
+}
+
+impl Default for SupervisorConfig {
+    fn default() -> Self {
+        Self {
+            stall_timeout: Duration::from_secs(120),
+            disk_recheck: Duration::from_secs(30),
+            problem_retry: Duration::from_secs(15 * 60),
+            backoff: Backoff::default(),
+            attempts_before_problem: 3,
+            tick: Duration::from_millis(100),
+        }
+    }
+}
+
+type Reply<T = ()> = oneshot::Sender<Result<T, String>>;
+
+/// Requests from the web API.
+#[derive(Debug)]
+enum Request {
+    Command {
+        name: String,
+        command: Command,
+        reply: Reply,
+    },
+    DownloadAgain {
+        name: String,
+        reply: Reply,
+    },
+    SetRedownloadAllowed {
+        name: String,
+        allowed: bool,
+        reply: Reply,
+    },
+    Fix {
+        action: FixAction,
+        reply: Reply,
+    },
+    UpdateSettings {
+        settings: Box<Settings>,
+        reply: Reply,
+    },
+    AddPattern {
+        pattern: AutoQueuePattern,
+        reply: Reply,
+    },
+    RemovePattern {
+        pattern: AutoQueuePattern,
+        reply: Reply,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// Talks to a running supervisor. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct SupervisorHandle {
+    tx: mpsc::Sender<Request>,
+    snapshot: watch::Receiver<Arc<Snapshot>>,
+}
+
+const GONE: &str = "SeedSync is shutting down";
+
+impl SupervisorHandle {
+    async fn ask(&self, make: impl FnOnce(Reply) -> Request) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(make(reply))
+            .await
+            .map_err(|_| GONE.to_owned())?;
+        rx.await.map_err(|_| GONE.to_owned())?
+    }
+
+    /// Runs a file command (queue, stop, extract, delete).
+    pub async fn command(&self, name: &str, command: Command) -> Result<(), String> {
+        let name = name.to_owned();
+        self.ask(|reply| Request::Command {
+            name,
+            command,
+            reply,
+        })
+        .await
+    }
+
+    /// Downloads a previously downloaded file again, even with protection on.
+    pub async fn download_again(&self, name: &str) -> Result<(), String> {
+        let name = name.to_owned();
+        self.ask(|reply| Request::DownloadAgain { name, reply })
+            .await
+    }
+
+    /// Turns re-download protection off (`allowed`) or on for one name.
+    pub async fn set_redownload_allowed(&self, name: &str, allowed: bool) -> Result<(), String> {
+        let name = name.to_owned();
+        self.ask(|reply| Request::SetRedownloadAllowed {
+            name,
+            allowed,
+            reply,
+        })
+        .await
+    }
+
+    /// Runs a fix button.
+    pub async fn fix(&self, action: FixAction) -> Result<(), String> {
+        self.ask(|reply| Request::Fix { action, reply }).await
+    }
+
+    /// Saves new settings and applies them.
+    pub async fn update_settings(&self, settings: Settings) -> Result<(), String> {
+        self.ask(|reply| Request::UpdateSettings {
+            settings: Box::new(settings),
+            reply,
+        })
+        .await
+    }
+
+    /// Adds an auto-queue pattern.
+    pub async fn add_pattern(&self, pattern: AutoQueuePattern) -> Result<(), String> {
+        self.ask(|reply| Request::AddPattern { pattern, reply })
+            .await
+    }
+
+    /// Removes an auto-queue pattern.
+    pub async fn remove_pattern(&self, pattern: AutoQueuePattern) -> Result<(), String> {
+        self.ask(|reply| Request::RemovePattern { pattern, reply })
+            .await
+    }
+
+    /// The latest snapshot.
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.snapshot.borrow().clone()
+    }
+
+    /// A receiver that wakes on every new snapshot (for the live stream).
+    pub fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
+        self.snapshot.clone()
+    }
+
+    /// Stops every download (keeping what is on disk and the queue) and
+    /// ends the supervisor.
+    pub async fn shutdown(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Request::Shutdown { reply }).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
+/// Messages from worker tasks back to the supervisor.
+enum Event<R> {
+    RemoteScanned {
+        generation: u64,
+        lister: R,
+        result: Result<Vec<ScannedFile>, RemoteError>,
+        host_key: Option<String>,
+    },
+    LocalScanned(Result<Vec<ScannedFile>, String>),
+    Progress(Vec<(String, Option<ScannedFile>)>),
+    Started {
+        name: String,
+        stop: StopHandle,
+    },
+    Ended {
+        name: String,
+        result: Result<(), TransferError>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct QueueItem {
+    name: String,
+    attempts: u32,
+    retry_at: Option<Instant>,
+    last_error: Option<String>,
+}
+
+#[derive(Debug)]
+struct Running {
+    stop: Option<StopHandle>,
+    stop_reason: Option<StopReason>,
+    started: Instant,
+    last_bytes: Option<u64>,
+    last_progress: Instant,
+    speed: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    User,
+    Stalled,
+    Restart,
+    Shutdown,
+}
+
+/// Starts the supervisor on the current tokio runtime.
+pub fn spawn<F: BackendFactory>(
+    store: Store,
+    factory: F,
+    config: SupervisorConfig,
+) -> SupervisorHandle {
+    let (tx, rx) = mpsc::channel(64);
+    let (snap_tx, snap_rx) = watch::channel(Arc::new(Snapshot::default()));
+    let sup = Supervisor::new(store, factory, config, snap_tx);
+    tokio::spawn(sup.run(rx));
+    SupervisorHandle {
+        tx,
+        snapshot: snap_rx,
+    }
+}
+
+struct Supervisor<F: BackendFactory> {
+    store: Store,
+    factory: F,
+    config: SupervisorConfig,
+    settings: Settings,
+    engine: Arc<F::Engine>,
+    lister: Option<F::Lister>,
+    generation: u64,
+    events_tx: mpsc::Sender<Event<F::Lister>>,
+    events_rx: mpsc::Receiver<Event<F::Lister>>,
+    snapshot_tx: watch::Sender<Arc<Snapshot>>,
+
+    remote: Option<Vec<ScannedFile>>,
+    local: Vec<ScannedFile>,
+    model: Vec<ModelFile>,
+    prev_model_for_autoqueue: Vec<ModelFile>,
+    history: DownloadHistory,
+    extracted: BTreeSet<String>,
+    patterns: Vec<AutoQueuePattern>,
+
+    queue: VecDeque<QueueItem>,
+    running: HashMap<String, Running>,
+    problems: BTreeMap<ProblemId, Problem>,
+    notices: VecDeque<Notice>,
+    skips_logged: BTreeSet<String>,
+
+    remote_state: RemoteState,
+    remote_failures: u32,
+    scanning_remote: bool,
+    scanning_local: bool,
+    local_scanned: bool,
+    measuring: bool,
+    next_remote_scan: Instant,
+    next_local_scan: Instant,
+    next_progress: Instant,
+    next_disk_check: Option<Instant>,
+    last_remote_scan_at: Option<i64>,
+    dirty: bool,
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+}
+
+fn ms(v: std::num::NonZeroU32) -> Duration {
+    Duration::from_millis(u64::from(v.get()))
+}
+
+impl<F: BackendFactory> Supervisor<F> {
+    fn new(
+        store: Store,
+        factory: F,
+        config: SupervisorConfig,
+        snapshot_tx: watch::Sender<Arc<Snapshot>>,
+    ) -> Self {
+        let (settings, bad) = store.load_settings().unwrap_or_else(|e| {
+            error!(error = %e, "could not load settings, using defaults");
+            (Settings::default(), Vec::new())
+        });
+        for e in bad {
+            warn!(error = %e, "ignored a bad stored setting");
+        }
+        let pinned = store.value(HOST_KEY).ok().flatten();
+        let backend = factory.build(&settings, pinned);
+        let (events_tx, events_rx) = mpsc::channel(256);
+        let now = Instant::now();
+        let mut s = Self {
+            history: DownloadHistory {
+                downloaded: store.download_history().unwrap_or_default(),
+                redownload_allowed: store.redownload_allowed().unwrap_or_default(),
+            },
+            extracted: store.files(FileList::Extracted).unwrap_or_default(),
+            patterns: store.patterns().unwrap_or_default(),
+            queue: store
+                .queue()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| QueueItem {
+                    name: e.name,
+                    attempts: e.attempts,
+                    retry_at: None,
+                    last_error: None,
+                })
+                .collect(),
+            store,
+            factory,
+            config,
+            settings,
+            engine: Arc::new(backend.engine),
+            lister: Some(backend.lister),
+            generation: 0,
+            events_tx,
+            events_rx,
+            snapshot_tx,
+            remote: None,
+            local: Vec::new(),
+            model: Vec::new(),
+            prev_model_for_autoqueue: Vec::new(),
+            running: HashMap::new(),
+            problems: BTreeMap::new(),
+            notices: VecDeque::new(),
+            skips_logged: BTreeSet::new(),
+            remote_state: RemoteState::Connecting,
+            remote_failures: 0,
+            scanning_remote: false,
+            scanning_local: false,
+            local_scanned: false,
+            measuring: false,
+            next_remote_scan: now,
+            next_local_scan: now,
+            next_progress: now,
+            next_disk_check: None,
+            last_remote_scan_at: None,
+            dirty: true,
+        };
+        if !s.queue.is_empty() {
+            s.notice(format!(
+                "Resuming {} download(s) from before the restart",
+                s.queue.len()
+            ));
+        }
+        s
+    }
+
+    async fn run(mut self, mut requests: mpsc::Receiver<Request>) {
+        info!("supervisor started");
+        let mut tick = tokio::time::interval(self.config.tick);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                req = requests.recv() => match req {
+                    Some(Request::Shutdown { reply }) => {
+                        self.shutdown().await;
+                        let _ = reply.send(());
+                        return;
+                    }
+                    Some(req) => self.handle_request(req).await,
+                    None => {
+                        self.shutdown().await;
+                        return;
+                    }
+                },
+                Some(event) = self.events_rx.recv() => self.handle_event(event),
+                _ = tick.tick() => self.on_tick(),
+            }
+            if self.dirty {
+                self.rebuild();
+                self.schedule();
+                self.publish();
+                self.dirty = false;
+            }
+        }
+    }
+
+    // ---------- timers ----------
+
+    fn on_tick(&mut self) {
+        let now = Instant::now();
+        let missing = self.settings.missing_required();
+        if !missing.is_empty() {
+            let keys: Vec<&str> = missing.iter().map(|(_, k)| *k).collect();
+            self.set_problem(Problem::not_configured(&keys));
+            return;
+        }
+        self.clear_problem(&ProblemId::NotConfigured);
+
+        if !self.scanning_remote && now >= self.next_remote_scan {
+            self.start_remote_scan();
+        }
+        if !self.scanning_local && now >= self.next_local_scan {
+            self.start_local_scan();
+        }
+        if !self.measuring && now >= self.next_progress && !self.running.is_empty() {
+            self.measure_progress();
+        }
+        if self.next_disk_check.is_some_and(|t| now >= t) {
+            self.recheck_disk();
+        }
+        // Retry timers and the stall watchdog.
+        if self
+            .queue
+            .iter()
+            .any(|q| q.retry_at.is_some_and(|t| now >= t))
+        {
+            for q in &mut self.queue {
+                if q.retry_at.is_some_and(|t| now >= t) {
+                    q.retry_at = None;
+                }
+            }
+            self.dirty = true;
+        }
+        let stall = self.config.stall_timeout;
+        let stalled: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, r)| r.stop_reason.is_none() && now.duration_since(r.last_progress) > stall)
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in stalled {
+            warn!(%name, "no progress for {:?}, restarting", stall);
+            self.notice(format!("'{name}' stopped making progress, restarting it"));
+            self.stop_running(&name, StopReason::Stalled);
+        }
+    }
+
+    fn start_remote_scan(&mut self) {
+        let Some(mut lister) = self.lister.take() else {
+            return;
+        };
+        self.scanning_remote = true;
+        if matches!(
+            self.remote_state,
+            RemoteState::Connecting | RemoteState::Retrying { .. }
+        ) || self.remote.is_none()
+        {
+            self.dirty = true;
+        }
+        let generation = self.generation;
+        let tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            let result = lister.scan().await;
+            let host_key = if result.is_ok() {
+                lister.host_key()
+            } else {
+                None
+            };
+            let _ = tx
+                .send(Event::RemoteScanned {
+                    generation,
+                    lister,
+                    result,
+                    host_key,
+                })
+                .await;
+        });
+    }
+
+    fn start_local_scan(&mut self) {
+        self.scanning_local = true;
+        let path = PathBuf::from(&self.settings.lftp.local_path);
+        let temp = self.settings.lftp.use_temp_file;
+        let tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                LocalScanner::new(path, temp)
+                    .scan()
+                    .map(|s| s.files)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("local scan crashed: {e}")));
+            let _ = tx.send(Event::LocalScanned(result)).await;
+        });
+    }
+
+    /// Rescans only the files being downloaded: cheap even when the local
+    /// folder holds thousands of files.
+    fn measure_progress(&mut self) {
+        self.measuring = true;
+        let names: Vec<String> = self.running.keys().cloned().collect();
+        let scanner = LocalScanner::new(
+            PathBuf::from(&self.settings.lftp.local_path),
+            self.settings.lftp.use_temp_file,
+        );
+        let tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            let entries = tokio::task::spawn_blocking(move || {
+                names
+                    .into_iter()
+                    .map(|n| {
+                        let f = scanner.scan_single(&n).ok().flatten();
+                        (n, f)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(Event::Progress(entries)).await;
+        });
+    }
+
+    fn recheck_disk(&mut self) {
+        self.next_disk_check = None;
+        let free = progress::free_bytes(std::path::Path::new(&self.settings.lftp.local_path));
+        match free {
+            Ok(free) => {
+                info!(free, "rechecking disk space, resuming downloads");
+                self.notice("Checking disk space again and resuming downloads".to_owned());
+            }
+            Err(e) => warn!(error = %e, "could not read free space"),
+        }
+        // The engine checks each download's needs before it starts and
+        // reports a full disk again if there still isn't room.
+        self.clear_problem(&ProblemId::DiskFull);
+    }
+
+    // ---------- events ----------
+
+    fn handle_event(&mut self, event: Event<F::Lister>) {
+        self.dirty = true;
+        match event {
+            Event::RemoteScanned {
+                generation,
+                lister,
+                result,
+                host_key,
+            } => {
+                self.scanning_remote = false;
+                if generation != self.generation {
+                    // Settings changed while scanning; this lister is stale.
+                    return;
+                }
+                self.lister = Some(lister);
+                self.on_remote_scanned(result, host_key);
+            }
+            Event::LocalScanned(result) => {
+                self.scanning_local = false;
+                self.next_local_scan =
+                    Instant::now() + ms(self.settings.controller.interval_ms_local_scan);
+                match result {
+                    Ok(files) => {
+                        self.local = files;
+                        self.local_scanned = true;
+                        self.clear_problem(&ProblemId::LocalFolder);
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "local scan failed");
+                        self.set_problem(Problem::local_folder(e));
+                    }
+                }
+            }
+            Event::Progress(entries) => {
+                self.measuring = false;
+                self.next_progress =
+                    Instant::now() + ms(self.settings.controller.interval_ms_downloading_scan);
+                let now = Instant::now();
+                for (name, entry) in entries {
+                    let bytes = entry.as_ref().map_or(0, |f| f.size);
+                    // Keep the local list current for these files.
+                    match (self.local.binary_search_by(|f| f.name.cmp(&name)), entry) {
+                        (Ok(i), Some(f)) => self.local[i] = f,
+                        (Err(i), Some(f)) => self.local.insert(i, f),
+                        (Ok(i), None) => {
+                            self.local.remove(i);
+                        }
+                        (Err(_), None) => {}
+                    }
+                    let Some(r) = self.running.get_mut(&name) else {
+                        continue;
+                    };
+                    match r.last_bytes {
+                        Some(prev) if bytes > prev => {
+                            let dt = now.duration_since(r.last_progress).as_secs_f64().max(0.001);
+                            let inst = ((bytes - prev) as f64 / dt) as u64;
+                            r.speed = Some(r.speed.map_or(inst, |s| (s * 2 + inst) / 3));
+                            r.last_progress = now;
+                        }
+                        None if bytes > 0 => r.last_progress = now,
+                        _ => {}
+                    }
+                    r.last_bytes = Some(bytes);
+                }
+            }
+            Event::Started { name, stop } => {
+                if let Some(r) = self.running.get_mut(&name) {
+                    if r.stop_reason.is_some() {
+                        stop.stop();
+                    }
+                    r.stop = Some(stop);
+                }
+            }
+            Event::Ended { name, result } => self.on_transfer_ended(name, result),
+        }
+    }
+
+    fn on_remote_scanned(
+        &mut self,
+        result: Result<Vec<ScannedFile>, RemoteError>,
+        host_key: Option<String>,
+    ) {
+        let interval = ms(self.settings.controller.interval_ms_remote_scan);
+        match result {
+            Ok(files) => {
+                if self.remote_failures > 0 {
+                    self.notice("Connected to the seedbox again".to_owned());
+                }
+                self.remote = Some(files);
+                self.remote_failures = 0;
+                self.remote_state = RemoteState::Connected;
+                self.last_remote_scan_at = Some(unix_now());
+                self.next_remote_scan = Instant::now() + interval;
+                for id in [
+                    ProblemId::SeedboxUnreachable,
+                    ProblemId::LoginRefused,
+                    ProblemId::HostKeyChanged,
+                    ProblemId::RemoteFolder,
+                ] {
+                    self.clear_problem(&id);
+                }
+                if let Some(key) = host_key
+                    && self.store.value(HOST_KEY).ok().flatten().is_none()
+                {
+                    info!(%key, "pinning the seedbox host key");
+                    if let Err(e) = self.store.set_value(HOST_KEY, &key) {
+                        self.set_problem(Problem::database(e.to_string()));
+                    }
+                }
+            }
+            Err(e) => {
+                let detail = e.to_string();
+                warn!(error = %detail, class = ?e.class(), "remote scan failed");
+                match e.class() {
+                    ErrorClass::Temporary => {
+                        self.remote_failures += 1;
+                        let wait = self
+                            .config
+                            .backoff
+                            .delay(self.remote_failures - 1, rand::random());
+                        let wait = wait.min(interval.max(self.config.backoff.initial));
+                        self.next_remote_scan = Instant::now() + wait;
+                        self.remote_state = RemoteState::Retrying {
+                            error: detail.clone(),
+                            next_try_at: unix_now() + i64::try_from(wait.as_secs()).unwrap_or(0),
+                        };
+                        if self.remote_failures >= self.config.attempts_before_problem {
+                            self.set_problem(Problem::unreachable(detail));
+                        }
+                    }
+                    ErrorClass::Auth => {
+                        self.fail_remote(Problem::login_refused(detail));
+                    }
+                    ErrorClass::HostKeyChanged => {
+                        self.fail_remote(Problem::host_key_changed(detail));
+                    }
+                    ErrorClass::Config => {
+                        let p = if matches!(e, RemoteError::NoKey(_)) {
+                            Problem::login_refused(detail)
+                        } else {
+                            Problem::remote_folder(detail)
+                        };
+                        self.fail_remote(p);
+                    }
+                }
+            }
+        }
+    }
+
+    fn fail_remote(&mut self, problem: Problem) {
+        self.remote_failures += 1;
+        self.remote_state = RemoteState::Failed {
+            error: problem.title.clone(),
+        };
+        self.next_remote_scan = Instant::now() + self.config.problem_retry;
+        self.set_problem(problem);
+    }
+
+    fn on_transfer_ended(&mut self, name: String, result: Result<(), TransferError>) {
+        let Some(run) = self.running.remove(&name) else {
+            return;
+        };
+        let elapsed = run.started.elapsed();
+        match result {
+            Ok(()) => {
+                info!(%name, secs = elapsed.as_secs(), "download complete");
+                self.notice(format!("Downloaded '{name}'"));
+                self.remove_from_queue(&name);
+                let size = self.model_file(&name).and_then(|f| f.remote_size);
+                self.record_download(&name, size);
+                self.clear_problem(&ProblemId::DownloadFailing(name.clone()));
+                self.clear_problem(&ProblemId::LocalPermission(name.clone()));
+                // Show the finished file straight away.
+                self.next_local_scan = Instant::now();
+            }
+            Err(e) => self.on_transfer_failed(&name, run.stop_reason, e),
+        }
+    }
+
+    fn on_transfer_failed(&mut self, name: &str, reason: Option<StopReason>, e: TransferError) {
+        use TransferErrorKind as K;
+        if e.kind == K::Stopped || reason.is_some() {
+            match reason {
+                Some(StopReason::User) => {
+                    self.remove_from_queue(name);
+                    self.notice(format!("Stopped '{name}'"));
+                }
+                Some(StopReason::Restart) | Some(StopReason::Shutdown) => {}
+                Some(StopReason::Stalled) | None => {
+                    self.retry_later(name, "stopped making progress".into())
+                }
+            }
+            return;
+        }
+        warn!(%name, kind = ?e.kind, error = %e, "download failed");
+        match e.kind {
+            K::Temporary => self.retry_later(name, e.message),
+            K::DiskFull => {
+                self.set_problem(Problem::disk_full(e.message));
+                self.next_disk_check = Some(Instant::now() + self.config.disk_recheck);
+            }
+            K::Auth => self.set_problem(Problem::login_refused(e.message)),
+            K::HostKeyChanged => self.set_problem(Problem::host_key_changed(e.message)),
+            K::EngineMissing => self.set_problem(Problem::engine_missing(e.message)),
+            K::RemoteMissing => {
+                self.remove_from_queue(name);
+                self.notice(format!(
+                    "'{name}' is no longer on the seedbox, removed it from the queue ({})",
+                    e.message
+                ));
+            }
+            K::LocalPermission => {
+                self.remove_from_queue(name);
+                self.set_problem(Problem::local_permission(name, e.message));
+            }
+            K::Stopped => {}
+        }
+    }
+
+    fn retry_later(&mut self, name: &str, error: String) {
+        let backoff = self.config.backoff;
+        let threshold = self.config.attempts_before_problem;
+        let Some(item) = self.queue.iter_mut().find(|q| q.name == name) else {
+            return;
+        };
+        item.attempts = item.attempts.saturating_add(1);
+        let wait = backoff.delay(item.attempts - 1, rand::random());
+        item.retry_at = Some(Instant::now() + wait);
+        item.last_error = Some(error.clone());
+        let attempts = item.attempts;
+        info!(%name, attempts, wait_secs = wait.as_secs(), "will retry");
+        self.notice(format!(
+            "'{name}' failed ({error}), retrying in {} s",
+            wait.as_secs().max(1)
+        ));
+        if attempts >= threshold {
+            self.set_problem(Problem::download_failing(name, attempts, error));
+        }
+        self.save_queue();
+    }
+
+    // ---------- requests ----------
+
+    async fn handle_request(&mut self, req: Request) {
+        self.dirty = true;
+        match req {
+            Request::Command {
+                name,
+                command,
+                reply,
+            } => {
+                let _ = reply.send(self.command(&name, command));
+            }
+            Request::DownloadAgain { name, reply } => {
+                let r = self.download_again(&name);
+                let _ = reply.send(r);
+            }
+            Request::SetRedownloadAllowed {
+                name,
+                allowed,
+                reply,
+            } => {
+                let r = self
+                    .store
+                    .set_redownload_allowed(&name, allowed)
+                    .map_err(|e| e.to_string());
+                if r.is_ok() {
+                    if allowed {
+                        self.history.redownload_allowed.insert(name.clone());
+                        // Let auto-queue look at it again.
+                        self.prev_model_for_autoqueue.retain(|f| f.name != name);
+                    } else {
+                        self.history.redownload_allowed.remove(&name);
+                    }
+                }
+                let _ = reply.send(r);
+            }
+            Request::Fix { action, reply } => {
+                let r = self.fix(action).await;
+                let _ = reply.send(r);
+            }
+            Request::UpdateSettings { settings, reply } => {
+                let r = self.update_settings(*settings).await;
+                let _ = reply.send(r);
+            }
+            Request::AddPattern { pattern, reply } => {
+                let r = self
+                    .store
+                    .add_pattern(&pattern)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                if r.is_ok() && !self.patterns.contains(&pattern) {
+                    self.patterns.push(pattern);
+                    // New patterns apply to files already listed.
+                    self.prev_model_for_autoqueue.clear();
+                }
+                let _ = reply.send(r);
+            }
+            Request::RemovePattern { pattern, reply } => {
+                let r = self
+                    .store
+                    .remove_pattern(&pattern)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                self.patterns.retain(|p| p != &pattern);
+                let _ = reply.send(r);
+            }
+            Request::Shutdown { .. } => {}
+        }
+    }
+
+    fn command(&mut self, name: &str, command: Command) -> Result<(), String> {
+        let file = self
+            .model_file(name)
+            .ok_or_else(|| format!("'{name}' not found"))?;
+        file.check_command(command).map_err(|e| e.to_string())?;
+        match command {
+            Command::Queue => {
+                self.enqueue(name, false);
+                Ok(())
+            }
+            Command::Stop => {
+                if self.running.contains_key(name) {
+                    self.stop_running(name, StopReason::User);
+                } else {
+                    self.remove_from_queue(name);
+                    self.notice(format!("Removed '{name}' from the queue"));
+                }
+                Ok(())
+            }
+            Command::Extract | Command::DeleteLocal | Command::DeleteRemote => {
+                Err(format!("{} arrives in a later update", command.as_str()))
+            }
+        }
+    }
+
+    fn download_again(&mut self, name: &str) -> Result<(), String> {
+        let file = self
+            .model_file(name)
+            .ok_or_else(|| format!("'{name}' not found"))?;
+        if !file.exists_remotely() {
+            return Err(format!("'{name}' is no longer on the seedbox"));
+        }
+        self.enqueue(name, false);
+        self.notice(format!("Downloading '{name}' again"));
+        Ok(())
+    }
+
+    async fn fix(&mut self, action: FixAction) -> Result<(), String> {
+        match action {
+            FixAction::RetryNow => {
+                self.problems
+                    .retain(|_, p| !p.actions.contains(&FixAction::RetryNow));
+                self.next_remote_scan = Instant::now();
+                self.remote_failures = 0;
+                for q in &mut self.queue {
+                    q.retry_at = None;
+                }
+                self.notice("Retrying now".into());
+            }
+            FixAction::Reconnect => {
+                if let Some(l) = self.lister.as_mut() {
+                    l.disconnect().await;
+                }
+                self.next_remote_scan = Instant::now();
+                self.notice("Reconnecting to the seedbox".into());
+            }
+            FixAction::RestartDownload(name) => {
+                self.clear_problem(&ProblemId::DownloadFailing(name.clone()));
+                self.clear_problem(&ProblemId::LocalPermission(name.clone()));
+                if self.running.contains_key(&name) {
+                    self.stop_running(&name, StopReason::Restart);
+                }
+                self.enqueue(&name, true);
+                if let Some(q) = self.queue.iter_mut().find(|q| q.name == name) {
+                    q.attempts = 0;
+                    q.retry_at = None;
+                }
+                self.save_queue();
+            }
+            FixAction::ClearJob(name) => {
+                if self.running.contains_key(&name) {
+                    self.stop_running(&name, StopReason::User);
+                }
+                self.remove_from_queue(&name);
+                self.clear_problem(&ProblemId::DownloadFailing(name.clone()));
+                self.notice(format!("Removed '{name}' from the queue"));
+            }
+            FixAction::AcceptNewHostKey => {
+                self.store
+                    .remove_value(HOST_KEY)
+                    .map_err(|e| e.to_string())?;
+                self.factory
+                    .forget_host_key()
+                    .map_err(|e| format!("could not reset the saved host key: {e}"))?;
+                self.clear_problem(&ProblemId::HostKeyChanged);
+                self.rebuild_backend();
+                self.notice("Accepted the seedbox's new identity".into());
+            }
+            FixAction::RecheckDiskSpace => self.recheck_disk(),
+            FixAction::OpenSettings => {}
+        }
+        Ok(())
+    }
+
+    async fn update_settings(&mut self, settings: Settings) -> Result<(), String> {
+        self.store
+            .save_settings(&settings)
+            .map_err(|e| e.to_string())?;
+        let connection_changed = {
+            let (a, b) = (&self.settings.lftp, &settings.lftp);
+            a.remote_address != b.remote_address
+                || a.remote_port != b.remote_port
+                || a.remote_username != b.remote_username
+                || a.remote_password != b.remote_password
+                || a.use_ssh_key != b.use_ssh_key
+                || a.remote_path != b.remote_path
+                || a.local_path != b.local_path
+        };
+        let address_changed = self.settings.lftp.remote_address != settings.lftp.remote_address
+            || self.settings.lftp.remote_port != settings.lftp.remote_port;
+        self.settings = settings;
+        if address_changed {
+            // A different server has a different key.
+            let _ = self.store.remove_value(HOST_KEY);
+            let _ = self.factory.forget_host_key();
+        }
+        if connection_changed {
+            self.remote = None;
+            self.local.clear();
+            self.local_scanned = false;
+            self.rebuild_backend();
+        }
+        // Anything that was waiting on a setting gets another go.
+        self.problems.retain(|id, _| {
+            !matches!(
+                id,
+                ProblemId::LoginRefused
+                    | ProblemId::RemoteFolder
+                    | ProblemId::LocalFolder
+                    | ProblemId::EngineMissing
+                    | ProblemId::NotConfigured
+            )
+        });
+        self.remote_failures = 0;
+        self.next_remote_scan = Instant::now();
+        self.next_local_scan = Instant::now();
+        self.notice("Settings saved".into());
+        Ok(())
+    }
+
+    fn rebuild_backend(&mut self) {
+        self.generation += 1;
+        let pinned = self.store.value(HOST_KEY).ok().flatten();
+        let backend = self.factory.build(&self.settings, pinned);
+        self.engine = Arc::new(backend.engine);
+        self.lister = Some(backend.lister);
+        self.scanning_remote = false;
+        self.remote_state = RemoteState::Connecting;
+        self.next_remote_scan = Instant::now();
+    }
+
+    // ---------- queue ----------
+
+    fn enqueue(&mut self, name: &str, front: bool) {
+        if self.queue.iter().any(|q| q.name == name) {
+            return;
+        }
+        let item = QueueItem {
+            name: name.to_owned(),
+            attempts: 0,
+            retry_at: None,
+            last_error: None,
+        };
+        if front {
+            self.queue.push_front(item);
+        } else {
+            self.queue.push_back(item);
+        }
+        self.save_queue();
+    }
+
+    fn remove_from_queue(&mut self, name: &str) {
+        let before = self.queue.len();
+        self.queue.retain(|q| q.name != name);
+        if self.queue.len() != before {
+            self.save_queue();
+        }
+    }
+
+    fn save_queue(&mut self) {
+        let entries: Vec<QueueEntry> = self
+            .queue
+            .iter()
+            .map(|q| QueueEntry {
+                name: q.name.clone(),
+                is_dir: self.model_file(&q.name).is_some_and(|f| f.is_dir),
+                attempts: q.attempts,
+            })
+            .collect();
+        match self.store.save_queue(&entries) {
+            Ok(()) => self.clear_problem(&ProblemId::Database),
+            Err(e) => {
+                error!(error = %e, "could not save the queue");
+                self.set_problem(Problem::database(e.to_string()));
+            }
+        }
+    }
+
+    fn stop_running(&mut self, name: &str, reason: StopReason) {
+        if let Some(r) = self.running.get_mut(name) {
+            r.stop_reason = Some(reason);
+            if let Some(stop) = &r.stop {
+                stop.stop();
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn downloads_blocked(&self) -> bool {
+        self.problems.values().any(|p| p.blocks_downloads)
+    }
+
+    /// Starts queued downloads while there are free slots.
+    fn schedule(&mut self) {
+        if self.downloads_blocked() || self.remote.is_none() || !self.local_scanned {
+            return;
+        }
+        let slots = self.settings.lftp.num_max_parallel_downloads.get() as usize;
+        let now = Instant::now();
+        let mut to_start = Vec::new();
+        for item in &self.queue {
+            if self.running.len() + to_start.len() >= slots {
+                break;
+            }
+            if self.running.contains_key(&item.name) || item.retry_at.is_some_and(|t| t > now) {
+                continue;
+            }
+            match self.model_file(&item.name) {
+                Some(f) if f.exists_remotely() => {
+                    to_start.push((item.name.clone(), f.is_dir, f.remote_size))
+                }
+                _ => {}
+            }
+        }
+        // Items no longer on the seedbox leave the queue.
+        let gone: Vec<String> = self
+            .queue
+            .iter()
+            .filter(|q| {
+                !self.running.contains_key(&q.name)
+                    && !self
+                        .model_file(&q.name)
+                        .is_some_and(ModelFile::exists_remotely)
+            })
+            .map(|q| q.name.clone())
+            .collect();
+        for name in gone {
+            self.notice(format!(
+                "'{name}' is no longer on the seedbox, removed it from the queue"
+            ));
+            self.remove_from_queue(&name);
+        }
+        for (name, is_dir, size) in to_start {
+            self.start_transfer(name, is_dir, size);
+        }
+    }
+
+    fn start_transfer(&mut self, name: String, is_dir: bool, size: Option<u64>) {
+        let mut job = TransferJob::from_settings(&self.settings, name.clone(), is_dir, size);
+        let total = self.settings.lftp.num_max_total_connections;
+        if total > 0 {
+            let slots = self.settings.lftp.num_max_parallel_downloads.get();
+            job.connection_limit = (total / slots).max(1);
+        }
+        let now = Instant::now();
+        self.running.insert(
+            name.clone(),
+            Running {
+                stop: None,
+                stop_reason: None,
+                started: now,
+                last_bytes: None,
+                last_progress: now,
+                speed: None,
+            },
+        );
+        info!(%name, is_dir, "starting download");
+        let engine = self.engine.clone();
+        let tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            let result = match engine.start(&job).await {
+                Ok(t) => {
+                    let _ = tx
+                        .send(Event::Started {
+                            name: name.clone(),
+                            stop: t.stop_handle(),
+                        })
+                        .await;
+                    t.wait().await
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Event::Ended { name, result }).await;
+        });
+    }
+
+    // ---------- model ----------
+
+    fn model_file(&self, name: &str) -> Option<&ModelFile> {
+        self.model
+            .binary_search_by(|f| f.name.as_str().cmp(name))
+            .ok()
+            .map(|i| &self.model[i])
+    }
+
+    fn record_download(&mut self, name: &str, remote_size: Option<u64>) {
+        if let Err(e) = self.store.record_download(name, remote_size) {
+            self.set_problem(Problem::database(e.to_string()));
+        }
+        self.history.downloaded.insert(name.to_owned(), remote_size);
+        self.skips_logged.remove(name);
+    }
+
+    fn rebuild(&mut self) {
+        let mut active = HashMap::new();
+        for q in &self.queue {
+            active.insert(
+                q.name.clone(),
+                ActiveTransfer {
+                    running: false,
+                    speed: None,
+                },
+            );
+        }
+        for (name, r) in &self.running {
+            active.insert(
+                name.clone(),
+                ActiveTransfer {
+                    running: true,
+                    speed: r.speed,
+                },
+            );
+        }
+        let downloaded: BTreeSet<String> = self.history.downloaded.keys().cloned().collect();
+        let remote = self.remote.as_deref().unwrap_or(&[]);
+        self.model = build_model(ModelInputs {
+            remote,
+            local: &self.local,
+            active: Some(&active),
+            downloaded: Some(&downloaded),
+            extracted: Some(&self.extracted),
+            extracting: None,
+        });
+
+        // Files that reached Downloaded by any route are remembered (as in
+        // SeedSync v0.8.6), so moving them away later doesn't re-download.
+        let newly: Vec<(String, Option<u64>)> = self
+            .model
+            .iter()
+            .filter(|f| {
+                f.state == FileState::Downloaded && !self.history.downloaded.contains_key(&f.name)
+            })
+            .map(|f| (f.name.clone(), f.remote_size))
+            .collect();
+        for (name, size) in newly {
+            self.record_download(&name, size);
+        }
+
+        // Auto-queue only once both sides have been scanned, so files that
+        // are already here aren't mistaken for new ones.
+        if self.remote.is_some() && self.local_scanned {
+            let d = decide(
+                &self.prev_model_for_autoqueue,
+                &self.model,
+                &self.settings.autoqueue,
+                &self.patterns,
+                &self.history,
+            );
+            for name in d.queue {
+                info!(%name, "auto-queued");
+                self.enqueue(&name, false);
+            }
+            for name in d.skipped_previously_downloaded {
+                if self.skips_logged.insert(name.clone()) {
+                    info!(%name, "not downloading again: downloaded before");
+                    self.notice(format!(
+                        "Skipped '{name}': it was downloaded before. Use Download again if you want it back."
+                    ));
+                }
+            }
+            self.prev_model_for_autoqueue = self.model.clone();
+        }
+    }
+
+    fn publish(&mut self) {
+        let now = Instant::now();
+        let queue: Vec<QueueView> = self
+            .queue
+            .iter()
+            .map(|q| QueueView {
+                name: q.name.clone(),
+                running: self.running.contains_key(&q.name),
+                attempts: q.attempts,
+                last_error: q.last_error.clone(),
+                retry_in_secs: q
+                    .retry_at
+                    .map(|t| t.saturating_duration_since(now).as_secs()),
+            })
+            .collect();
+        let previously_downloaded = self
+            .model
+            .iter()
+            .filter(|f| {
+                f.exists_remotely()
+                    && self.history.downloaded.contains_key(&f.name)
+                    && matches!(f.state, FileState::Default | FileState::Deleted)
+            })
+            .map(|f| PreviouslyDownloaded {
+                name: f.name.clone(),
+                remote_size: f.remote_size,
+                local_size: f.local_size,
+                protected: !self.history.redownload_allowed.contains(&f.name),
+            })
+            .collect();
+        let blocked = self
+            .problems
+            .values()
+            .find(|p| p.blocks_downloads)
+            .map(|p| p.title.clone());
+        let activity = Activity {
+            scanning: self.scanning_remote,
+            downloading: self.running.len(),
+            waiting: self.queue.len().saturating_sub(self.running.len()),
+            paused_because: blocked,
+        };
+        let snap = Snapshot {
+            files: self.model.clone(),
+            remote: self.remote_state.clone(),
+            last_remote_scan_at: self.last_remote_scan_at,
+            activity,
+            problems: self.problems.values().cloned().collect(),
+            queue,
+            previously_downloaded,
+            patterns: self
+                .patterns
+                .iter()
+                .map(|p| p.as_str().to_owned())
+                .collect(),
+            notices: self.notices.iter().cloned().collect(),
+        };
+        self.snapshot_tx.send_replace(Arc::new(snap));
+    }
+
+    fn notice(&mut self, text: String) {
+        if self.notices.len() >= 100 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(Notice {
+            at: unix_now(),
+            text,
+        });
+        self.dirty = true;
+    }
+
+    fn set_problem(&mut self, p: Problem) {
+        if self.problems.get(&p.id) != Some(&p) {
+            if !self.problems.contains_key(&p.id) {
+                warn!(problem = %p.title, detail = %p.detail, "problem");
+            }
+            self.problems.insert(p.id.clone(), p);
+            self.dirty = true;
+        }
+    }
+
+    fn clear_problem(&mut self, id: &ProblemId) {
+        if self.problems.remove(id).is_some() {
+            self.dirty = true;
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        info!("stopping all downloads for shutdown");
+        let names: Vec<String> = self.running.keys().cloned().collect();
+        for name in &names {
+            self.stop_running(name, StopReason::Shutdown);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.running.is_empty() && Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, self.events_rx.recv()).await {
+                Ok(Some(Event::Started { name, stop })) => {
+                    stop.stop();
+                    if let Some(r) = self.running.get_mut(&name) {
+                        r.stop = Some(stop);
+                    }
+                }
+                Ok(Some(Event::Ended { name, .. })) => {
+                    self.running.remove(&name);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        self.save_queue();
+        info!("supervisor stopped");
+    }
+}

@@ -6,10 +6,12 @@
 //! file on disk ([`progress`]). The optional native SFTP engine arrives in
 //! section 8 and will report the same [`TransferError`] classes.
 
+pub mod engine;
 pub mod error;
 pub mod lftp;
 pub mod progress;
 
+pub use engine::{Engine, Transfer};
 pub use error::{TransferError, TransferErrorKind};
 pub use lftp::{
     LftpAuth, LftpConfig, LftpEngine, RunningTransfer, StopHandle, TransferJob, lftp_version,

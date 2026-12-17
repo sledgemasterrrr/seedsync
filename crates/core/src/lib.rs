@@ -4,14 +4,18 @@
 //! which commands are allowed in which state, auto-queue pattern matching and
 //! the settings types with their validation.
 
+pub mod autoqueue;
 pub mod backoff;
 pub mod file;
+pub mod model;
 pub mod pattern;
 pub mod scan;
 pub mod settings;
 
+pub use autoqueue::{Decision, DownloadHistory};
 pub use backoff::Backoff;
 pub use file::{Command, CommandError, FileState, ModelError, ModelFile};
+pub use model::{ActiveTransfer, ModelInputs, build_model, is_archive_name};
 pub use pattern::{AutoQueuePattern, PatternError};
 pub use scan::{FlatEntry, ScannedFile, build_tree};
 pub use settings::{Secret, SettingError, Settings};
