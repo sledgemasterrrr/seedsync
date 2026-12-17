@@ -1,0 +1,293 @@
+//! Scanning the seedbox folder over SSH.
+//!
+//! SeedSync v0.8.6 uploaded a helper program (`scanfs`) to the seedbox and
+//! ran it. That install step could fail, so this scanner runs the standard
+//! `find` command instead and builds the same tree. GNU `find` (almost every
+//! seedbox) is used with `-printf`, which handles any file name. Where
+//! `-printf` is missing (BusyBox), it falls back to `find -exec stat`.
+
+use crate::error::RemoteError;
+use crate::ssh::{SshClient, shell_quote};
+use seedsync_core::{Backoff, FlatEntry, ScannedFile, build_tree};
+use std::time::Duration;
+use tracing::{info, warn};
+
+/// lftp writes these next to partial downloads; never show them.
+pub const LFTP_STATUS_SUFFIX: &str = ".lftp-pget-status";
+
+/// Exit code our scan script uses when the folder is missing.
+const NO_DIR_EXIT: u32 = 3;
+
+/// Which listing command the seedbox supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListMode {
+    /// GNU `find -printf`, NUL-separated; handles every possible name.
+    GnuFind,
+    /// `find -exec stat`, newline-separated; names with a newline are
+    /// skipped with a warning.
+    FindStat,
+}
+
+/// The outcome of one scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteScan {
+    /// Top-level files and folders, sorted by name.
+    pub files: Vec<ScannedFile>,
+    /// Entries that could not be read (permissions, vanished mid-scan).
+    pub warnings: Vec<String>,
+}
+
+/// Scans one folder on the seedbox.
+#[derive(Debug)]
+pub struct RemoteScanner {
+    client: SshClient,
+    remote_path: String,
+    mode: Option<ListMode>,
+    timeout: Duration,
+}
+
+impl RemoteScanner {
+    /// A scanner for `remote_path`, using `client` for the connection.
+    pub fn new(client: SshClient, remote_path: impl Into<String>) -> Self {
+        Self {
+            client,
+            remote_path: remote_path.into(),
+            mode: None,
+            timeout: Duration::from_secs(600),
+        }
+    }
+
+    /// Forces a listing mode instead of detecting it (for tests).
+    pub fn with_mode(mut self, mode: ListMode) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+
+    /// Limit for one scan command.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The SSH client, for running other commands on the same connection.
+    pub fn client(&mut self) -> &mut SshClient {
+        &mut self.client
+    }
+
+    /// The listing mode in use, once detected.
+    pub fn mode(&self) -> Option<ListMode> {
+        self.mode
+    }
+
+    /// Scans once. Temporary errors are returned, not retried.
+    pub async fn scan(&mut self) -> Result<RemoteScan, RemoteError> {
+        let mode = match self.mode {
+            Some(m) => m,
+            None => {
+                let m = self.detect_mode().await?;
+                info!(?m, "remote listing mode");
+                self.mode = Some(m);
+                m
+            }
+        };
+        let command = scan_command(&self.remote_path, mode);
+        let out = self.client.exec(&command, self.timeout).await?;
+        if out.exit_status == Some(NO_DIR_EXIT) && out.stderr_text().contains("SEEDSYNC_NO_DIR") {
+            return Err(RemoteError::RemotePathMissing(self.remote_path.clone()));
+        }
+        let warnings: Vec<String> = out
+            .stderr_text()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !out.success() && out.stdout.is_empty() && !warnings.is_empty() {
+            return Err(RemoteError::CommandFailed {
+                command: "scan".to_owned(),
+                exit: out.exit_status,
+                stderr: out.stderr_text(),
+            });
+        }
+        let (entries, mut parse_warnings) = match mode {
+            ListMode::GnuFind => parse_gnu_find(&out.stdout),
+            ListMode::FindStat => parse_find_stat(&out.stdout),
+        };
+        parse_warnings.extend(warnings);
+        Ok(RemoteScan {
+            files: build_tree(entries),
+            warnings: parse_warnings,
+        })
+    }
+
+    /// Scans, retrying temporary errors with backoff, up to `max_attempts`
+    /// tries in total. Errors that retrying can't fix return at once.
+    pub async fn scan_with_retry(
+        &mut self,
+        backoff: Backoff,
+        max_attempts: u32,
+    ) -> Result<RemoteScan, RemoteError> {
+        let mut attempt = 0;
+        loop {
+            match self.scan().await {
+                Ok(scan) => return Ok(scan),
+                Err(e) if e.is_temporary() && attempt + 1 < max_attempts => {
+                    let wait = backoff.delay(attempt, rand::random::<f64>());
+                    warn!(attempt, ?wait, "scan failed, retrying: {e}");
+                    tokio::time::sleep(wait).await;
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn detect_mode(&mut self) -> Result<ListMode, RemoteError> {
+        let out = self
+            .client
+            .exec(
+                "find / -maxdepth 0 -printf SEEDSYNC_GNU 2>/dev/null",
+                Duration::from_secs(60),
+            )
+            .await?;
+        Ok(if out.stdout == b"SEEDSYNC_GNU" {
+            ListMode::GnuFind
+        } else {
+            ListMode::FindStat
+        })
+    }
+}
+
+/// The shell command that lists everything under `path`.
+pub fn scan_command(path: &str, mode: ListMode) -> String {
+    let check = format!(
+        "P={}; if [ ! -d \"$P\" ]; then echo SEEDSYNC_NO_DIR >&2; exit {NO_DIR_EXIT}; fi; cd \"$P\" || exit {NO_DIR_EXIT}; ",
+        shell_quote(path)
+    );
+    let skip = format!("-name '*{LFTP_STATUS_SUFFIX}'");
+    match mode {
+        ListMode::GnuFind => {
+            format!("{check}find -L . -mindepth 1 {skip} -prune -o -printf '%Y\\t%s\\t%T@\\t%P\\0'")
+        }
+        ListMode::FindStat => {
+            format!("{check}find -L . -mindepth 1 ! {skip} -exec stat -L -c '%F|%s|%Y|%n' {{}} +")
+        }
+    }
+}
+
+fn parse_time(text: &str) -> Option<i64> {
+    let secs: f64 = text.trim().parse().ok()?;
+    secs.is_finite().then_some(secs.floor() as i64)
+}
+
+/// Parses `%Y\t%s\t%T@\t%P\0` records.
+pub fn parse_gnu_find(out: &[u8]) -> (Vec<FlatEntry>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut warnings = Vec::new();
+    for record in out.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let text = String::from_utf8_lossy(record);
+        let mut parts = text.splitn(4, '\t');
+        let (Some(kind), Some(size), Some(time), Some(path)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            warnings.push(format!("skipped an unreadable scan line: {text:?}"));
+            continue;
+        };
+        let is_dir = match kind {
+            "d" => true,
+            // Broken links, loops and unreadable entries.
+            "N" | "L" | "?" => {
+                warnings.push(format!("skipped '{path}' (broken link or loop)"));
+                continue;
+            }
+            _ => false,
+        };
+        entries.push(FlatEntry {
+            path: path.to_owned(),
+            is_dir,
+            size: size.parse().unwrap_or(0),
+            modified: parse_time(time),
+        });
+    }
+    (entries, warnings)
+}
+
+/// Parses `%F|%s|%Y|%n` lines from `stat`.
+pub fn parse_find_stat(out: &[u8]) -> (Vec<FlatEntry>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut warnings = Vec::new();
+    let text = String::from_utf8_lossy(out);
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let mut parts = line.splitn(4, '|');
+        let (Some(kind), Some(size), Some(time), Some(path)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            warnings.push(format!("skipped an unreadable scan line: {line:?}"));
+            continue;
+        };
+        let Some(path) = path.strip_prefix("./") else {
+            warnings.push(format!("skipped an unreadable scan line: {line:?}"));
+            continue;
+        };
+        let Ok(size) = size.parse() else {
+            warnings.push(format!("skipped an unreadable scan line: {line:?}"));
+            continue;
+        };
+        entries.push(FlatEntry {
+            path: path.to_owned(),
+            is_dir: kind == "directory",
+            size,
+            modified: parse_time(time),
+        });
+    }
+    (entries, warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gnu_records_with_odd_names() {
+        let out = b"d\t4096\t1700000000.5\tShow S01\0\
+f\t10\t1700000001.0\tShow S01/ep\tone.mkv\0\
+f\t20\t1700000002\tweird\nname.txt\0\
+N\t0\t0\tbroken\0\
+garbage\0";
+        let (entries, warnings) = parse_gnu_find(out);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, "Show S01");
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].modified, Some(1_700_000_000));
+        assert_eq!(entries[1].path, "Show S01/ep\tone.mkv");
+        assert_eq!(entries[2].path, "weird\nname.txt");
+        assert_eq!(warnings.len(), 2);
+        let tree = build_tree(entries);
+        assert_eq!(tree[0].size, 10);
+    }
+
+    #[test]
+    fn invalid_utf8_names_are_replaced_like_legacy() {
+        let (entries, _) = parse_gnu_find(b"f\t1\t0\tbad\xffname\0");
+        assert_eq!(entries[0].path, "bad\u{fffd}name");
+    }
+
+    #[test]
+    fn stat_lines() {
+        let out = b"directory|4096|1700000000|./dir\nregular file|5|1700000001|./dir/a|b.txt\nregular empty file|0|1|./e\nnonsense\n";
+        let (entries, warnings) = parse_find_stat(out);
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[1].path, "dir/a|b.txt");
+        assert_eq!(entries[1].size, 5);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn command_quotes_path_and_skips_status_files() {
+        let cmd = scan_command("/home/me/it's here", ListMode::GnuFind);
+        assert!(cmd.starts_with(r"P='/home/me/it'\''s here';"), "{cmd}");
+        assert!(cmd.contains("-name '*.lftp-pget-status' -prune"));
+        let cmd = scan_command("/x", ListMode::FindStat);
+        assert!(cmd.contains("! -name '*.lftp-pget-status' -exec stat"));
+    }
+}

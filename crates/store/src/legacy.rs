@@ -195,12 +195,10 @@ fn parse_ini(text: &str, warnings: &mut Vec<String>) -> Vec<(String, String, Str
             continue;
         }
         let indented = line.starts_with([' ', '\t']);
-        if indented {
-            if let Some(last) = out.last_mut() {
-                last.2.push('\n');
-                last.2.push_str(trimmed);
-                continue;
-            }
+        if indented && let Some(last) = out.last_mut() {
+            last.2.push('\n');
+            last.2.push_str(trimmed);
+            continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
             section = Some(trimmed[1..trimmed.len() - 1].to_owned());
