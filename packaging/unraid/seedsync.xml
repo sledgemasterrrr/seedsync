@@ -1,0 +1,33 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>SeedSync</Name>
+  <Repository>ghcr.io/sledgemasterrrr/seedsync:latest</Repository>
+  <Registry>https://github.com/sledgemasterrrr/seedsync/pkgs/container/seedsync</Registry>
+  <Branch>
+    <Tag>latest</Tag>
+    <TagDescription>Latest release</TagDescription>
+  </Branch>
+  <Branch>
+    <Tag>edge</Tag>
+    <TagDescription>Newest build from the main branch, before it is released</TagDescription>
+  </Branch>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Shell>bash</Shell>
+  <Support>https://github.com/sledgemasterrrr/seedsync/issues</Support>
+  <Project>https://github.com/sledgemasterrrr/seedsync</Project>
+  <ReadMe>https://github.com/sledgemasterrrr/seedsync#readme</ReadMe>
+  <Overview>SeedSync keeps a folder on your Unraid server in sync with a folder on your seedbox. New files download automatically over encrypted SSH (SFTP), interrupted downloads resume where they stopped, archives can be extracted for you, and everything is run from a web page. If a problem comes up, the page says what happened and offers a fix. An existing SeedSync 0.8.6 appdata folder is picked up as it is: settings and download history move over and the old files are left untouched.</Overview>
+  <Category>Downloaders: Network:Other Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8800]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/sledgemasterrrr/seedsync/master/packaging/unraid/seedsync.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/sledgemasterrrr/seedsync/master/packaging/unraid/seedsync.png</Icon>
+  <ExtraParams>--restart=unless-stopped</ExtraParams>
+  <Config Name="Web UI port" Target="8800" Default="8800" Mode="tcp" Description="Port for the SeedSync web page." Type="Port" Display="always" Required="true" Mask="false">8800</Config>
+  <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/seedsync" Mode="rw" Description="Settings, download history and the seedbox's SSH key fingerprint. Point this at your old SeedSync appdata folder to keep its settings." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/seedsync</Config>
+  <Config Name="Downloads" Target="/downloads" Default="/mnt/user/downloads/seedsync" Mode="rw" Description="Where downloaded files go. In SeedSync's settings the download folder is /downloads." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/downloads/seedsync</Config>
+  <Config Name="SSH keys (optional)" Target="/keys" Default="" Mode="ro" Description="Only for key login: a folder holding your private key (id_ed25519, id_ecdsa or id_rsa). It is copied in with the permissions ssh needs. Leave empty to log in with a password." Type="Path" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="PUID" Target="PUID" Default="99" Description="User ID SeedSync runs as and gives downloaded files. 99 is Unraid's nobody." Type="Variable" Display="advanced" Required="true" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Description="Group ID SeedSync runs as and gives downloaded files. 100 is Unraid's users." Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="002" Description="Permissions for new files. 002 lets the users group change them, 022 makes them read-only for others." Type="Variable" Display="advanced" Required="false" Mask="false">002</Config>
+</Container>

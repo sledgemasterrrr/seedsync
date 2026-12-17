@@ -80,7 +80,18 @@ async fn serve(
             Err(e) => error!(error = %e, "could not import the old SeedSync settings"),
         }
     }
-    let (settings, _) = store.load_settings().map_err(|e| e.to_string())?;
+    let (mut settings, _) = store.load_settings().map_err(|e| e.to_string())?;
+    // The Docker image points a fresh install at its /downloads volume.
+    if settings.lftp.local_path.is_empty()
+        && let Some(dir) = std::env::var("SEEDSYNC_DEFAULT_LOCAL_PATH")
+            .ok()
+            .filter(|d| !d.is_empty())
+    {
+        settings.lftp.local_path = dir;
+        if let Err(e) = store.save_settings(&settings) {
+            warn!(error = %e, "could not save the default download folder");
+        }
+    }
     set_debug(settings.general.debug);
     let port = settings.web.port.get();
     let bind: IpAddr = match std::env::var("SEEDSYNC_BIND") {

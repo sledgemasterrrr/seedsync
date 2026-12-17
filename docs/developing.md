@@ -81,6 +81,8 @@ Docker). Use `--config-dir` or `SEEDSYNC_CONFIG_DIR` for another folder.
 | Web UI | TypeScript and Svelte errors or warnings, UI build |
 | Release build | Optimised build with the UI embedded; starts and serves it |
 | Minimum Rust version | Builds on Rust 1.89 |
+| Docker image (amd64, arm64) | Builds natively on each CPU type and runs `packaging/docker/test-image.sh`: v0.8.6 import, PUID/PGID, `--user`, key login, benchmark, health check, lftp and 7-Zip versions |
+| Debian package (amd64, arm64) | Builds the `.deb` and runs `packaging/debian/test-deb.sh` on Ubuntu 26.04 and Debian testing |
 
 ## Checking an import from SeedSync v0.8.6
 
@@ -104,7 +106,7 @@ touches the download folder or the download history, so it is safe to run
 next to a running SeedSync:
 
 ```sh
-docker exec seedsync seedsync benchmark "Some.Big.File.mkv" --runs 3 --dir /downloads/.bench
+docker exec -u seedsync seedsync seedsync benchmark "Some.Big.File.mkv" --runs 3 --dir /downloads/.bench
 ```
 
 Always benchmark a release build; a debug build is limited by encryption

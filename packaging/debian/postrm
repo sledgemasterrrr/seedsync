@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl disable seedsync.service >/dev/null 2>&1 || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+fi
+if [ "$1" = purge ]; then
+    # Settings in each user's ~/.seedsync are left alone.
+    rm -rf /etc/systemd/system/seedsync.service.d
+    if [ -e /usr/share/debconf/confmodule ]; then
+        # shellcheck source=/dev/null
+        . /usr/share/debconf/confmodule
+        db_purge
+    fi
+fi

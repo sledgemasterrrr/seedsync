@@ -74,19 +74,26 @@ pub fn main(args: &[String]) -> Result<(), String> {
         Some(dir) => dir.clone(),
         None => crate::run::config_dir(&[])?,
     };
-    let (store, _) = Store::open(&config_dir).map_err(|e| e.to_string())?;
-    let (settings, _) = store.load_settings().map_err(|e| e.to_string())?;
+    if !crate::owner::db_exists(&config_dir) {
+        return Err(format!(
+            "SeedSync has not been set up in {} yet. Start SeedSync and fill in the settings first",
+            config_dir.display()
+        ));
+    }
+    let loaded = Store::open(&config_dir).and_then(|(store, _)| {
+        let (settings, _) = store.load_settings()?;
+        let pinned = store.value(HOST_KEY)?;
+        Ok((settings, pinned))
+    });
+    crate::owner::match_config_owner(&config_dir);
+    let (settings, pinned) = loaded.map_err(|e| e.to_string())?;
     let missing = settings.missing_required();
     if !missing.is_empty() {
         return Err(
             "the seedbox settings are not filled in yet; finish them in the web UI first".into(),
         );
     }
-    let pinned = store
-        .value(HOST_KEY)
-        .map_err(|e| e.to_string())?
-        .ok_or("SeedSync has not connected to the seedbox yet, so its key is not known. Start SeedSync once and let it scan, then run this again")?;
-    drop(store);
+    let pinned = pinned.ok_or("SeedSync has not connected to the seedbox yet, so its key is not known. Start SeedSync once and let it scan, then run this again")?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -156,11 +163,16 @@ async fn run(
         (Which::Native, build(Which::Native).engine),
     ];
 
+    let made_dir = !opts.dir.exists();
     let root = opts
         .dir
         .join(format!("seedsync-benchmark-{}", std::process::id()));
     let result = timed_runs(&opts, &job, item.size, &engines, &root).await;
     let _ = std::fs::remove_dir_all(&root);
+    if made_dir {
+        // Only removed when empty, so nothing else is ever deleted.
+        let _ = std::fs::remove_dir(&opts.dir);
+    }
     let times = result?;
 
     println!();
