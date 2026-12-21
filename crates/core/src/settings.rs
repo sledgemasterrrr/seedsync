@@ -471,7 +471,7 @@ mod tests {
             s.set(section, key, &value).unwrap();
         }
         assert_eq!(s, Settings::default());
-        assert_eq!(Settings::default().entries().len(), 2 + 15 + 5 + 1 + 3);
+        assert_eq!(Settings::default().entries().len(), 2 + 15 + 5 + 2 + 3);
     }
 
     #[test]

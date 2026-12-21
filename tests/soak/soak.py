@@ -13,8 +13,10 @@ adding files on the "seedbox", and checks for:
 - no stray lftp or ssh processes left behind.
 
 While it runs, the proxy cuts every connection every few minutes, blackholes
-the seedbox for 40 s now and then, and the download engine is switched
-between lftp and the built-in downloader.
+the seedbox for 40 s now and then, the download engine is switched between
+lftp and the built-in downloader, and (in the first half) SeedSync and its
+downloads are killed outright and restarted, like a container crash or a
+power cut, to prove downloads resume and nothing is lost or re-fetched.
 
 Usage (Python 3.9+, standard library only):
 
@@ -45,7 +47,8 @@ import urllib.error
 import urllib.request
 
 SSH_USER_IN_CONTAINER = "seed"
-REMOTE_ROOT = "/config/soak"
+# One folder per run, so runs never touch each other.
+REMOTE_ROOT = f"/config/soak-{os.getpid()}"
 
 
 def log(msg):
@@ -287,12 +290,36 @@ auto_extract = False
     log_path = os.path.join(args.out, "seedsync.log")
     app_log = open(log_path, "w")
     env = dict(os.environ, SEEDSYNC_BIND="127.0.0.1", RUST_LOG="info")
-    app = subprocess.Popen(
-        [args.binary, "run", "--config-dir", config_dir],
-        stdout=app_log,
-        stderr=subprocess.STDOUT,
-        env=env,
-    )
+
+    def launch():
+        return subprocess.Popen(
+            [args.binary, "run", "--config-dir", config_dir],
+            stdout=app_log,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+
+    def wait_healthy():
+        for _ in range(120):
+            try:
+                api(web_port, "/healthz", timeout=2)
+                return
+            except (urllib.error.URLError, OSError):
+                time.sleep(0.5)
+        raise RuntimeError("seedsync did not start; see " + log_path)
+
+    def crash(proc):
+        """Kills SeedSync and everything it started at once, like a container
+        dying or the power going out."""
+        victims = [proc.pid] + [p for p, _ in descendants(proc.pid)]
+        for pid in victims:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.wait()
+
+    app = launch()
     failures = []
 
     def fail(msg):
@@ -300,14 +327,7 @@ auto_extract = False
         failures.append(msg)
 
     try:
-        for _ in range(60):
-            try:
-                api(web_port, "/healthz", timeout=2)
-                break
-            except (urllib.error.URLError, OSError):
-                time.sleep(0.5)
-        else:
-            raise RuntimeError("seedsync did not start; see " + log_path)
+        wait_healthy()
 
         start = time.time()
         end = start + args.minutes * 60
@@ -321,6 +341,11 @@ auto_extract = False
         next_cut = start + 120
         next_blackhole = start + 200
         next_switch = start + 300
+        # Crash drills only in the first half: the second half runs without
+        # restarts so the leak checks see one long-lived process.
+        next_crash = start + 420
+        crashes = 0
+        epoch_start = 0  # index of the first sample since the last restart
         engine = "lftp"
         counter = 0
         stall_from = None
@@ -361,6 +386,17 @@ auto_extract = False
                 api(web_port, "/api/settings", "PUT", {"Lftp": {"transfer_engine": engine}})
                 log(f"switched the download engine to {engine}")
                 next_switch = now + rng.uniform(480, 900)
+
+            if now >= next_crash and now < start + (end - start) / 2:
+                crash(app)
+                crashes += 1
+                log("drill: killed SeedSync and its downloads; restarting")
+                app = launch()
+                wait_healthy()
+                outages.append((now, time.time() + 120))
+                epoch_start = len(samples)
+                next_crash = time.time() + rng.uniform(600, 1200)
+                continue
 
             # Health and progress.
             t0 = time.time()
@@ -438,9 +474,11 @@ auto_extract = False
             fail(f"processes left running with nothing to download: {leftover}")
 
         # ---------- leak checks ----------
+        report = {"seed": seed, "minutes": args.minutes, "samples": len(samples), "created": counter,
+                  "verified": len(verified), "crash_drills": crashes, "failures": failures}
+        # Leak checks look at the process running since the last drill.
+        all_samples, samples = samples, samples[epoch_start:]
         n = len(samples)
-        report = {"seed": seed, "minutes": args.minutes, "samples": n, "created": counter,
-                  "verified": len(verified), "failures": failures}
         if n >= 20:
             warm = samples[n // 5 : 2 * n // 5]
             last = samples[4 * n // 5 :]
@@ -474,10 +512,10 @@ auto_extract = False
             fail(f"only {len(verified)} of {counter} items were downloaded")
 
         with open(os.path.join(args.out, "samples.csv"), "w", newline="") as f:
-            if samples:
-                w = csv.DictWriter(f, fieldnames=list(samples[0]))
+            if all_samples:
+                w = csv.DictWriter(f, fieldnames=list(all_samples[0]))
                 w.writeheader()
-                w.writerows(samples)
+                w.writerows(all_samples)
         report["failures"] = failures
         with open(os.path.join(args.out, "report.json"), "w") as f:
             json.dump(report, f, indent=2)

@@ -83,6 +83,38 @@ Docker). Use `--config-dir` or `SEEDSYNC_CONFIG_DIR` for another folder.
 | Minimum Rust version | Builds on Rust 1.89 |
 | Docker image (amd64, arm64) | Builds natively on each CPU type and runs `packaging/docker/test-image.sh`: v0.8.6 import, PUID/PGID, `--user`, key login, benchmark, health check, lftp and 7-Zip versions |
 | Debian package (amd64, arm64) | Builds the `.deb` and runs `packaging/debian/test-deb.sh` on Ubuntu 26.04 and Debian testing |
+| Version | `Cargo.toml` version has a CHANGELOG section and matches the tag on a release |
+| Fuzz | Each fuzz target for a minute (15 minutes each, nightly, with the corpus kept) |
+| Soak | The release build for 10 minutes through faults and a crash drill (5.5 hours weekly) |
+
+A `v*` tag also publishes the Docker image as `latest` and the version, and
+creates a GitHub release with both `.deb` files, `SHA256SUMS` and the
+CHANGELOG section as notes.
+
+## Property tests, fuzzing and the soak test
+
+Every parser of outside data (seedbox scan output, lftp status files, v0.8.6
+files, patterns, setting values) and every quoting function has property
+tests in a `prop_tests` module; they run with `cargo test`, and the quoting
+tests feed a real `sh` and a real `lftp`. For a longer run:
+
+```sh
+PROPTEST_CASES=20000 cargo test --workspace prop_tests
+```
+
+Coverage-guided fuzzing is in [fuzz/](../fuzz/README.md).
+
+The soak test runs the release build against the SSH test server through a
+fault-injecting proxy while files keep arriving, kills and restarts it in
+the first half, and checks memory, open files, threads, API speed, scan
+stalls, every byte downloaded and that deleted files are never fetched
+again:
+
+```sh
+eval "$(tests/e2e/ssh-test-server.sh start)"
+cargo build --release
+tests/soak/soak.py --minutes 60 --out soak-results
+```
 
 ## Checking an import from SeedSync v0.8.6
 
