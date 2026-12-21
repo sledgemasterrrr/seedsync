@@ -153,11 +153,17 @@ jobs:
       - name: Serves the embedded UI
         run: |
           cfg=$(mktemp -d)
-          SEEDSYNC_CONFIG_DIR="$cfg" SEEDSYNC_BIND=127.0.0.1 ./target/release/seedsync &
+          SEEDSYNC_CONFIG_DIR="$cfg" SEEDSYNC_BIND=127.0.0.1 SEEDSYNC_WEB_PASSWORD='ci smoke test pw' \
+            ./target/release/seedsync &
           pid=$!
           for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8800/healthz && break; sleep 0.2; done
           ./target/release/seedsync healthcheck --config-dir "$cfg"
-          about=$(curl -fsS http://127.0.0.1:8800/api/about)
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8800/api/about)
+          [ "$code" = 401 ] || { echo "API answered $code without a login"; exit 1; }
+          jar=$(mktemp)
+          curl -fsS -c "$jar" -H 'Content-Type: application/json' \
+            -d '{"password":"ci smoke test pw"}' http://127.0.0.1:8800/api/login
+          about=$(curl -fsS -b "$jar" http://127.0.0.1:8800/api/about)
           echo "$about"
           grep -q '"ui_built":true' <<<"$about"
           page=$(curl -fsS http://127.0.0.1:8800/)
