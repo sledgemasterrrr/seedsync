@@ -1238,3 +1238,86 @@ mod tests {
         assert_eq!(e.kind, TransferErrorKind::Temporary);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn spans() -> impl Strategy<Value = (u64, Vec<Span>)> {
+        (1u64..1 << 40).prop_flat_map(|size| {
+            (
+                Just(size),
+                prop::collection::btree_set(0..size, 0..12).prop_map(move |cuts| {
+                    // Every other gap between sorted cut points is missing.
+                    let cuts: Vec<u64> = cuts.into_iter().collect();
+                    cuts.chunks(2)
+                        .filter(|c| c.len() == 2)
+                        .map(|c| Span {
+                            pos: c[0],
+                            limit: c[1],
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+        })
+    }
+
+    proptest! {
+        /// Any status text is read without panicking, and what comes back is
+        /// sane: sorted, inside the file, no overlaps, no empty ranges.
+        #[test]
+        fn any_status_is_sane(text in "(size=[0-9]{1,20}\n)?([0-9]{1,2}\\.(pos|limit)=[0-9]{1,20}\n|\\PC{0,8}\n){0,10}") {
+            if let Some((size, spans)) = parse_status(&text) {
+                for s in &spans {
+                    prop_assert!(s.pos < s.limit && s.limit <= size);
+                }
+                for w in spans.windows(2) {
+                    prop_assert!(w[0].limit <= w[1].pos);
+                }
+            }
+        }
+
+        /// What we write, lftp's format, is read back the same.
+        #[test]
+        fn status_round_trips((size, missing) in spans()) {
+            let text = format_status(size, &missing);
+            let (s, got) = parse_status(&text).unwrap();
+            prop_assert_eq!(s, size);
+            let got: Vec<(u64, u64)> = got.iter().map(|s| (s.pos, s.limit)).collect();
+            let want: Vec<(u64, u64)> = missing.iter().filter(|s| s.left() > 0).map(|s| (s.pos, s.limit)).collect();
+            prop_assert_eq!(got, want);
+        }
+
+        /// A name from a server's folder listing is only used if it stays
+        /// inside the local folder.
+        #[test]
+        fn unsafe_children_are_refused(name in prop::collection::vec(prop_oneof![Just(b'.'), Just(b'/'), Just(0u8), any::<u8>()], 0..6)) {
+            if safe_child(&name) {
+                use std::os::unix::ffi::OsStrExt;
+                let p = Path::new("/downloads").join(std::ffi::OsStr::from_bytes(&name));
+                prop_assert_eq!(p.parent(), Some(Path::new("/downloads")));
+                prop_assert!(name != b".." && name != b".");
+            }
+        }
+    }
+}
+
+/// Entry point for the fuzz targets in `fuzz/` (built only by cargo-fuzz).
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    /// Reads a status file and checks what comes back is sane.
+    pub fn status(text: &str) {
+        if let Some((size, spans)) = super::parse_status(text) {
+            for s in &spans {
+                assert!(s.pos < s.limit && s.limit <= size);
+            }
+            for w in spans.windows(2) {
+                assert!(w[0].limit <= w[1].pos);
+            }
+            let again = super::parse_status(&super::format_status(size, &spans));
+            assert_eq!(again.map(|(s, v)| (s, v.len())), Some((size, spans.len())));
+        }
+    }
+}

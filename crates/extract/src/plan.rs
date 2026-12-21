@@ -282,3 +282,20 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// A name accepted for extraction is always one plain path part.
+        #[test]
+        fn accepted_names_stay_inside(name in "\\PC{0,20}|(\\.\\.|\\.|/|\\\\|[a-z]){0,6}") {
+            if check_name(&name).is_ok() {
+                let p = Path::new("/downloads").join(&name);
+                prop_assert_eq!(p.parent(), Some(Path::new("/downloads")));
+            }
+        }
+    }
+}

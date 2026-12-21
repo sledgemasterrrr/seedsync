@@ -140,6 +140,8 @@ impl ExecOutput {
 #[derive(Debug, Default)]
 struct HostKeyState {
     seen: Option<String>,
+    /// The same key as an OpenSSH public key line (`ssh-ed25519 AAAA...`).
+    seen_openssh: Option<String>,
     mismatch: bool,
 }
 
@@ -156,17 +158,21 @@ impl client::Handler for Handler {
         &mut self,
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let fingerprint = match key {
-            PublicKeyOrCertificate::PublicKey { key, .. } => key.fingerprint(HashAlg::Sha256),
+        let (fingerprint, openssh) = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => (
+                key.fingerprint(HashAlg::Sha256),
+                key.to_openssh().ok().map(|k| k.trim().to_owned()),
+            ),
             PublicKeyOrCertificate::Certificate(cert) => {
-                cert.public_key().fingerprint(HashAlg::Sha256)
+                (cert.public_key().fingerprint(HashAlg::Sha256), None)
             }
-        }
-        .to_string();
+        };
+        let fingerprint = fingerprint.to_string();
         let ok = self.pinned.as_ref().is_none_or(|p| *p == fingerprint);
         if let Ok(mut state) = self.state.lock() {
             state.mismatch = !ok;
             state.seen = Some(fingerprint);
+            state.seen_openssh = openssh;
         }
         Ok(ok)
     }
@@ -211,6 +217,16 @@ impl SshClient {
     /// [`SshTarget::pinned_host_key`] to refuse a changed key later.
     pub fn host_key_fingerprint(&self) -> Option<String> {
         self.host_key.lock().ok().and_then(|s| s.seen.clone())
+    }
+
+    /// The seedbox's public key from the last connect, as an OpenSSH line
+    /// (`ssh-ed25519 AAAA...`). lftp's ssh is given exactly this key, so it
+    /// checks the same identity as the scan.
+    pub fn host_public_key(&self) -> Option<String> {
+        self.host_key
+            .lock()
+            .ok()
+            .and_then(|s| s.seen_openssh.clone())
     }
 
     /// How many times a connection has been opened (for tests and stats).
@@ -314,17 +330,40 @@ impl SshClient {
     }
 }
 
-async fn connect_and_login(
-    t: &SshTarget,
-    host_key: Arc<Mutex<HostKeyState>>,
-) -> Result<Handle<Handler>, RemoteError> {
-    let config = Arc::new(client::Config {
+/// The SSH client settings. Only encrypted, authenticated algorithms are
+/// offered: the `none` cipher and `none` MAC are filtered out even if a
+/// future russh were to list them by default.
+fn client_config(t: &SshTarget) -> client::Config {
+    let mut preferred = russh::Preferred::default();
+    preferred.cipher = preferred
+        .cipher
+        .iter()
+        .copied()
+        .filter(|c| *c != russh::cipher::NONE)
+        .collect::<Vec<_>>()
+        .into();
+    preferred.mac = preferred
+        .mac
+        .iter()
+        .copied()
+        .filter(|m| *m != russh::mac::NONE)
+        .collect::<Vec<_>>()
+        .into();
+    client::Config {
         keepalive_interval: Some(t.keepalive_interval),
         keepalive_max: t.keepalive_max,
         nodelay: true,
         window_size: t.window_size,
+        preferred,
         ..client::Config::default()
-    });
+    }
+}
+
+async fn connect_and_login(
+    t: &SshTarget,
+    host_key: Arc<Mutex<HostKeyState>>,
+) -> Result<Handle<Handler>, RemoteError> {
+    let config = Arc::new(client_config(t));
     let stream = tokio::net::TcpStream::connect((t.host.as_str(), t.port))
         .await
         .map_err(|source| RemoteError::Connect {
@@ -547,6 +586,27 @@ pub fn shell_quote(value: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The encryption guard: the client never offers an unencrypted or
+    /// unauthenticated algorithm.
+    #[test]
+    fn only_encrypted_algorithms_are_offered() {
+        let t = SshTarget::new(
+            "h",
+            22,
+            "u",
+            Auth::Password(seedsync_core::Secret::new("p")),
+        );
+        let c = client_config(&t);
+        assert!(!c.preferred.cipher.is_empty());
+        assert!(!c.preferred.cipher.contains(&russh::cipher::NONE));
+        assert!(!c.preferred.mac.contains(&russh::mac::NONE));
+        assert!(
+            c.preferred.cipher.iter().all(|n| n.as_ref() != "none"),
+            "{:?}",
+            c.preferred.cipher
+        );
+    }
+
     #[test]
     fn quoting() {
         assert_eq!(shell_quote("plain"), "'plain'");
@@ -574,5 +634,29 @@ mod tests {
         assert!(matches!(t.auth, Auth::Password(_)));
         s.lftp.use_ssh_key = true;
         assert!(matches!(SshTarget::from_settings(&s).auth, Auth::Keys(_)));
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        // Each case starts a real shell, so fewer cases.
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        /// A real POSIX shell gets back exactly the text that was quoted:
+        /// no `$()`, backtick, quote or glob in a path can break out.
+        #[test]
+        fn real_shell_reads_back_quoted_text(value in "[^\u{0}]{0,40}|[$`'\"\\\\*?;&|<> \n]{0,20}") {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf '%s' {}", shell_quote(&value)))
+                .output()
+                .unwrap();
+            prop_assert!(out.status.success());
+            prop_assert_eq!(String::from_utf8_lossy(&out.stdout), value);
+        }
     }
 }

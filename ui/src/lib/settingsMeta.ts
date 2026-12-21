@@ -180,6 +180,14 @@ export const GROUPS: Group[] = [
         min: 1,
       },
       {
+        section: "Web",
+        key: "allowed_hosts",
+        label: "Extra host names",
+        help: "SeedSync always answers on its IP address and on local names like tower or tower.local. Add any other name you open it by, such as a reverse proxy's seedsync.example.com (separate several with commas). This stops other websites from reaching SeedSync through your browser.",
+        kind: "text",
+        placeholder: "seedsync.example.com",
+      },
+      {
         section: "General",
         key: "debug",
         label: "Detailed logs",

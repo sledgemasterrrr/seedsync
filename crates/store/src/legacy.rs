@@ -522,3 +522,112 @@ auto_extract = False
         assert_eq!(parsed, vec![("Web".into(), "port".into(), "9000".into())]);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Lines that look like `settings.cfg`, mixed with junk.
+    fn cfg_line() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "\\[(General|Lftp|Controller|Web|AutoQueue|Junk)\\]",
+            "[a-z_]{1,30} ?[=:] ?\\PC{0,20}",
+            "[ \t]+\\PC{0,10}",
+            "[#;]\\PC{0,10}",
+            "\\PC{0,30}",
+        ]
+    }
+
+    proptest! {
+        /// Any text at all imports without panicking.
+        #[test]
+        fn any_settings_text_is_safe(lines in prop::collection::vec(cfg_line(), 0..40), crlf in any::<bool>()) {
+            let text = lines.join(if crlf { "\r\n" } else { "\n" });
+            let mut settings = Settings::default();
+            let mut report = ImportReport::default();
+            import_settings(&text, &mut settings, &mut report);
+        }
+
+        /// The password never shows up in a warning, whatever else the file
+        /// holds or however broken the password line is.
+        #[test]
+        fn password_never_in_warnings(
+            secret in "[A-Za-z0-9%!]{1,16}",
+            before in prop::collection::vec(cfg_line(), 0..10),
+            after in prop::collection::vec(cfg_line(), 0..10),
+            twice in any::<bool>(),
+            section in "(Lftp|General|Web|Junk)",
+        ) {
+            let secret = format!("S3CR3T{secret}");
+            let mut lines = before;
+            lines.push(format!("[{section}]"));
+            lines.push(format!("remote_password = {secret}"));
+            if twice {
+                lines.push(format!("remote_password = {secret}x"));
+            }
+            lines.extend(after);
+            let mut settings = Settings::default();
+            let mut report = ImportReport::default();
+            import_settings(&lines.join("\n"), &mut settings, &mut report);
+            for w in &report.warnings {
+                prop_assert!(!w.contains("S3CR3T"), "leaked in: {}", w);
+            }
+        }
+
+        #[test]
+        fn any_persist_text_is_safe(text in "\\PC{0,200}") {
+            let _ = parse_controller_persist(&text);
+            let _ = parse_autoqueue_persist(&text, &mut Vec::new());
+        }
+
+        /// Well-formed persist files round-trip exactly.
+        #[test]
+        fn controller_persist_round_trips(
+            downloaded in prop::collection::btree_set("\\PC{1,20}", 0..10),
+            extracted in prop::collection::btree_set("\\PC{1,20}", 0..10),
+        ) {
+            let text = serde_json::json!({"downloaded": downloaded, "extracted": extracted}).to_string();
+            let (d, e) = parse_controller_persist(&text).unwrap();
+            prop_assert_eq!(d, downloaded);
+            prop_assert_eq!(e, extracted);
+        }
+
+        #[test]
+        fn autoqueue_persist_round_trips(patterns in prop::collection::vec("\\PC{1,20}", 0..10)) {
+            let entries: Vec<String> = patterns
+                .iter()
+                .map(|p| serde_json::json!({"pattern": p}).to_string())
+                .collect();
+            let text = serde_json::json!({"patterns": entries}).to_string();
+            let got = parse_autoqueue_persist(&text, &mut Vec::new()).unwrap();
+            let mut want: Vec<String> = Vec::new();
+            for p in patterns {
+                if !p.trim().is_empty() && !want.contains(&p) {
+                    want.push(p);
+                }
+            }
+            let got: Vec<String> = got.iter().map(|p| p.as_str().to_owned()).collect();
+            prop_assert_eq!(got, want);
+        }
+    }
+}
+
+/// Entry points for the fuzz targets in `fuzz/` (built only by cargo-fuzz).
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    /// Imports `settings.cfg` text; returns the warnings.
+    pub fn settings(text: &str) -> Vec<String> {
+        let mut settings = seedsync_core::Settings::default();
+        let mut report = super::ImportReport::default();
+        super::import_settings(text, &mut settings, &mut report);
+        report.warnings
+    }
+
+    /// Reads both persist files from the same text.
+    pub fn persist(text: &str) {
+        let _ = super::parse_controller_persist(text);
+        let _ = super::parse_autoqueue_persist(text, &mut Vec::new());
+    }
+}

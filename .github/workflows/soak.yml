@@ -1,0 +1,55 @@
+name: Soak
+
+# Runs the release binary for a long time against a real SSH server, through
+# a proxy that drops connections and blackholes the seedbox, while files keep
+# arriving. Fails on any leak (memory, open files, threads), stall, wrong
+# download, re-download of a deleted file, or stray process. See
+# tests/soak/soak.py. Ten minutes on pull requests; five and a half hours
+# every week (GitHub stops a job at six).
+
+on:
+  pull_request:
+  schedule:
+    - cron: "41 1 * * 0"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long to soak, in minutes (at most 330)
+        default: "330"
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak:
+    name: Soak test
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      MINUTES: ${{ github.event_name == 'pull_request' && '10' || inputs.minutes || '330' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install lftp and the OpenSSH client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lftp openssh-client
+      - run: cargo build --release --locked
+      - name: Start SSH test server
+        run: tests/e2e/ssh-test-server.sh start | sed "s/^export //" >> "$GITHUB_ENV"
+      - name: Soak
+        run: python3 tests/soak/soak.py --minutes "$MINUTES" --binary target/release/seedsync --out soak-results
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-results
+          path: soak-results

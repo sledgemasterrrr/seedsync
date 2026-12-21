@@ -8,8 +8,8 @@ use seedsync_extract::ExtractError;
 use seedsync_remote::RemoteError;
 use seedsync_store::Store;
 use seedsync_supervisor::{
-    Backend, BackendFactory, FixAction, ProblemId, ProgressFn, RemoteLister, RemoteState, Snapshot,
-    SupervisorConfig, SupervisorHandle, Unpacker, spawn,
+    Backend, BackendFactory, FixAction, PinnedHostKey, ProblemId, ProgressFn, RemoteLister,
+    RemoteState, Snapshot, SupervisorConfig, SupervisorHandle, Unpacker, spawn,
 };
 use seedsync_transfer::{
     Engine, StopHandle, Transfer, TransferError, TransferErrorKind as K, TransferJob,
@@ -258,7 +258,7 @@ impl BackendFactory for Fake {
     type Engine = FakeEngine;
     type Lister = FakeLister;
     type Unpacker = FakeUnpacker;
-    fn build(&self, settings: &Settings, _: Option<String>) -> Backend<FakeEngine, FakeLister> {
+    fn build(&self, settings: &Settings, _: &PinnedHostKey) -> Backend<FakeEngine, FakeLister> {
         Backend {
             engine: FakeEngine(self.clone(), settings.lftp.transfer_engine),
             lister: FakeLister(self.clone()),

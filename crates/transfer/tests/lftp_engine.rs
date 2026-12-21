@@ -27,6 +27,8 @@ struct Fixture {
     remote_root: String,
     local: tempfile::TempDir,
     known_hosts: PathBuf,
+    /// The server's public key, as SeedSync pins it.
+    host_key: String,
     /// sha256 of every remote file, by path relative to the root.
     sums: Vec<(String, String)>,
 }
@@ -85,6 +87,7 @@ async fn fixture(s: &Server) -> Fixture {
         remote_root: remote.path.clone(),
         _remote: remote,
         known_hosts: kh_dir.join("known hosts"),
+        host_key: s.public_key().await,
         local,
         sums,
     }
@@ -107,6 +110,7 @@ impl Fixture {
             LftpAuth::Password(Secret::new(&s.password)),
             self.known_hosts.clone(),
         );
+        c.host_key = Some(self.host_key.clone());
         c.net_timeout = Duration::from_secs(10);
         c.reconnect_base = Duration::from_secs(1);
         c.max_retries = 5;
@@ -197,11 +201,10 @@ async fn file_download_is_exact() {
     );
     f.assert_matches("big.bin");
     assert!(group_gone(pid), "lftp or ssh left running");
-    // The first connection recorded the host key in SeedSync's own file.
-    assert!(
-        std::fs::read_to_string(&f.known_hosts)
-            .unwrap()
-            .contains("ssh-")
+    // ssh was handed exactly the pinned key, under SeedSync's alias.
+    assert_eq!(
+        std::fs::read_to_string(&f.known_hosts).unwrap(),
+        format!("seedsync-seedbox {}\n", f.host_key)
     );
     assert!(!f.downloads().join("big.bin.lftp-pget-status").exists());
 }
@@ -375,22 +378,9 @@ async fn changed_host_key_is_refused() {
         .unwrap();
     assert!(st.success());
     let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
-    let mut parts = public.split_whitespace();
-    let host = if s.port == 22 {
-        s.host.clone()
-    } else {
-        format!("[{}]:{}", s.host, s.port)
-    };
-    std::fs::write(
-        &f.known_hosts,
-        format!(
-            "{host} {} {}\n",
-            parts.next().unwrap(),
-            parts.next().unwrap()
-        ),
-    )
-    .unwrap();
-    let err = LftpEngine::new(f.config(&s))
+    let mut config = f.config(&s);
+    config.host_key = Some(public.trim().to_owned());
+    let err = LftpEngine::new(config)
         .start(&f.job("big.bin", false))
         .await
         .unwrap()
@@ -398,6 +388,36 @@ async fn changed_host_key_is_refused() {
         .await
         .unwrap_err();
     assert_eq!(err.kind, K::HostKeyChanged, "{err}");
+    assert!(!f.downloads().join("big.bin").exists());
+}
+
+/// lftp never trusts a key on its own: with no pinned key yet, the
+/// download waits for a scan instead of connecting.
+#[tokio::test]
+async fn no_pinned_key_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = LftpConfig::new(
+        "127.0.0.1",
+        22,
+        "x",
+        LftpAuth::Key(None),
+        dir.path().join("kh"),
+    );
+    let job = TransferJob {
+        name: "x".into(),
+        is_dir: false,
+        remote_dir: "/".into(),
+        local_dir: dir.path().to_owned(),
+        expected_size: None,
+        connections_per_file: 1,
+        parallel_files: 1,
+        connection_limit: 0,
+        use_temp_file: false,
+    };
+    let err = LftpEngine::new(config).start(&job).await.unwrap_err();
+    assert_eq!(err.kind, K::Temporary, "{err}");
+    assert!(err.message.contains("verify"), "{err}");
+    assert!(!dir.path().join("kh").exists());
 }
 
 #[tokio::test]
@@ -506,6 +526,7 @@ async fn missing_lftp_is_reported() {
         LftpAuth::Key(None),
         dir.path().join("kh"),
     );
+    config.host_key = Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA".into());
     config.lftp_path = dir.path().join("no-lftp-here");
     let job = TransferJob {
         name: "x".into(),

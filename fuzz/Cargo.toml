@@ -1,0 +1,61 @@
+[package]
+name = "seedsync-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: cargo-fuzz needs nightly, the main build does not.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+seedsync-core = { path = "../crates/core" }
+seedsync-store = { path = "../crates/store" }
+seedsync-remote = { path = "../crates/remote" }
+seedsync-transfer = { path = "../crates/transfer" }
+
+[[bin]]
+name = "scan_output"
+path = "fuzz_targets/scan_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "legacy_settings"
+path = "fuzz_targets/legacy_settings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "legacy_persist"
+path = "fuzz_targets/legacy_persist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pget_status"
+path = "fuzz_targets/pget_status.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pattern"
+path = "fuzz_targets/pattern.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "settings_values"
+path = "fuzz_targets/settings_values.rs"
+test = false
+doc = false
+bench = false

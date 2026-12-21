@@ -13,10 +13,11 @@ pub mod snapshot;
 mod supervisor;
 
 pub use backend::{
-    Backend, BackendFactory, LftpBackend, ProgressFn, RemoteLister, SevenZipUnpacker, Unpacker,
+    Backend, BackendFactory, LftpBackend, PinnedHostKey, ProgressFn, RemoteLister,
+    SevenZipUnpacker, Unpacker,
 };
 pub use problem::{FixAction, Problem, ProblemId};
 pub use snapshot::{
     Activity, ExtractView, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot,
 };
-pub use supervisor::{HOST_KEY, SupervisorConfig, SupervisorHandle, spawn};
+pub use supervisor::{HOST_KEY, HOST_PUBLIC_KEY, SupervisorConfig, SupervisorHandle, spawn};

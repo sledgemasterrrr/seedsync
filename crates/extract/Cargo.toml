@@ -15,6 +15,7 @@ tokio = { version = "1.54.2", features = ["process", "io-util", "sync", "time", 
 tracing = "0.1.45"
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["full"] }
 

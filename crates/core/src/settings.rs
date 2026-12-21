@@ -307,6 +307,11 @@ section! {
     Web = "Web" {
         /// Port the web UI listens on.
         port: NonZeroU16 = nz16(8800),
+        /// Host names, besides IP addresses and local names, that the web
+        /// UI answers to (comma-separated; `*.example.com` matches any
+        /// sub-domain; `*` turns the check off). Guards against DNS
+        /// rebinding.
+        allowed_hosts: String = String::new(),
     }
 }
 

@@ -7,7 +7,9 @@
 
 use seedsync_core::{Settings, TransferEngine};
 use seedsync_store::Store;
-use seedsync_supervisor::{BackendFactory, HOST_KEY, LftpBackend};
+use seedsync_supervisor::{
+    BackendFactory, HOST_KEY, HOST_PUBLIC_KEY, LftpBackend, PinnedHostKey, RemoteLister,
+};
 use seedsync_transfer::{Engine, Transfer, TransferJob};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -82,7 +84,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
     let loaded = Store::open(&config_dir).and_then(|(store, _)| {
         let (settings, _) = store.load_settings()?;
-        let pinned = store.value(HOST_KEY)?;
+        let pinned = PinnedHostKey {
+            fingerprint: store.value(HOST_KEY)?,
+            public_key: store.value(HOST_PUBLIC_KEY)?,
+        };
         Ok((settings, pinned))
     });
     crate::owner::match_config_owner(&config_dir);
@@ -93,7 +98,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
             "the seedbox settings are not filled in yet; finish them in the web UI first".into(),
         );
     }
-    let pinned = pinned.ok_or("SeedSync has not connected to the seedbox yet, so its key is not known. Start SeedSync once and let it scan, then run this again")?;
+    if pinned.fingerprint.is_none() {
+        return Err("SeedSync has not connected to the seedbox yet, so its key is not known. Start SeedSync once and let it scan, then run this again".into());
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -121,26 +128,30 @@ async fn run(
     opts: Options,
     config_dir: PathBuf,
     settings: Settings,
-    pinned: String,
+    mut pinned: PinnedHostKey,
 ) -> Result<(), String> {
     let factory = LftpBackend {
         known_hosts: config_dir.join("known_hosts"),
     };
-    let build = |which: Which| {
+    let build = |which: Which, pinned: &PinnedHostKey| {
         let mut s = settings.clone();
         s.lftp.transfer_engine = match which {
             Which::Lftp => TransferEngine::Lftp,
             Which::Native => TransferEngine::Native,
         };
-        factory.build(&s, Some(pinned.clone()))
+        factory.build(&s, pinned)
     };
 
     // Find the item, which also proves the login and the pinned key work.
-    let mut lister = build(Which::Lftp).lister;
+    let mut lister = build(Which::Lftp, &pinned).lister;
     let scan = lister
         .scan()
         .await
         .map_err(|e| format!("could not list the seedbox folder: {e}"))?;
+    // The scan just checked the key against the pinned fingerprint.
+    if pinned.public_key.is_none() {
+        pinned.public_key = RemoteLister::host_public_key(&mut lister);
+    }
     let Some(item) = scan.files.iter().find(|f| f.name == opts.name) else {
         let mut names: Vec<_> = scan.files.iter().map(|f| f.name.as_str()).collect();
         names.truncate(20);
@@ -159,8 +170,8 @@ async fn run(
     }
     let job = TransferJob::from_settings(&settings, &item.name, item.is_dir, Some(item.size));
     let engines = [
-        (Which::Lftp, build(Which::Lftp).engine),
-        (Which::Native, build(Which::Native).engine),
+        (Which::Lftp, build(Which::Lftp, &pinned).engine),
+        (Which::Native, build(Which::Native, &pinned).engine),
     ];
 
     let made_dir = !opts.dir.exists();

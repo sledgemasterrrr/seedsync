@@ -331,3 +331,66 @@ garbage\0";
         assert!(cmd.contains("! -name '*.lftp-pget-status' -exec stat"));
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A name `find` could print: anything but `/` and NUL.
+    const PART: &str = "[^/\u{0}]{1,12}";
+
+    proptest! {
+        #[test]
+        fn any_output_is_safe(out in prop::collection::vec(any::<u8>(), 0..400)) {
+            let _ = parse_gnu_find(&out);
+            let _ = parse_find_stat(&out);
+        }
+
+        /// What GNU find prints is read back exactly, odd names included
+        /// (tabs, line breaks, `|`, non-ASCII).
+        #[test]
+        fn gnu_find_round_trips(rows in prop::collection::vec(
+            (prop::collection::vec(PART, 1..4), any::<bool>(), any::<u64>(), 0i64..4_000_000_000),
+            0..20,
+        )) {
+            let mut out = Vec::new();
+            for (parts, is_dir, size, time) in &rows {
+                let kind = if *is_dir { 'd' } else { 'f' };
+                out.extend(format!("{kind}\t{size}\t{time}.25\t{}\0", parts.join("/")).bytes());
+            }
+            let (entries, warnings) = parse_gnu_find(&out);
+            prop_assert!(warnings.is_empty());
+            prop_assert_eq!(entries.len(), rows.len());
+            for (e, (parts, is_dir, size, time)) in entries.iter().zip(&rows) {
+                prop_assert_eq!(&e.path, &parts.join("/"));
+                prop_assert_eq!(e.is_dir, *is_dir);
+                prop_assert_eq!(e.size, *size);
+                prop_assert_eq!(e.modified, Some(*time));
+            }
+        }
+
+        /// Same for the `stat` fallback, for names without line breaks
+        /// (that format is line-based).
+        #[test]
+        fn find_stat_round_trips(rows in prop::collection::vec(
+            (prop::collection::vec("[^/\u{0}\n\r]{1,12}", 1..4), any::<bool>(), any::<u64>(), 0i64..4_000_000_000),
+            0..20,
+        )) {
+            let mut out = String::new();
+            for (parts, is_dir, size, time) in &rows {
+                let kind = if *is_dir { "directory" } else { "regular file" };
+                out.push_str(&format!("{kind}|{size}|{time}|./{}\n", parts.join("/")));
+            }
+            let (entries, warnings) = parse_find_stat(out.as_bytes());
+            prop_assert!(warnings.is_empty());
+            prop_assert_eq!(entries.len(), rows.len());
+            for (e, (parts, is_dir, size, time)) in entries.iter().zip(&rows) {
+                prop_assert_eq!(&e.path, &parts.join("/"));
+                prop_assert_eq!(e.is_dir, *is_dir);
+                prop_assert_eq!(e.size, *size);
+                prop_assert_eq!(e.modified, Some(*time));
+            }
+        }
+    }
+}

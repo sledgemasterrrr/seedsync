@@ -20,6 +20,7 @@ tracing = "0.1.45"
 workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 seedsync-test-support.workspace = true
 rand = "0.10.5"
 tempfile = "3.27.0"

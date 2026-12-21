@@ -43,9 +43,13 @@ pub struct LftpConfig {
     pub user: String,
     /// Login method.
     pub auth: LftpAuth,
-    /// SeedSync's own `known_hosts` file. The first connection records the
-    /// seedbox's key; after that a changed key is refused.
+    /// SeedSync's own `known_hosts` file for lftp's ssh. It is rewritten
+    /// with [`LftpConfig::host_key`] before every run.
     pub known_hosts: PathBuf,
+    /// The seedbox's public key (`ssh-ed25519 AAAA...`), as the seedbox
+    /// scan saw and pinned it. ssh accepts only this key. Until a scan has
+    /// pinned one, downloads wait: lftp never trusts a key on its own.
+    pub host_key: Option<String>,
     /// How long lftp waits on a silent connection before reconnecting.
     pub net_timeout: Duration,
     /// Reconnect attempts inside one lftp run before it gives up. The
@@ -73,6 +77,7 @@ impl LftpConfig {
             user: user.into(),
             auth,
             known_hosts,
+            host_key: None,
             net_timeout: Duration::from_secs(30),
             max_retries: 3,
             reconnect_base: Duration::from_secs(2),
@@ -184,6 +189,7 @@ impl LftpEngine {
     /// Checks the job, then starts lftp.
     pub async fn start(&self, job: &TransferJob) -> Result<RunningTransfer, TransferError> {
         validate(&self.config, job)?;
+        write_known_hosts(&self.config)?;
         check_free_space(job).await?;
         let script = build_script(&self.config, job);
         debug!(name = %job.name, %script, "starting lftp");
@@ -528,6 +534,57 @@ fn validate(config: &LftpConfig, job: &TransferJob) -> Result<(), TransferError>
     Ok(())
 }
 
+/// The name the seedbox's key is filed under in SeedSync's `known_hosts`,
+/// whatever address or port is used to reach it.
+const HOST_KEY_ALIAS: &str = "seedsync-seedbox";
+
+/// Writes the pinned key as the only entry in lftp's `known_hosts`. The
+/// file is replaced atomically, so a run starting at the same time never
+/// reads half of it.
+fn write_known_hosts(config: &LftpConfig) -> Result<(), TransferError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let key = config
+        .host_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| {
+            TransferError::new(
+                TransferErrorKind::Temporary,
+                "waiting for the first seedbox scan to verify its identity",
+            )
+        })?;
+    if has_line_break(key) || key.split_whitespace().count() < 2 {
+        return Err(TransferError::new(
+            TransferErrorKind::HostKeyChanged,
+            "the saved seedbox key is not a valid SSH public key",
+        ));
+    }
+    let want = format!("{HOST_KEY_ALIAS} {key}\n");
+    let path = &config.known_hosts;
+    if std::fs::read_to_string(path).is_ok_and(|have| have == want) {
+        return Ok(());
+    }
+    let fail = |e: std::io::Error| {
+        TransferError::new(
+            TransferErrorKind::LocalPermission,
+            format!("could not write {}: {e}", path.display()),
+        )
+    };
+    let tmp = path.with_file_name(format!(
+        ".known_hosts.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, want).map_err(fail)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        fail(e)
+    })
+}
+
 fn has_line_break(s: &str) -> bool {
     s.contains(['\n', '\r', '\0'])
 }
@@ -593,7 +650,11 @@ fn connect_program(config: &LftpConfig) -> String {
             config.known_hosts.display()
         )),
         "-o".into(),
-        "StrictHostKeyChecking=accept-new".into(),
+        format!("HostKeyAlias={HOST_KEY_ALIAS}"),
+        "-o".into(),
+        "StrictHostKeyChecking=yes".into(),
+        "-o".into(),
+        "UpdateHostKeys=no".into(),
         "-o".into(),
         "ServerAliveInterval=15".into(),
         "-o".into(),
@@ -831,5 +892,60 @@ mod tests {
         }
         assert!(out.len() <= MAX_OUTPUT);
         assert_eq!(last_line(&out), "line 4999");
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        // Each case runs the real lftp, so fewer cases.
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        /// The real lftp reads a quoted value back exactly: a `;`, quote,
+        /// `$`, `#`, `*` or `\` in a file name can't end the command or
+        /// start another one. Skipped where lftp is not installed.
+        #[test]
+        fn real_lftp_reads_back_quoted_text(value in "[^\u{0}\n\r]{0,40}|[;\"'\\\\$#*?&|<>!~ ]{0,20}") {
+            let arg = format!("x{value}");
+            let out = match std::process::Command::new("lftp")
+                .arg("-c")
+                .arg(format!("echo {}; echo END", lftp_quote(&arg)))
+                .output()
+            {
+                Ok(out) => out,
+                Err(_) => return Ok(()),
+            };
+            prop_assert!(out.status.success());
+            prop_assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{arg}\nEND\n"));
+        }
+    }
+
+    proptest! {
+        /// Names that could escape the download folder are always refused.
+        #[test]
+        fn names_never_escape(name in "\\PC{0,20}|(\\.\\.|\\.|/|[a-z]){0,6}") {
+            if validate_name(&name).is_ok() {
+                prop_assert!(!name.is_empty() && name != "." && name != "..");
+                prop_assert!(!name.contains('/') && !name.contains('\0'));
+                let p = std::path::Path::new("/downloads").join(&name);
+                prop_assert_eq!(p.parent(), Some(std::path::Path::new("/downloads")));
+            }
+        }
+
+        /// The password never ends up in the lftp script, whatever it is.
+        #[test]
+        fn password_never_in_script(pw in "[A-Za-z0-9]{8,20}", name in "[^/\u{0}\n\r]{1,20}") {
+            let pw = format!("PW{pw}");
+            let config = LftpConfig::new("h", 22, "u", LftpAuth::Password(Secret::new(pw.clone())), PathBuf::from("/k"));
+            let job = TransferJob {
+                name, is_dir: false, remote_dir: "/r".into(), local_dir: PathBuf::from("/l"),
+                expected_size: None, connections_per_file: 2, parallel_files: 1,
+                connection_limit: 0, use_temp_file: false,
+            };
+            prop_assert!(!build_script(&config, &job).contains(&pw));
+        }
     }
 }

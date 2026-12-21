@@ -5,6 +5,7 @@
 //! stop other sites from framing the UI or loading scripts into it.
 
 mod api;
+mod host;
 pub mod logs;
 
 use axum::Router;
@@ -19,6 +20,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use host::HostCheck;
 pub use logs::{LogBuffer, LogLayer, LogLine};
 
 /// What every handler can reach.
@@ -30,6 +32,8 @@ pub struct AppState {
     pub logs: LogBuffer,
     /// The config folder, shown on the About page.
     pub config_dir: Option<Arc<PathBuf>>,
+    /// Which `Host` names are answered (DNS rebinding guard).
+    pub hosts: HostCheck,
 }
 
 /// The built UI. Missing when only the Rust side was built.
@@ -47,7 +51,37 @@ pub fn router(state: AppState) -> Router {
     api::routes()
         .fallback(static_file)
         .layer(middleware::from_fn(guard))
+        .layer(middleware::from_fn_with_state(state.clone(), host_guard))
         .with_state(state)
+}
+
+/// Refuses requests for host names SeedSync was not opened by.
+async fn host_guard(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .map(|v| v.to_str().unwrap_or(""));
+    if s.hosts.allows(host) {
+        return next.run(req).await;
+    }
+    let shown: String = host.unwrap_or("").chars().take(100).collect();
+    tracing::warn!(host = %shown, "refused a request for an unknown host name");
+    add_headers(
+        (
+            StatusCode::MISDIRECTED_REQUEST,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            format!(
+                "SeedSync doesn't answer to the name '{shown}'.\n\n\
+                 This protects it from other websites (DNS rebinding). If you opened \
+                 SeedSync this way on purpose, for example through a reverse proxy:\n\
+                 1. Open SeedSync by its IP address instead, for example http://192.168.1.10:8800\n\
+                 2. Go to Settings, Web page and logs, Extra host names.\n\
+                 3. Add {shown_name} and save.\n",
+                shown_name = shown.rsplit_once(':').map_or(shown.as_str(), |(n, _)| n),
+            ),
+        )
+            .into_response(),
+    )
 }
 
 /// Serves the web UI until `shutdown` completes.

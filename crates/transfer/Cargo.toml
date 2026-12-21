@@ -22,6 +22,7 @@ tracing = "0.1.45"
 workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 seedsync-test-support.workspace = true
 sha2 = "0.11.3"
 tempfile = "3.27.0"

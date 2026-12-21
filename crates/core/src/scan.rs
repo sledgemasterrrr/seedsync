@@ -40,7 +40,8 @@ impl ScannedFile {
         Self {
             name: name.into(),
             is_dir: true,
-            size: children.iter().map(|c| c.size).sum(),
+            // Saturating: a bogus size from a server must not wrap or panic.
+            size: children.iter().fold(0u64, |t, c| t.saturating_add(c.size)),
             modified,
             children,
         }
@@ -92,7 +93,15 @@ impl Node {
     }
 }
 
+/// Deepest folder nesting kept from a listing. Real downloads are a few
+/// levels deep; the cap stops a broken or hostile listing from building a
+/// tree deep enough to overflow the stack when it is walked.
+pub const MAX_DEPTH: usize = 256;
+
 /// Builds the top-level entries from a flat listing in any order.
+///
+/// Paths holding a `..` part or nested deeper than [`MAX_DEPTH`] are left
+/// out: a scan never lists them, so they can only come from a bad listing.
 ///
 /// A path whose parent folder is missing from the listing gets that folder
 /// added. If a name shows up as a file and later as a folder (it changed
@@ -108,6 +117,9 @@ pub fn build_tree(entries: impl IntoIterator<Item = FlatEntry>) -> Vec<ScannedFi
             .split('/')
             .filter(|p| !p.is_empty() && *p != ".")
             .collect();
+        if parts.len() > MAX_DEPTH || parts.contains(&"..") {
+            continue;
+        }
         let Some((last, parents)) = parts.split_last() else {
             continue;
         };
@@ -199,5 +211,93 @@ mod tests {
         ]);
         let names: Vec<_> = tree.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["B", "a", "b", "É"]);
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn check(files: &[ScannedFile], depth: usize) -> Result<(), TestCaseError> {
+        prop_assert!(depth <= MAX_DEPTH);
+        for w in files.windows(2) {
+            prop_assert!(w[0].name < w[1].name, "children sorted and unique");
+        }
+        for f in files {
+            prop_assert!(!f.name.is_empty() && f.name != "." && f.name != "..");
+            prop_assert!(!f.name.contains('/'));
+            prop_assert!(f.is_dir || f.children.is_empty());
+            check(&f.children, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn entry() -> impl Strategy<Value = FlatEntry> {
+        (
+            "[a./]{0,12}|\\PC{0,20}",
+            any::<bool>(),
+            any::<u64>(),
+            any::<Option<i64>>(),
+        )
+            .prop_map(|(path, is_dir, size, modified)| FlatEntry {
+                path,
+                is_dir,
+                size,
+                modified,
+            })
+    }
+
+    proptest! {
+        /// Any listing, however broken (huge sizes, `..`, empty parts),
+        /// gives a well-formed tree without panicking.
+        #[test]
+        fn any_listing_builds_a_sound_tree(entries in prop::collection::vec(entry(), 0..40)) {
+            let tree = build_tree(entries);
+            check(&tree, 0)?;
+        }
+
+        /// Every plain file in a listing can be found again in the tree.
+        #[test]
+        fn files_are_found_again(paths in prop::collection::btree_set("[a-c]{1,2}(/[a-c]{1,2}){0,3}", 1..20)) {
+            let entries: Vec<FlatEntry> = paths.iter().map(|p| FlatEntry {
+                path: p.clone(), is_dir: false, size: 1, modified: None,
+            }).collect();
+            let root = ScannedFile::dir("root", None, build_tree(entries));
+            for p in &paths {
+                prop_assert!(root.find(p).is_some(), "lost {}", p);
+            }
+        }
+    }
+
+    #[test]
+    fn very_deep_listing_is_cut_off() {
+        let deep = vec!["d"; 100_000].join("/");
+        let tree = build_tree([FlatEntry {
+            path: deep,
+            is_dir: false,
+            size: 1,
+            modified: None,
+        }]);
+        assert!(tree.is_empty());
+    }
+
+    #[test]
+    fn huge_sizes_saturate() {
+        let tree = build_tree([
+            FlatEntry {
+                path: "d/a".into(),
+                is_dir: false,
+                size: u64::MAX,
+                modified: None,
+            },
+            FlatEntry {
+                path: "d/b".into(),
+                is_dir: false,
+                size: u64::MAX,
+                modified: None,
+            },
+        ]);
+        assert_eq!(tree[0].size, u64::MAX);
     }
 }
