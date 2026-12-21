@@ -39,6 +39,14 @@ pub trait RemoteLister: Send + 'static {
 
     /// Deletes one top-level file or folder in the seedbox folder.
     fn delete(&mut self, name: &str) -> impl Future<Output = Result<(), RemoteError>> + Send;
+
+    /// The SHA-256 of a file under the seedbox folder (`rel` uses `/`),
+    /// worked out on the seedbox. `None` if the seedbox has no tool for it.
+    fn sha256(
+        &mut self,
+        rel: &str,
+        timeout: std::time::Duration,
+    ) -> impl Future<Output = Result<Option<[u8; 32]>, RemoteError>> + Send;
 }
 
 impl RemoteLister for RemoteScanner {
@@ -67,6 +75,14 @@ impl RemoteLister for RemoteScanner {
 
     async fn delete(&mut self, name: &str) -> Result<(), RemoteError> {
         self.delete_entry(name).await
+    }
+
+    async fn sha256(
+        &mut self,
+        rel: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<[u8; 32]>, RemoteError> {
+        RemoteScanner::sha256(self, rel, timeout).await
     }
 }
 

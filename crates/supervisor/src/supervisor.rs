@@ -12,6 +12,7 @@ use crate::problem::{FixAction, Problem, ProblemId};
 use crate::snapshot::{
     Activity, ExtractView, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot,
 };
+use crate::verify;
 use seedsync_core::autoqueue::{DownloadHistory, decide};
 use seedsync_core::model::{ActiveTransfer, ModelInputs, build_model};
 use seedsync_core::{
@@ -271,6 +272,15 @@ enum Event<R> {
         name: String,
         stop: StopHandle,
     },
+    /// The engine finished; the files are being checked against the seedbox.
+    Verifying {
+        name: String,
+    },
+    /// The finished download could not be checked against the seedbox.
+    Unchecked {
+        name: String,
+        why: String,
+    },
     Ended {
         name: String,
         config: u64,
@@ -320,6 +330,9 @@ struct Running {
     last_bytes: Option<u64>,
     last_progress: Instant,
     speed: Option<u64>,
+    /// The engine is done and the files are being compared with the
+    /// seedbox: no bytes move, so the stall watchdog leaves it alone.
+    verifying: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -605,7 +618,11 @@ impl<F: BackendFactory> Supervisor<F> {
         let stalled: Vec<String> = self
             .running
             .iter()
-            .filter(|(_, r)| r.stop_reason.is_none() && now.duration_since(r.last_progress) > stall)
+            .filter(|(_, r)| {
+                r.stop_reason.is_none()
+                    && !r.verifying
+                    && now.duration_since(r.last_progress) > stall
+            })
             .map(|(n, _)| n.clone())
             .collect();
         for name in stalled {
@@ -791,6 +808,17 @@ impl<F: BackendFactory> Supervisor<F> {
                     }
                     r.stop = Some(stop);
                 }
+            }
+            Event::Verifying { name } => {
+                if let Some(r) = self.running.get_mut(&name) {
+                    r.verifying = true;
+                }
+            }
+            Event::Unchecked { name, why } => {
+                warn!(%name, %why, "download not checked against the seedbox");
+                self.notice(format!(
+                    "Couldn't check '{name}' against the seedbox: {why}"
+                ));
             }
             Event::Ended {
                 name,
@@ -1449,22 +1477,47 @@ impl<F: BackendFactory> Supervisor<F> {
                 last_bytes: None,
                 last_progress: now,
                 speed: None,
+                verifying: false,
             },
         );
         info!(%name, is_dir, "starting download");
         let engine = self.engine.clone();
+        // Its own connection for the final check, like delete.
+        let mut lister = self.factory.build(&self.settings, &self.pinned()).lister;
         let tx = self.events_tx.clone();
         let config = self.config_generation;
         tokio::spawn(async move {
             let result = match engine.start(&job).await {
                 Ok(t) => {
+                    let stop = t.stop_handle();
                     let _ = tx
                         .send(Event::Started {
                             name: name.clone(),
-                            stop: t.stop_handle(),
+                            stop: stop.clone(),
                         })
                         .await;
-                    t.wait().await
+                    match t.wait().await {
+                        Ok(()) => {
+                            let _ = tx.send(Event::Verifying { name: name.clone() }).await;
+                            tokio::select! {
+                                checked = verify::verify(&mut lister, &job) => match checked {
+                                    Ok(verify::Checked::Same { .. }) => Ok(()),
+                                    Ok(verify::Checked::Unchecked(why)) => {
+                                        let _ = tx
+                                            .send(Event::Unchecked { name: name.clone(), why })
+                                            .await;
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e),
+                                },
+                                () = stop.stopped() => Err(TransferError {
+                                    kind: TransferErrorKind::Stopped,
+                                    message: "stopped while checking against the seedbox".into(),
+                                }),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(e) => Err(e),
             };

@@ -14,6 +14,7 @@ use seedsync_supervisor::{
 use seedsync_transfer::{
     Engine, StopHandle, Transfer, TransferError, TransferErrorKind as K, TransferJob,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -74,6 +75,12 @@ struct World {
     builds: Vec<PinnedHostKey>,
     /// Report listings as partial (some entries unreadable).
     partial: bool,
+    /// Seedbox checksums that differ from what the fake engine writes,
+    /// each used once (by path under the seedbox folder).
+    bad_sums: HashMap<String, usize>,
+    /// The seedbox has no sha256sum.
+    no_sum_tool: bool,
+    sums_asked: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +151,30 @@ impl RemoteLister for FakeLister {
             w.remote.retain(|f| f.name != name);
         });
         Ok(())
+    }
+    async fn sha256(&mut self, rel: &str, _: Duration) -> Result<Option<[u8; 32]>, RemoteError> {
+        self.0.with(|w| {
+            w.sums_asked.push(rel.to_owned());
+            if w.no_sum_tool {
+                return Ok(None);
+            }
+            // The fake engine writes zeros of the listed size.
+            let mut parts = rel.split('/');
+            let top = parts.next().unwrap_or_default();
+            let mut node = w.remote.iter().find(|f| f.name == top);
+            for p in parts {
+                node = node.and_then(|n| n.children.iter().find(|c| c.name == p));
+            }
+            let size = node.map_or(1, |n| n.size) as usize;
+            let mut sum: [u8; 32] = Sha256::digest(vec![0u8; size]).into();
+            if let Some(left) = w.bad_sums.get_mut(rel)
+                && *left > 0
+            {
+                *left -= 1;
+                sum[0] ^= 1;
+            }
+            Ok(Some(sum))
+        })
     }
 }
 
@@ -1521,5 +1552,59 @@ async fn partial_listing_inside_a_folder_keeps_the_children_it_missed() {
     assert_eq!(show.state, FileState::Default, "must not look downloaded");
     assert_eq!(show.remote_size, Some(10));
     assert!(show.children.iter().any(|c| c.name == "e2"));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn finished_files_that_differ_from_the_seedbox_are_fetched_again() {
+    let env = Env::new();
+    env.fake.set_remote(vec![
+        file("a.mkv", 10),
+        ScannedFile::dir("Show", Some(1), vec![file("e1", 4), file("e2", 5)]),
+    ]);
+    env.fake.with(|w| {
+        w.bad_sums.insert("a.mkv".into(), 1);
+        w.bad_sums.insert("Show/e2".into(), 1);
+    });
+    let h = env.start();
+    let snap = wait_for(&h, "both downloaded", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloaded)
+            && state(s, "Show") == Some(FileState::Downloaded)
+    })
+    .await;
+    // Not counted as done the first time: each was downloaded again.
+    assert_eq!(env.fake.started("a.mkv"), 2);
+    assert_eq!(env.fake.started("Show"), 2);
+    let asked = env.fake.with(|w| w.sums_asked.clone());
+    for rel in ["a.mkv", "Show/e1", "Show/e2"] {
+        assert!(
+            asked.iter().filter(|a| *a == rel).count() >= 2,
+            "{rel}: {asked:?}"
+        );
+    }
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.contains("'Show/e2' did not match the seedbox"))
+    );
+    assert!(snap.queue.is_empty());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_seedbox_without_sha256sum_is_reported_not_retried_forever() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a.mkv", 10)]);
+    env.fake.with(|w| w.no_sum_tool = true);
+    let h = env.start();
+    let snap = wait_for(&h, "downloaded", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(env.fake.started("a.mkv"), 1);
+    assert!(snap.notices.iter().any(|n| {
+        n.text
+            .contains("Couldn't check 'a.mkv' against the seedbox")
+    }));
     h.shutdown().await;
 }

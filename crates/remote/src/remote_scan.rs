@@ -17,6 +17,8 @@ pub const LFTP_STATUS_SUFFIX: &str = ".lftp-pget-status";
 
 /// Exit code our scan script uses when the folder is missing.
 const NO_DIR_EXIT: u32 = 3;
+/// Exit status for "no SHA-256 tool on the seedbox".
+const NO_TOOL_EXIT: u32 = 4;
 
 /// Which listing command the seedbox supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +197,68 @@ impl RemoteScanner {
         Ok(())
     }
 
+    /// The SHA-256 of one file under the scanned folder, worked out on the
+    /// seedbox with `sha256sum` (or `shasum -a 256`). `rel` is relative to
+    /// the folder and may not leave it. `None` if the seedbox has neither
+    /// tool, so the caller can say it could not check.
+    pub async fn sha256(
+        &mut self,
+        rel: &str,
+        timeout: Duration,
+    ) -> Result<Option<[u8; 32]>, RemoteError> {
+        let refuse = |why: &str| RemoteError::CommandFailed {
+            command: "sha256".to_owned(),
+            exit: None,
+            stderr: format!("refused to check '{rel}': {why}"),
+        };
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains('\0')
+            || rel
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(refuse("not a path inside the seedbox folder"));
+        }
+        if self.remote_path.trim().is_empty() {
+            return Err(refuse("the seedbox folder is not set"));
+        }
+        // Reading through a redirect keeps odd names out of the output.
+        let command = format!(
+            "cd -- {} || exit {NO_DIR_EXIT}; f={}; \
+             if command -v sha256sum >/dev/null 2>&1; then sha256sum < \"$f\"; \
+             elif command -v shasum >/dev/null 2>&1; then shasum -a 256 < \"$f\"; \
+             else exit {NO_TOOL_EXIT}; fi",
+            shell_quote(&self.remote_path),
+            shell_quote(rel)
+        );
+        let out = self.client.exec(&command, timeout).await?;
+        match out.exit_status {
+            Some(NO_DIR_EXIT) => {
+                return Err(RemoteError::RemotePathMissing(self.remote_path.clone()));
+            }
+            Some(NO_TOOL_EXIT) => return Ok(None),
+            _ => {}
+        }
+        if !out.success() {
+            return Err(RemoteError::CommandFailed {
+                command: "sha256".to_owned(),
+                exit: out.exit_status,
+                stderr: out.stderr_text(),
+            });
+        }
+        parse_sha256(&out.stdout)
+            .map(Some)
+            .ok_or_else(|| RemoteError::CommandFailed {
+                command: "sha256".to_owned(),
+                exit: out.exit_status,
+                stderr: format!(
+                    "unexpected output: {}",
+                    String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(100)])
+                ),
+            })
+    }
+
     /// Scans, retrying temporary errors with backoff, up to `max_attempts`
     /// tries in total. Errors that retrying can't fix return at once.
     pub async fn scan_with_retry(
@@ -318,9 +382,37 @@ pub fn parse_find_stat(out: &[u8]) -> (Vec<FlatEntry>, Vec<String>) {
     (entries, warnings)
 }
 
+/// The digest at the start of `sha256sum`/`shasum` output ("<64 hex>  -").
+fn parse_sha256(out: &[u8]) -> Option<[u8; 32]> {
+    let hex = out.get(..64)?;
+    if out.get(64).is_some_and(|c| !c.is_ascii_whitespace()) {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    for (i, pair) in hex.chunks(2).enumerate() {
+        let text = std::str::from_utf8(pair).ok()?;
+        digest[i] = u8::from_str_radix(text, 16).ok()?;
+    }
+    Some(digest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_output_is_parsed() {
+        let empty = b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  -\n";
+        let d = parse_sha256(empty).unwrap();
+        assert_eq!(d[0], 0xe3);
+        assert_eq!(d[31], 0x55);
+        assert!(parse_sha256(b"").is_none());
+        assert!(parse_sha256(b"sha256sum: not found").is_none());
+        assert!(parse_sha256(&empty[..63]).is_none());
+        let mut long = empty.to_vec();
+        long.insert(64, b'0');
+        assert!(parse_sha256(&long).is_none());
+    }
 
     #[test]
     fn gnu_records_with_odd_names() {

@@ -287,6 +287,13 @@ impl StopHandle {
     pub fn stop(&self) {
         self.0.send_replace(true);
     }
+
+    /// Resolves once [`StopHandle::stop`] has been called.
+    pub async fn stopped(&self) {
+        let mut rx = self.0.subscribe();
+        // The sender lives in `self`, so this can only end by a stop.
+        let _ = rx.wait_for(|stopped| *stopped).await;
+    }
 }
 
 /// An lftp process that is downloading.

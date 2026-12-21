@@ -11,6 +11,7 @@ pub mod backend;
 pub mod problem;
 pub mod snapshot;
 mod supervisor;
+mod verify;
 
 pub use backend::{
     Backend, BackendFactory, LftpBackend, Listing, PinnedHostKey, ProgressFn, RemoteLister,

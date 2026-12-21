@@ -14,6 +14,7 @@ use seedsync_transfer::{
     progress,
 };
 use sha2::{Digest, Sha256};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -679,4 +680,332 @@ async fn far_away_seedbox_is_still_fast() {
         native > 12.0,
         "native only {native:.1} MB/s; without pipelining it would be about 6"
     );
+}
+
+// ---------- interruptions, on both engines ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Eng {
+    Lftp,
+    Native,
+}
+
+impl Fixture {
+    /// A job the way the supervisor builds it: sizes from the seedbox scan.
+    fn real_job(&self, name: &str) -> TransferJob {
+        let mut job = self.job(name, name == "Show S01");
+        match name {
+            "big.bin" => job.expected_size = Some(BIG_MB * 1024 * 1024),
+            "odd.bin" => job.expected_size = Some(5_000_001),
+            "Show S01" => {
+                job.files = vec![
+                    ("e01.mkv".into(), 300_000),
+                    ("Sub/e02.mkv".into(), 3_000_000),
+                    ("Sub/Deeper/e03.mkv".into(), 70_000),
+                    ("empty".into(), 0),
+                ]
+            }
+            _ => {}
+        }
+        job
+    }
+
+    fn lftp_via(&self, s: &Server, port: u16) -> LftpEngine {
+        let mut c = LftpConfig::new(
+            "127.0.0.1",
+            port,
+            &s.user,
+            LftpAuth::Password(Secret::new(&s.password)),
+            self.local.path().join(format!("known_hosts_{port}")),
+        );
+        c.host_key = Some(self.host_key.clone());
+        c.net_timeout = Duration::from_secs(10);
+        c.reconnect_base = Duration::from_secs(1);
+        LftpEngine::new(c)
+    }
+
+    async fn run(
+        &self,
+        s: &Server,
+        eng: Eng,
+        port: Option<u16>,
+        job: &TransferJob,
+    ) -> Result<(), seedsync_transfer::TransferError> {
+        match (eng, port) {
+            (Eng::Lftp, None) => self.lftp(s).start(job).await?.wait().await,
+            (Eng::Lftp, Some(p)) => self.lftp_via(s, p).start(job).await?.wait().await,
+            (Eng::Native, None) => {
+                SftpEngine::new(self.config(s))
+                    .start(job)
+                    .await?
+                    .wait()
+                    .await
+            }
+            (Eng::Native, Some(p)) => {
+                SftpEngine::new(self.config_via(s, "127.0.0.1", p))
+                    .start(job)
+                    .await?
+                    .wait()
+                    .await
+            }
+        }
+    }
+
+    fn clear(&self, name: &str) {
+        let target = self.downloads().join(name);
+        let _ = std::fs::remove_dir_all(&target);
+        let _ = std::fs::remove_file(&target);
+        for leftover in std::fs::read_dir(self.downloads()).unwrap().flatten() {
+            if leftover.file_name().to_string_lossy().starts_with(name) {
+                let _ = std::fs::remove_file(leftover.path());
+            }
+        }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.assert_matches(name))).is_ok()
+    }
+}
+
+/// Every pairing of "engine that gets interrupted" and "engine that
+/// finishes", stopped at many moments, several times per download, on
+/// files and a folder. The content must match every time.
+#[tokio::test]
+async fn stopped_at_many_moments_on_either_engine_ends_identical() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    let mut bad = Vec::new();
+    let mut round = 0u64;
+    for (first, last) in [
+        (Eng::Lftp, Eng::Lftp),
+        (Eng::Lftp, Eng::Native),
+        (Eng::Native, Eng::Lftp),
+        (Eng::Native, Eng::Native),
+    ] {
+        for name in ["big.bin", "Show S01", "odd.bin"] {
+            round += 1;
+            f.clear(name);
+            proxy.set_latency(10 + round % 3 * 10);
+            let job = f.real_job(name);
+            for (i, ms) in [0u64, 20, 150, 500, 1200].iter().enumerate() {
+                let ms = ms + round * 13 + i as u64 * 7;
+                let stop;
+                let waiter = match first {
+                    Eng::Lftp => {
+                        let t = f.lftp_via(&s, proxy.port).start(&job).await.unwrap();
+                        stop = t.stop_handle();
+                        tokio::spawn(t.wait())
+                    }
+                    Eng::Native => {
+                        let t = SftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port))
+                            .start(&job)
+                            .await
+                            .unwrap();
+                        stop = t.stop_handle();
+                        tokio::spawn(t.wait())
+                    }
+                };
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                stop.stop();
+                let _ = waiter.await.unwrap();
+            }
+            f.run(&s, last, None, &job).await.unwrap();
+            if !f.matches(name) {
+                bad.push((first, last, name));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "wrong content: {bad:?}");
+}
+
+/// Dropped links mid-download on both engines: the engine must either
+/// finish with the right content or fail, never finish wrong.
+#[tokio::test]
+async fn dropped_links_never_leave_a_wrong_file() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(10);
+    let mut bad = Vec::new();
+    for eng in [Eng::Lftp, Eng::Native] {
+        for (i, name) in ["big.bin", "Show S01"].into_iter().enumerate() {
+            f.clear(name);
+            let job = f.real_job(name);
+            let cutter = {
+                let proxy = &proxy;
+                async move {
+                    for k in 0..3u64 {
+                        tokio::time::sleep(Duration::from_millis(300 + 200 * k + 50 * i as u64))
+                            .await;
+                        proxy.cut_all().await;
+                    }
+                }
+            };
+            let (result, ()) = tokio::join!(f.run(&s, eng, Some(proxy.port), &job), cutter);
+            if result.is_err() {
+                f.run(&s, eng, None, &job).await.unwrap();
+            }
+            if !f.matches(name) {
+                bad.push((eng, name, result.is_ok()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "wrong content: {bad:?}");
+}
+
+/// Run by `killed_hard_on_either_engine_ends_identical` in a child
+/// process, which the parent SIGKILLs mid-download.
+#[tokio::test]
+async fn child_download_until_killed() {
+    let (Ok(remote), Ok(local), Ok(name), Ok(eng), Ok(port)) = (
+        std::env::var("SEEDSYNC_CHILD_REMOTE"),
+        std::env::var("SEEDSYNC_CHILD_LOCAL"),
+        std::env::var("SEEDSYNC_CHILD_NAME"),
+        std::env::var("SEEDSYNC_CHILD_ENGINE"),
+        std::env::var("SEEDSYNC_CHILD_PORT"),
+    ) else {
+        return;
+    };
+    let Some(s) = server() else { return };
+    let port: u16 = port.parse().unwrap();
+    let job: TransferJob = TransferJob {
+        name: name.clone(),
+        is_dir: name == "Show S01",
+        remote_dir: remote,
+        local_dir: PathBuf::from(&local),
+        expected_size: None,
+        connections_per_file: 4,
+        parallel_files: 2,
+        connection_limit: 0,
+        use_temp_file: false,
+        files: Vec::new(),
+    };
+    if eng == "lftp" {
+        let mut c = LftpConfig::new(
+            "127.0.0.1",
+            port,
+            &s.user,
+            LftpAuth::Password(Secret::new(&s.password)),
+            PathBuf::from(&local).join("../known_hosts_child"),
+        );
+        c.host_key = std::env::var("SEEDSYNC_CHILD_HOSTKEY").ok();
+        let _ = LftpEngine::new(c).start(&job).await.unwrap().wait().await;
+    } else {
+        let c = SftpConfig::new(s.target_via("127.0.0.1", port));
+        let _ = SftpEngine::new(c).start(&job).await.unwrap().wait().await;
+    }
+}
+
+/// SIGKILLs the whole app (and lftp with it, as `docker kill` would) at
+/// many moments, then finishes with each engine and compares SHA-256.
+#[tokio::test]
+async fn killed_hard_on_either_engine_ends_identical() {
+    let Some(s) = server() else { return };
+    if std::env::var("SEEDSYNC_CHILD_NAME").is_ok() {
+        return;
+    }
+    let f = fixture(&s).await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    let mut bad = Vec::new();
+    let mut partials = 0;
+    let mut round = 0u64;
+    for (first, last) in [
+        (Eng::Lftp, Eng::Lftp),
+        (Eng::Lftp, Eng::Native),
+        (Eng::Native, Eng::Lftp),
+        (Eng::Native, Eng::Native),
+    ] {
+        for name in ["big.bin", "Show S01"] {
+            round += 1;
+            f.clear(name);
+            proxy.set_latency(10 + round % 3 * 10);
+            for (i, ms) in [60u64, 250, 600, 1100].iter().enumerate() {
+                let ms = ms + round * 17 + i as u64 * 5;
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["child_download_until_killed", "--exact", "--test-threads=1"])
+                    .env("SEEDSYNC_CHILD_REMOTE", &f.remote_root)
+                    .env("SEEDSYNC_CHILD_LOCAL", f.downloads())
+                    .env("SEEDSYNC_CHILD_NAME", name)
+                    .env(
+                        "SEEDSYNC_CHILD_ENGINE",
+                        if first == Eng::Lftp { "lftp" } else { "native" },
+                    )
+                    .env("SEEDSYNC_CHILD_PORT", proxy.port.to_string())
+                    .env("SEEDSYNC_CHILD_HOSTKEY", &f.host_key)
+                    .process_group(0)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                // The whole group, lftp included.
+                // lftp runs in its own process group; a container kill
+                // takes it too, so kill every group under the child.
+                let mut groups = vec![child.id() as i32];
+                groups.extend(descendants(child.id()).into_iter().map(|p| p as i32));
+                for g in groups {
+                    kill_group(g);
+                }
+                child.wait().unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let on_disk = std::fs::read_dir(f.downloads())
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with(name));
+                partials += usize::from(on_disk);
+            }
+            f.run(&s, last, None, &f.real_job(name)).await.unwrap();
+            if !f.matches(name) {
+                bad.push((first, last, name));
+            }
+        }
+    }
+    eprintln!("kills that left something on disk: {partials} of 32");
+    assert!(bad.is_empty(), "wrong content after SIGKILL: {bad:?}");
+    // The earliest kills land before anything is written.
+    assert!(partials >= 12, "the kills must land mid-download");
+}
+
+/// Kills a process group; it may already be gone.
+fn kill_group(pgid: i32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Every process below `pid`, from /proc.
+fn descendants(pid: u32) -> Vec<u32> {
+    let mut parents = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        // "pid (comm) state ppid ...": comm may hold spaces.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        if let Some(ppid) = rest
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            parents.push((p, ppid));
+        }
+    }
+    let mut out = Vec::new();
+    let mut todo = vec![pid];
+    while let Some(p) = todo.pop() {
+        for (c, pp) in &parents {
+            if *pp == p {
+                out.push(*c);
+                todo.push(*c);
+            }
+        }
+    }
+    out
 }
