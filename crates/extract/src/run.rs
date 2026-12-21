@@ -164,6 +164,14 @@ impl Extractor {
         let mut done: u64 = 0;
         let mut staged: Vec<Staged> = Vec::new();
         let mut result = Ok(());
+        // Once per run, before any staging of ours exists: several jobs
+        // can share an output folder.
+        let mut cleaned = std::collections::HashSet::new();
+        for job in jobs {
+            if cleaned.insert(job.out_dir.clone()) {
+                remove_abandoned_staging(&job.out_dir);
+            }
+        }
         for job in jobs {
             let weight = job.size.max(1);
             let base = done;
@@ -367,23 +375,47 @@ struct Staged {
     name: String,
 }
 
+/// Removes staging folders left in `out_dir` by a process that is gone
+/// (a crash or a kill mid-extraction). Folders of this process, and of any
+/// process still running, are live work and stay.
+fn remove_abandoned_staging(out_dir: &Path) {
+    let Ok(dir) = std::fs::read_dir(out_dir) else {
+        return;
+    };
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(STAGING_PREFIX)) else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let owner = rest.split('-').next().and_then(|p| p.parse::<u32>().ok());
+        let abandoned = match owner {
+            Some(pid) => pid != std::process::id() && !process_alive(pid),
+            // Not a name we make; leave it alone.
+            None => false,
+        };
+        if abandoned {
+            tracing::info!(path = %entry.path().display(), "removing an abandoned staging folder");
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// True if a process with this id exists (Linux: /proc; elsewhere we
+/// can't tell, so assume it does and keep its folder).
+fn process_alive(pid: u32) -> bool {
+    let proc = Path::new("/proc");
+    !proc.is_dir() || proc.join(pid.to_string()).exists()
+}
+
 /// Creates a fresh, empty staging folder inside `out_dir` (same file
-/// system, so moving into place is a rename). Leftovers from a crash are
-/// removed first.
+/// system, so moving into place is a rename).
 fn make_staging(out_dir: &Path) -> std::io::Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(out_dir)?;
-    for entry in std::fs::read_dir(out_dir)?.flatten() {
-        let stale = entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(STAGING_PREFIX)
-            && entry.file_type().is_ok_and(|t| t.is_dir());
-        if stale {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = out_dir.join(format!("{STAGING_PREFIX}{}-{n}", std::process::id()));
@@ -409,12 +441,24 @@ fn discard(staged: &[Staged]) {
 /// the whole extraction before anything moves.
 fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
     let mut conflicts = Vec::new();
-    for s in staged {
+    for (i, s) in staged.iter().enumerate() {
         if let Err(e) = find_conflicts(&s.staging, &s.out_dir, Path::new(""), &mut conflicts) {
             discard(staged);
             return Err(classify_io(&s.name, &s.out_dir, &e));
         }
+        // Archives unpacking into the same folder must not clash either:
+        // the later one would replace the earlier one's file.
+        for earlier in staged[..i].iter().filter(|e| e.out_dir == s.out_dir) {
+            if let Err(e) =
+                find_conflicts(&s.staging, &earlier.staging, Path::new(""), &mut conflicts)
+            {
+                discard(staged);
+                return Err(classify_io(&s.name, &s.out_dir, &e));
+            }
+        }
     }
+    conflicts.sort();
+    conflicts.dedup();
     if !conflicts.is_empty() && !overwrite {
         discard(staged);
         let name = staged.first().map(|s| s.name.clone()).unwrap_or_default();

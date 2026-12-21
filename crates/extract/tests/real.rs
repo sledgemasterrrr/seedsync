@@ -361,3 +361,95 @@ async fn a_failed_extraction_leaves_no_partial_output() {
     extract(&e, &local, "Pack", &local).await.unwrap_err();
     assert_eq!(entries(&pack), before);
 }
+
+/// Two archives in one folder unpack into the same output folder: both
+/// must land (preparing the second must not remove the first's staging).
+#[tokio::test]
+async fn two_archives_into_one_folder_both_land() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    source(w);
+    let pack = w.join("local/Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    seven(w, &["a", "-tzip", "local/Pack/one.zip", "src/big.bin"]);
+    seven(w, &["a", "-t7z", "local/Pack/two.7z", "src/sub"]);
+    let local = w.join("local");
+    let jobs = plan(&local, "Pack", &local).unwrap();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_eq!(jobs[0].out_dir, jobs[1].out_dir);
+    extract(&e, &local, "Pack", &local).await.unwrap();
+    same_tree(&w.join("src"), &pack.join("src"));
+    assert!(
+        !entries(&pack)
+            .iter()
+            .any(|n| n.starts_with(".seedsync-extract")),
+        "{:?}",
+        entries(&pack)
+    );
+}
+
+/// Two archives that would put different files at the same path: refused
+/// before anything moves, unless replacing is on.
+#[tokio::test]
+async fn archives_that_clash_with_each_other_are_refused() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let pack = w.join("local/Pack");
+    std::fs::create_dir_all(w.join("a")).unwrap();
+    std::fs::create_dir_all(w.join("b")).unwrap();
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(w.join("a/same.txt"), b"from one").unwrap();
+    std::fs::write(w.join("b/same.txt"), b"from two").unwrap();
+    std::fs::write(w.join("a/only-a.txt"), b"a").unwrap();
+    seven(
+        &w.join("a"),
+        &[
+            "a",
+            "-tzip",
+            "../local/Pack/one.zip",
+            "same.txt",
+            "only-a.txt",
+        ],
+    );
+    seven(
+        &w.join("b"),
+        &["a", "-tzip", "../local/Pack/two.zip", "same.txt"],
+    );
+    let local = w.join("local");
+    let err = extract(&e, &local, "Pack", &local).await.unwrap_err();
+    assert!(matches!(err, ExtractError::WouldOverwrite { .. }), "{err}");
+    assert!(err.to_string().contains("same.txt"), "{err}");
+    assert_eq!(
+        entries(&pack),
+        ["one.zip", "two.zip"],
+        "nothing may move in"
+    );
+}
+
+/// Staging left by a process that died is cleaned up; staging of a
+/// process that is still running is not touched.
+#[tokio::test]
+async fn only_abandoned_staging_is_removed() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    source(w);
+    let local = w.join("local");
+    std::fs::create_dir(&local).unwrap();
+    seven(w, &["a", "-tzip", "local/pack.zip", "src"]);
+    let out = w.join("out");
+    // Above the kernel's largest process id: never alive.
+    let dead = out.join(".seedsync-extract-4194399-0");
+    // Process 1 always runs.
+    let live = out.join(".seedsync-extract-1-0");
+    for d in [&dead, &live] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("work"), b"x").unwrap();
+    }
+    extract(&e, &local, "pack.zip", &out).await.unwrap();
+    same_tree(&w.join("src"), &out.join("src"));
+    assert!(!dead.exists(), "abandoned staging must go");
+    assert!(live.join("work").exists(), "live staging must stay");
+}
