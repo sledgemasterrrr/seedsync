@@ -156,6 +156,7 @@ impl Unpacker for FakeUnpacker {
         _local_root: PathBuf,
         name: String,
         out_base: PathBuf,
+        _overwrite: bool,
         mut progress: ProgressFn,
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), ExtractError> {

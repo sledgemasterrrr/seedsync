@@ -70,6 +70,19 @@ fn same_tree(a: &Path, b: &Path) {
     }
 }
 
+/// Everything in a folder (hidden staging folders included), sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
 fn stop() -> (watch::Sender<bool>, watch::Receiver<bool>) {
     watch::channel(false)
 }
@@ -237,6 +250,8 @@ async fn stop_ends_a_running_extraction_quickly() {
         Err(ExtractError::Stopped) => {
             eprintln!("stopped after {:?}", started.elapsed());
             assert!(started.elapsed() < Duration::from_secs(5));
+            // Nothing half-extracted is left behind.
+            assert_eq!(entries(&w.join("out")), Vec::<String>::new());
         }
         // A very fast machine may finish first; that's fine too.
         Ok(()) => eprintln!("finished before the stop"),
@@ -279,4 +294,70 @@ async fn full_disk_is_reported_as_such() {
         .unwrap_err();
     let _ = std::fs::remove_dir_all(&out);
     assert!(matches!(err, ExtractError::DiskFull(_)), "{err}");
+}
+
+/// Review finding 4: extraction never replaces a different existing file
+/// unless asked, and a refused extraction changes nothing at all.
+#[tokio::test]
+async fn existing_files_are_only_replaced_when_asked() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    source(w);
+    let local = w.join("local");
+    std::fs::create_dir(&local).unwrap();
+    seven(w, &["a", "-tzip", "local/pack.zip", "src"]);
+    let out = w.join("out");
+    std::fs::create_dir_all(out.join("src/sub")).unwrap();
+    std::fs::write(out.join("src/sub/note.txt"), b"mine, keep it").unwrap();
+
+    let err = extract(&e, &local, "pack.zip", &out).await.unwrap_err();
+    assert!(matches!(err, ExtractError::WouldOverwrite { .. }), "{err}");
+    assert!(err.to_string().contains("src/sub/note.txt"), "{err}");
+    assert!(err.to_string().contains("Replace existing files"), "{err}");
+    assert_eq!(
+        std::fs::read(out.join("src/sub/note.txt")).unwrap(),
+        b"mine, keep it"
+    );
+    assert!(!out.join("src/big.bin").exists(), "nothing may be moved in");
+    assert_eq!(entries(&out), ["src"]);
+
+    // Asked to: replaced, and everything else lands too.
+    extract(&e.clone().overwrite(true), &local, "pack.zip", &out)
+        .await
+        .unwrap();
+    same_tree(&w.join("src"), &out.join("src"));
+
+    // Identical files don't count as replacing anything.
+    extract(&e, &local, "pack.zip", &out).await.unwrap();
+    same_tree(&w.join("src"), &out.join("src"));
+    assert_eq!(entries(&out), ["src"]);
+}
+
+/// A folder where one archive is fine and another is damaged: nothing from
+/// either is left in the output, and no staging folder remains.
+#[tokio::test]
+async fn a_failed_extraction_leaves_no_partial_output() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    source(w);
+    let pack = w.join("local/Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    seven(w, &["a", "-tzip", "local/Pack/a-good.zip", "src"]);
+    let whole = std::fs::read(pack.join("a-good.zip")).unwrap();
+    std::fs::write(pack.join("b-cut.zip"), &whole[..whole.len() / 2]).unwrap();
+    let out = w.join("out");
+    let err = extract(&e, &w.join("local"), "Pack", &out)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::Damaged { .. }), "{err}");
+    assert_eq!(entries(&out.join("Pack")), Vec::<String>::new());
+
+    // In place (output is the download folder): the folder holds only what
+    // it held before.
+    let before = entries(&pack);
+    let local = w.join("local");
+    extract(&e, &local, "Pack", &local).await.unwrap_err();
+    assert_eq!(entries(&pack), before);
 }

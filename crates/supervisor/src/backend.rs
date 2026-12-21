@@ -76,12 +76,14 @@ pub type ProgressFn = Box<dyn FnMut(u8) + Send>;
 /// Unpacks downloaded archives. Tests swap in a fake.
 pub trait Unpacker: Send + Sync + 'static {
     /// Extracts the archives of top-level `name` in `local_root` under
-    /// `out_base`, until done or `stop` turns true.
+    /// `out_base`, until done or `stop` turns true. Existing different
+    /// files are only replaced when `overwrite` is on.
     fn unpack(
         &self,
         local_root: PathBuf,
         name: String,
         out_base: PathBuf,
+        overwrite: bool,
         progress: ProgressFn,
         stop: watch::Receiver<bool>,
     ) -> impl Future<Output = Result<(), ExtractError>> + Send;
@@ -98,6 +100,7 @@ impl Unpacker for SevenZipUnpacker {
         local_root: PathBuf,
         name: String,
         out_base: PathBuf,
+        overwrite: bool,
         progress: ProgressFn,
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), ExtractError> {
@@ -110,6 +113,7 @@ impl Unpacker for SevenZipUnpacker {
             detail: e.to_string(),
         })??;
         Extractor::detect()
+            .overwrite(overwrite)
             .extract_all(&jobs, progress, &mut stop)
             .await
     }

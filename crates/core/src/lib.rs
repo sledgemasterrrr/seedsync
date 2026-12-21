@@ -26,6 +26,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The product name shown in logs and the UI.
 pub const APP_NAME: &str = "SeedSync Revamped";
 
+/// Hidden folders that extractions are unpacked into before being moved
+/// into place. Local scans and extraction planning skip them.
+pub const STAGING_PREFIX: &str = ".seedsync-extract-";
+
 #[cfg(test)]
 mod tests {
     use super::*;

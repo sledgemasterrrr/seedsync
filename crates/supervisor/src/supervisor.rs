@@ -1479,6 +1479,7 @@ impl<F: BackendFactory> Supervisor<F> {
         info!(%name, "extracting");
         let local_root = PathBuf::from(&self.settings.lftp.local_path);
         let out_base = self.extract_out_base();
+        let overwrite = self.settings.controller.extract_overwrite;
         let unpacker = self.unpacker.clone();
         let tx = self.events_tx.clone();
         let progress_tx = tx.clone();
@@ -1492,7 +1493,14 @@ impl<F: BackendFactory> Supervisor<F> {
                 });
             });
             let result = unpacker
-                .unpack(local_root, name.clone(), out_base, progress, stop_rx)
+                .unpack(
+                    local_root,
+                    name.clone(),
+                    out_base,
+                    overwrite,
+                    progress,
+                    stop_rx,
+                )
                 .await;
             let _ = tx
                 .send(Event::ExtractEnded {

@@ -299,6 +299,10 @@ section! {
         extract_path: String = "/tmp".to_owned(),
         /// Extract next to the download instead of into `extract_path`.
         use_local_path_as_extract_path: bool = true,
+        /// Let extracted files replace different files already in the
+        /// extract folder. Off: such an extraction fails and changes
+        /// nothing. New in SeedSync Revamped 1.0.1.
+        extract_overwrite: bool = false,
     }
 }
 
@@ -471,7 +475,7 @@ mod tests {
             s.set(section, key, &value).unwrap();
         }
         assert_eq!(s, Settings::default());
-        assert_eq!(Settings::default().entries().len(), 2 + 15 + 5 + 2 + 3);
+        assert_eq!(Settings::default().entries().len(), 2 + 15 + 6 + 2 + 3);
     }
 
     #[test]

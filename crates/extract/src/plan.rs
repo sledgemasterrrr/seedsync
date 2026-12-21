@@ -144,6 +144,14 @@ pub fn plan(local_root: &Path, name: &str, out_base: &Path) -> Result<Vec<Job>, 
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(seedsync_core::STAGING_PREFIX)
+            {
+                // An extraction in progress (or left by a crash).
+                continue;
+            }
             let rel = rel_dir.join(entry.file_name());
             if kind.is_dir() {
                 stack.push(rel);
