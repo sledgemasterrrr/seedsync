@@ -10,6 +10,7 @@
 //! stops the `ssh` processes lftp started.
 
 use crate::error::{TransferError, TransferErrorKind, classify_lftp_error, is_disk_full_line};
+use crate::partial;
 use crate::progress;
 use rustix::process::{Pid, Signal, kill_process_group};
 use seedsync_core::settings::{Secret, Settings};
@@ -124,6 +125,10 @@ pub struct TransferJob {
     pub connection_limit: u32,
     /// Download to `name.lftp` and rename when done.
     pub use_temp_file: bool,
+    /// Seedbox sizes of the files to download, used to resume safely: for a
+    /// file, one entry with an empty path; for a folder, each file inside it
+    /// by path relative to the folder. May be empty when unknown.
+    pub files: Vec<(PathBuf, u64)>,
 }
 
 impl TransferJob {
@@ -149,6 +154,10 @@ impl TransferJob {
             parallel_files: l.num_max_parallel_files_per_download.get(),
             connection_limit: l.num_max_total_connections,
             use_temp_file: l.use_temp_file,
+            files: match (is_dir, expected_size) {
+                (false, Some(size)) => vec![(PathBuf::new(), size)],
+                _ => Vec::new(),
+            },
         }
     }
 
@@ -191,7 +200,8 @@ impl LftpEngine {
         validate(&self.config, job)?;
         write_known_hosts(&self.config)?;
         check_free_space(job).await?;
-        let script = build_script(&self.config, job);
+        let start = prepare_resume(job).await?;
+        let script = build_script(&self.config, job, start);
         debug!(name = %job.name, %script, "starting lftp");
 
         let mut cmd = Command::new(&self.config.lftp_path);
@@ -589,6 +599,32 @@ fn has_line_break(s: &str) -> bool {
     s.contains(['\n', '\r', '\0'])
 }
 
+/// Makes partial files safe for lftp to resume (see [`partial`]).
+async fn prepare_resume(job: &TransferJob) -> Result<partial::Start, TransferError> {
+    let (target, is_dir) = (job.local_path(), job.is_dir);
+    let files = if is_dir || !job.files.is_empty() {
+        job.files.clone()
+    } else {
+        vec![(PathBuf::new(), u64::MAX)]
+    };
+    let shown = target.display().to_string();
+    match tokio::task::spawn_blocking(move || partial::prepare(&target, is_dir, &files)).await {
+        Ok(Ok(start)) => Ok(start),
+        Ok(Err(e)) => Err(TransferError::new(
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                TransferErrorKind::LocalPermission
+            } else {
+                TransferErrorKind::Temporary
+            },
+            format!("could not check the partial download {shown}: {e}"),
+        )),
+        Err(e) => Err(TransferError::new(
+            TransferErrorKind::Temporary,
+            format!("could not check the partial download {shown}: {e}"),
+        )),
+    }
+}
+
 pub(crate) async fn check_free_space(job: &TransferJob) -> Result<(), TransferError> {
     let Some(size) = job.expected_size else {
         return Ok(());
@@ -692,7 +728,7 @@ fn connect_program(config: &LftpConfig) -> String {
 }
 
 /// The whole lftp script for one job.
-fn build_script(config: &LftpConfig, job: &TransferJob) -> String {
+fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -> String {
     let n = job.connections_per_file.max(1);
     let mut s: Vec<String> = vec![
         // Stop at the first failing command and exit non-zero.
@@ -710,6 +746,9 @@ fn build_script(config: &LftpConfig, job: &TransferJob) -> String {
         format!("set net:connection-limit {}", job.connection_limit),
         "set net:limit-rate 0".into(),
         "set pget:min-chunk-size 1M".into(),
+        // Progress is read from the status file, and a fresher one means
+        // less to fetch again after a stop (lftp's default is 10 s).
+        "set pget:save-status 1s".into(),
         format!(
             "set xfer:use-temp-file {}",
             if job.use_temp_file { "yes" } else { "no" }
@@ -747,7 +786,13 @@ fn build_script(config: &LftpConfig, job: &TransferJob) -> String {
             job.parallel_files.max(1)
         ));
     } else {
-        s.push(format!("pget -c -n {n} {remote} -o {local}"));
+        // Fresh: lftp writes its status file before any connection writes.
+        // `-c` would delay it by pget:save-status (see `partial`).
+        let c = match start {
+            partial::Start::Fresh => "",
+            partial::Start::Continue => "-c ",
+        };
+        s.push(format!("pget {c}-n {n} {remote} -o {local}"));
     }
     s.join("; ")
 }
@@ -815,6 +860,7 @@ mod tests {
             parallel_files: 3,
             connection_limit: 0,
             use_temp_file: true,
+            files: Vec::new(),
         }
     }
 
@@ -831,6 +877,7 @@ mod tests {
         let s = build_script(
             &config(LftpAuth::Password(Secret::new("pw"))),
             &job("we*ird \"x\".mkv", false),
+            partial::Start::Continue,
         );
         assert!(s.starts_with("set cmd:fail-exit yes; "));
         assert!(s.contains(r#"open --env-password -u "seed" -p 2222 "sftp://seedbox.example""#));
@@ -840,11 +887,22 @@ mod tests {
         assert!(s.contains("set xfer:use-temp-file yes"));
         assert!(s.contains(r#"set xfer:temp-file-name "*.lftp""#));
         assert!(!s.contains("pw"), "password must not be in the script");
+        // Nothing on disk yet: no -c, so lftp saves its status before writing.
+        let fresh = build_script(
+            &config(LftpAuth::Key(None)),
+            &job("new.mkv", false),
+            partial::Start::Fresh,
+        );
+        assert!(fresh.ends_with(r#"pget -n 4 "/home/seed/done/new.mkv" -o "/downloads/new.mkv""#));
     }
 
     #[test]
     fn dir_script() {
-        let s = build_script(&config(LftpAuth::Key(None)), &job("Show S01", true));
+        let s = build_script(
+            &config(LftpAuth::Key(None)),
+            &job("Show S01", true),
+            partial::Start::Continue,
+        );
         assert!(s.contains(r#"open -u "seed," -p 2222"#));
         assert!(s.ends_with(r#"mirror -c --no-perms --parallel=3 --use-pget-n=4 "/home/seed/done/Show S01" "/downloads/Show S01""#));
     }
@@ -943,9 +1001,9 @@ mod prop_tests {
             let job = TransferJob {
                 name, is_dir: false, remote_dir: "/r".into(), local_dir: PathBuf::from("/l"),
                 expected_size: None, connections_per_file: 2, parallel_files: 1,
-                connection_limit: 0, use_temp_file: false,
+                connection_limit: 0, use_temp_file: false, files: Vec::new(),
             };
-            prop_assert!(!build_script(&config, &job).contains(&pw));
+            prop_assert!(!build_script(&config, &job, partial::Start::Continue).contains(&pw));
         }
     }
 }

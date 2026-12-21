@@ -129,6 +129,7 @@ impl Fixture {
             parallel_files: 2,
             connection_limit: 0,
             use_temp_file: false,
+            files: Vec::new(),
         }
     }
 
@@ -413,6 +414,7 @@ async fn no_pinned_key_waits() {
         parallel_files: 1,
         connection_limit: 0,
         use_temp_file: false,
+        files: Vec::new(),
     };
     let err = LftpEngine::new(config).start(&job).await.unwrap_err();
     assert_eq!(err.kind, K::Temporary, "{err}");
@@ -538,7 +540,43 @@ async fn missing_lftp_is_reported() {
         parallel_files: 1,
         connection_limit: 0,
         use_temp_file: false,
+        files: Vec::new(),
     };
     let err = LftpEngine::new(config).start(&job).await.unwrap_err();
     assert_eq!(err.kind, K::EngineMissing, "{err}");
+}
+
+/// lftp saves its resume status only every 10 s once started with `-c`,
+/// while its connections already write all over the file. Stopped in
+/// between, `pget -c` used to resume at the file's end and finish with
+/// zeros in the gaps, reporting success. Stops land in that window here,
+/// both on a fresh download and on a resumed one.
+#[tokio::test]
+async fn stopped_before_lftp_saves_its_status_resumes_without_gaps() {
+    let Some(s) = server() else { return };
+    for round in 0..4 {
+        let f = fixture(&s).await;
+        let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+        proxy.set_latency(20 + 10 * (round % 3));
+        let slow = LftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port));
+        // Stopped twice, well inside the 10 s: once fresh, once resumed.
+        for after_ms in [700 + 400 * round, 900 + 300 * round] {
+            let t = slow.start(&f.job("big.bin", false)).await.unwrap();
+            let stop = t.stop_handle();
+            let waiter = tokio::spawn(t.wait());
+            tokio::time::sleep(Duration::from_millis(after_ms)).await;
+            assert!(!waiter.is_finished(), "finished before the stop");
+            stop.stop();
+            let err = waiter.await.unwrap().unwrap_err();
+            assert_eq!(err.kind, K::Stopped, "{err}");
+        }
+        LftpEngine::new(f.config(&s))
+            .start(&f.job("big.bin", false))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        f.assert_matches("big.bin");
+    }
 }

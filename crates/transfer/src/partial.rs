@@ -1,0 +1,310 @@
+//! Makes resuming an lftp download safe.
+//!
+//! lftp's `pget -c` reads `<file>.lftp-pget-status` to know which parts of a
+//! partial file are done. With no status file it "resumes at the file end",
+//! trusting every byte before it. But lftp only writes that file every
+//! `pget:save-status` (10 s by default) once it has been started with `-c`,
+//! while its connections already write at offsets spread over the whole
+//! file. Stopped in between, it leaves a file whose length covers ranges
+//! that were never written (holes of zeros) and no status file; the next
+//! `pget -c` then skips those ranges and the download "finishes" with zeros
+//! in it. (lftp source: `pgetJob.cc`, `LoadStatus0` and the `!pget_cont`
+//! branch that saves the status up front only without `-c`.)
+//!
+//! So before lftp runs:
+//! - a single file with nothing on disk yet is fetched without `-c`, which
+//!   makes lftp write its status file before any connection writes;
+//! - every partial file with no status file is cut back to the data that is
+//!   certainly there (up to its first hole, less one block) and given a
+//!   status file saying so. lftp resumes from that point, and until it saves
+//!   its own status ours stays on disk, claiming less than is done, which is
+//!   always safe.
+//!
+//! The built-in SFTP engine writes its status before the first byte, so its
+//! own partial files never need this; it uses [`solid_prefix`] for partial
+//! files that lftp left without a status file.
+
+use seedsync_remote::local_scan::LFTP_TEMP_SUFFIX;
+use seedsync_remote::remote_scan::LFTP_STATUS_SUFFIX;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use tracing::warn;
+
+/// The block size assumed when the file system doesn't say.
+const DEFAULT_BLOCK: u64 = 4096;
+
+/// A file this much longer than the space it takes is full of holes even
+/// where the file system can't say where they are.
+const SPARSE_SLACK: u64 = 1024 * 1024;
+
+/// Bytes at the start of `file` (`len` long) that were certainly written:
+/// everything before the first hole, less the block the hole starts after
+/// (a connection may have stopped part-way into it). Where the file system
+/// reports no hole but the file clearly takes far less space than its
+/// length, nothing can be trusted.
+pub fn solid_prefix(file: &File, len: u64) -> io::Result<u64> {
+    let meta = file.metadata()?;
+    let block = match meta.blksize() {
+        0 => DEFAULT_BLOCK,
+        b => b,
+    };
+    let hole = match rustix::fs::seek(file, rustix::fs::SeekFrom::Hole(0)) {
+        Ok(h) => h.min(len),
+        // ENXIO: empty file. Anything else: the file system can't tell.
+        Err(_) => len,
+    };
+    if hole < len {
+        return Ok((hole / block * block).saturating_sub(block));
+    }
+    if meta
+        .blocks()
+        .saturating_mul(512)
+        .saturating_add(SPARSE_SLACK)
+        < len
+    {
+        return Ok(0);
+    }
+    Ok(len)
+}
+
+/// The status file lftp keeps next to `path`.
+pub fn status_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(LFTP_STATUS_SUFFIX);
+    PathBuf::from(s)
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// What [`prepare`] found for a single-file job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// Nothing on disk yet: start without `-c`.
+    Fresh,
+    /// Something to continue (or check): start with `-c`.
+    Continue,
+}
+
+/// Gets the local files of a job ready for `pget -c` / `mirror -c`.
+///
+/// `target` is the local file or folder. `files` lists the seedbox sizes:
+/// for a file, one entry with an empty path; for a folder, every file in it
+/// by path relative to the folder.
+pub fn prepare(target: &Path, is_dir: bool, files: &[(PathBuf, u64)]) -> io::Result<Start> {
+    if !is_dir {
+        let size = files.first().map(|(_, s)| *s);
+        let candidates = [target.to_owned(), with_suffix(target, LFTP_TEMP_SUFFIX)];
+        let anything = candidates
+            .iter()
+            .any(|p| std::fs::symlink_metadata(p).is_ok() || status_path(p).exists());
+        if !anything {
+            return Ok(Start::Fresh);
+        }
+        for p in &candidates {
+            make_safe(p, size)?;
+        }
+        return Ok(Start::Continue);
+    }
+    for (rel, size) in files {
+        let p = target.join(rel);
+        make_safe(&p, Some(*size))?;
+        make_safe(&with_suffix(&p, LFTP_TEMP_SUFFIX), Some(*size))?;
+    }
+    Ok(Start::Continue)
+}
+
+/// Leaves `path` so that `pget -c` can only resume from bytes that are
+/// really there. `remote` is the seedbox size, if known.
+fn make_safe(path: &Path, remote: Option<u64>) -> io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let status = status_path(path);
+    if status.exists() {
+        // lftp's own record (or ours): never ahead of the data.
+        return Ok(());
+    }
+    let len = meta.len();
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let solid = solid_prefix(&file, len)?;
+    match remote {
+        // Complete and whole: nothing to resume.
+        Some(r) if len == r && solid == len => return Ok(()),
+        // Bigger than on the seedbox: lftp starts it over itself.
+        Some(r) if len > r => return Ok(()),
+        // Size unknown and no holes: trust it as lftp would.
+        None if solid == len => return Ok(()),
+        _ => {}
+    }
+    if solid < len {
+        warn!(
+            file = %path.display(),
+            from = len,
+            to = solid,
+            "partial download has gaps and no lftp status file; resuming from the last solid byte"
+        );
+        file.set_len(solid)?;
+    }
+    write_status(&status, solid)
+}
+
+/// A status file saying bytes `0..done` are done and the rest is not. lftp
+/// stretches the last range to the real size when the file is bigger.
+fn write_status(status: &Path, done: u64) -> io::Result<()> {
+    let tmp = with_suffix(status, ".tmp");
+    std::fs::write(&tmp, format!("size={done}\n0.pos={done}\n0.limit={done}\n"))?;
+    std::fs::rename(&tmp, status)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// A file the way lftp leaves it: some data at the start, a run of data
+    /// further on, holes in between.
+    fn holey(path: &Path) {
+        let f = File::create(path).unwrap();
+        f.write_all_at(&vec![7u8; 300_000], 0).unwrap();
+        f.write_all_at(&vec![9u8; 500_000], 8 * MIB).unwrap();
+        f.set_len(16 * MIB).unwrap();
+    }
+
+    fn holes_supported(dir: &Path) -> bool {
+        let p = dir.join("probe");
+        let f = File::create(&p).unwrap();
+        f.set_len(4 * MIB).unwrap();
+        let ok = rustix::fs::seek(&f, rustix::fs::SeekFrom::Hole(0)).is_ok_and(|h| h == 0);
+        std::fs::remove_file(&p).unwrap();
+        ok
+    }
+
+    #[test]
+    fn solid_prefix_stops_before_the_first_hole() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("f");
+        holey(&p);
+        let f = File::open(&p).unwrap();
+        let solid = solid_prefix(&f, 16 * MIB).unwrap();
+        assert!(solid <= 300_000, "{solid}");
+        // A dense file is trusted whole.
+        std::fs::write(&p, vec![1u8; 100_000]).unwrap();
+        let f = File::open(&p).unwrap();
+        assert_eq!(solid_prefix(&f, 100_000).unwrap(), 100_000);
+    }
+
+    #[test]
+    fn gappy_partial_is_cut_back_and_gets_a_status_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("big.bin");
+        holey(&p);
+        assert_eq!(
+            prepare(&p, false, &[(PathBuf::new(), 20 * MIB)]).unwrap(),
+            Start::Continue
+        );
+        let len = std::fs::metadata(&p).unwrap().len();
+        assert!(len <= 300_000, "{len}");
+        // Everything kept is data that was written.
+        assert!(std::fs::read(&p).unwrap().iter().all(|b| *b == 7));
+        assert_eq!(
+            std::fs::read_to_string(status_path(&p)).unwrap(),
+            format!("size={len}\n0.pos={len}\n0.limit={len}\n")
+        );
+        // Ready now: a second look changes nothing.
+        prepare(&p, false, &[(PathBuf::new(), 20 * MIB)]).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), len);
+    }
+
+    #[test]
+    fn full_length_file_with_holes_is_not_taken_as_complete() {
+        let d = tempfile::tempdir().unwrap();
+        if !holes_supported(d.path()) {
+            return;
+        }
+        let p = d.path().join("big.bin");
+        holey(&p);
+        prepare(&p, false, &[(PathBuf::new(), 16 * MIB)]).unwrap();
+        assert!(std::fs::metadata(&p).unwrap().len() <= 300_000);
+        assert!(status_path(&p).exists());
+    }
+
+    #[test]
+    fn files_with_lftp_status_and_complete_files_are_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a");
+        holey(&p);
+        std::fs::write(
+            status_path(&p),
+            "size=16777216\n0.pos=0\n0.limit=16777216\n",
+        )
+        .unwrap();
+        prepare(&p, false, &[(PathBuf::new(), 16 * MIB)]).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), 16 * MIB);
+
+        let done = d.path().join("done");
+        std::fs::write(&done, vec![3u8; 200_000]).unwrap();
+        prepare(&done, false, &[(PathBuf::new(), 200_000)]).unwrap();
+        assert_eq!(std::fs::metadata(&done).unwrap().len(), 200_000);
+        assert!(!status_path(&done).exists());
+    }
+
+    #[test]
+    fn nothing_on_disk_starts_fresh() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("new.bin");
+        assert_eq!(
+            prepare(&p, false, &[(PathBuf::new(), MIB)]).unwrap(),
+            Start::Fresh
+        );
+        assert!(!status_path(&p).exists());
+    }
+
+    #[test]
+    fn dense_partial_without_status_gets_one_so_new_segments_are_covered() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("seq.bin");
+        std::fs::write(&p, vec![5u8; 700_000]).unwrap();
+        prepare(&p, false, &[(PathBuf::new(), 10 * MIB)]).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), 700_000);
+        assert_eq!(
+            std::fs::read_to_string(status_path(&p)).unwrap(),
+            "size=700000\n0.pos=700000\n0.limit=700000\n"
+        );
+    }
+
+    #[test]
+    fn folder_files_and_temp_files_are_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("Show");
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        holey(&dir.join("Sub/e01.mkv"));
+        holey(&with_suffix(&dir.join("e02.mkv"), LFTP_TEMP_SUFFIX));
+        std::fs::write(dir.join("done.nfo"), b"complete").unwrap();
+        let files = vec![
+            (PathBuf::from("Sub/e01.mkv"), 20 * MIB),
+            (PathBuf::from("e02.mkv"), 20 * MIB),
+            (PathBuf::from("done.nfo"), 8),
+            (PathBuf::from("not-yet.mkv"), MIB),
+        ];
+        prepare(&dir, true, &files).unwrap();
+        assert!(std::fs::metadata(dir.join("Sub/e01.mkv")).unwrap().len() <= 300_000);
+        assert!(status_path(&dir.join("Sub/e01.mkv")).exists());
+        let temp = with_suffix(&dir.join("e02.mkv"), LFTP_TEMP_SUFFIX);
+        assert!(std::fs::metadata(&temp).unwrap().len() <= 300_000);
+        assert!(status_path(&temp).exists());
+        assert!(!status_path(&dir.join("done.nfo")).exists());
+        assert!(!dir.join("not-yet.mkv").exists());
+    }
+}

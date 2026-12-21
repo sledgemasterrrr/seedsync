@@ -818,6 +818,13 @@ fn resume_point(part: &Path, status: &Path, source: Source) -> std::io::Result<R
         // A status file for another size: the seedbox file changed.
         return Ok(restart());
     }
+    // No status file: lftp may have left gaps behind the end (see
+    // `partial`), so only the part before the first gap counts as done.
+    let len = if len > 0 && len <= size {
+        crate::partial::solid_prefix(&std::fs::File::open(part)?, len)?
+    } else {
+        len
+    };
     Ok(match len.cmp(&size) {
         std::cmp::Ordering::Less => Resume {
             missing: vec![Span {
@@ -1614,6 +1621,24 @@ mod tests {
             samples(&[span(0, 10), span(20, 30), span(50, 60)], 4),
             vec![span(0, 4), span(6, 10), span(50, 54), span(56, 60)]
         );
+    }
+
+    #[test]
+    fn lftp_partial_with_gaps_and_no_status_resumes_before_the_first_gap() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f");
+        let status = dir.path().join("f.lftp-pget-status");
+        let mib = 1024 * 1024;
+        let f = std::fs::File::create(&part).unwrap();
+        f.write_all_at(&vec![1u8; 200_000], 0).unwrap();
+        f.write_all_at(&vec![2u8; 300_000], 6 * mib).unwrap();
+        f.set_len(12 * mib).unwrap();
+        let (missing, restart) = resume_point(&part, &status, 12 * mib).unwrap();
+        assert!(!restart);
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].pos <= 200_000, "{missing:?}");
+        assert_eq!(missing[0].limit, 12 * mib);
     }
 
     #[test]
