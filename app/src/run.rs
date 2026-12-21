@@ -109,6 +109,7 @@ async fn serve(
         supervisor: supervisor.clone(),
         logs,
         config_dir: Some(Arc::new(config_dir)),
+        hosts: seedsync_web::HostCheck::new(&settings.web.allowed_hosts),
     };
 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

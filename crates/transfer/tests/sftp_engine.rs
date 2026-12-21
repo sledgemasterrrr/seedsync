@@ -26,6 +26,8 @@ struct Fixture {
     _remote: RemoteDir,
     remote_root: String,
     local: tempfile::TempDir,
+    /// The server's public key, as SeedSync pins it.
+    host_key: String,
     sums: Vec<(String, String)>,
 }
 
@@ -76,6 +78,7 @@ async fn fixture(s: &Server) -> Fixture {
         remote_root: remote.path.clone(),
         _remote: remote,
         local,
+        host_key: s.public_key().await,
         sums,
     }
 }
@@ -105,6 +108,7 @@ impl Fixture {
             LftpAuth::Password(Secret::new(&s.password)),
             self.local.path().join("known_hosts"),
         );
+        c.host_key = Some(self.host_key.clone());
         c.net_timeout = Duration::from_secs(10);
         c.reconnect_base = Duration::from_secs(1);
         LftpEngine::new(c)
@@ -332,6 +336,7 @@ async fn either_engine_finishes_the_others_download() {
         LftpAuth::Password(Secret::new(&s.password)),
         f.local.path().join("known_hosts_proxy"),
     );
+    slow.host_key = Some(f.host_key.clone());
     slow.net_timeout = Duration::from_secs(10);
     let t = LftpEngine::new(slow)
         .start(&f.job("big.bin", false))
@@ -564,6 +569,7 @@ async fn far_away_seedbox_is_still_fast() {
         LftpAuth::Password(Secret::new(&s.password)),
         f.local.path().join("known_hosts_far"),
     );
+    c.host_key = Some(f.host_key.clone());
     c.net_timeout = Duration::from_secs(20);
     let started = Instant::now();
     LftpEngine::new(c)

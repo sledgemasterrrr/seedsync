@@ -7,7 +7,7 @@
 //! backoff, pause until fixed, or drop the job, and the user always sees
 //! which one happened and how to fix it.
 
-use crate::backend::{BackendFactory, RemoteLister, Unpacker};
+use crate::backend::{BackendFactory, PinnedHostKey, RemoteLister, Unpacker};
 use crate::problem::{FixAction, Problem, ProblemId};
 use crate::snapshot::{
     Activity, ExtractView, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot,
@@ -33,6 +33,9 @@ use tracing::{error, info, warn};
 
 /// Store key for the pinned seedbox host key.
 pub const HOST_KEY: &str = "remote_host_key";
+/// Store key for the pinned seedbox public key (OpenSSH line), which lftp's
+/// ssh is given so it checks the same identity.
+pub const HOST_PUBLIC_KEY: &str = "remote_host_public_key";
 
 /// Timings that are not in the settings file.
 #[derive(Debug, Clone)]
@@ -224,6 +227,7 @@ enum Event<R> {
         lister: R,
         result: Result<Vec<ScannedFile>, RemoteError>,
         host_key: Option<String>,
+        host_public_key: Option<String>,
     },
     LocalScanned(Result<Vec<ScannedFile>, String>),
     Progress(Vec<(String, Option<ScannedFile>)>),
@@ -347,6 +351,14 @@ struct Supervisor<F: BackendFactory> {
     dirty: bool,
 }
 
+/// The seedbox identity saved in the store.
+fn pinned_key(store: &Store) -> PinnedHostKey {
+    PinnedHostKey {
+        fingerprint: store.value(HOST_KEY).ok().flatten(),
+        public_key: store.value(HOST_PUBLIC_KEY).ok().flatten(),
+    }
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -371,8 +383,7 @@ impl<F: BackendFactory> Supervisor<F> {
         for e in bad {
             warn!(error = %e, "ignored a bad stored setting");
         }
-        let pinned = store.value(HOST_KEY).ok().flatten();
-        let backend = factory.build(&settings, pinned);
+        let backend = factory.build(&settings, &pinned_key(&store));
         let unpacker = Arc::new(factory.unpacker());
         let (events_tx, events_rx) = mpsc::channel(256);
         let now = Instant::now();
@@ -540,10 +551,10 @@ impl<F: BackendFactory> Supervisor<F> {
         let tx = self.events_tx.clone();
         tokio::spawn(async move {
             let result = lister.scan().await;
-            let host_key = if result.is_ok() {
-                lister.host_key()
+            let (host_key, host_public_key) = if result.is_ok() {
+                (lister.host_key(), lister.host_public_key())
             } else {
-                None
+                (None, None)
             };
             let _ = tx
                 .send(Event::RemoteScanned {
@@ -551,6 +562,7 @@ impl<F: BackendFactory> Supervisor<F> {
                     lister,
                     result,
                     host_key,
+                    host_public_key,
                 })
                 .await;
         });
@@ -625,6 +637,7 @@ impl<F: BackendFactory> Supervisor<F> {
                 lister,
                 result,
                 host_key,
+                host_public_key,
             } => {
                 self.scanning_remote = false;
                 if generation != self.generation {
@@ -632,7 +645,7 @@ impl<F: BackendFactory> Supervisor<F> {
                     return;
                 }
                 self.lister = Some(lister);
-                self.on_remote_scanned(result, host_key);
+                self.on_remote_scanned(result, host_key, host_public_key);
             }
             Event::LocalScanned(result) => {
                 self.scanning_local = false;
@@ -711,6 +724,7 @@ impl<F: BackendFactory> Supervisor<F> {
         &mut self,
         result: Result<Vec<ScannedFile>, RemoteError>,
         host_key: Option<String>,
+        host_public_key: Option<String>,
     ) {
         let interval = ms(self.settings.controller.interval_ms_remote_scan);
         match result {
@@ -731,6 +745,7 @@ impl<F: BackendFactory> Supervisor<F> {
                 ] {
                     self.clear_problem(&id);
                 }
+                let mut pinned_changed = false;
                 if let Some(key) = host_key
                     && self.store.value(HOST_KEY).ok().flatten().is_none()
                 {
@@ -738,9 +753,22 @@ impl<F: BackendFactory> Supervisor<F> {
                     if let Err(e) = self.store.set_value(HOST_KEY, &key) {
                         self.set_problem(Problem::database(e.to_string()));
                     }
-                    // Downloads from now on check the same key (the native
-                    // engine logs in itself).
-                    self.engine = Arc::new(self.factory.build(&self.settings, Some(key)).engine);
+                    pinned_changed = true;
+                }
+                // The scan just checked this key against the pinned
+                // fingerprint, so lftp's ssh can be given the same key.
+                if let Some(public) = host_public_key
+                    && self.store.value(HOST_PUBLIC_KEY).ok().flatten().as_ref() != Some(&public)
+                {
+                    if let Err(e) = self.store.set_value(HOST_PUBLIC_KEY, &public) {
+                        self.set_problem(Problem::database(e.to_string()));
+                    }
+                    pinned_changed = true;
+                }
+                if pinned_changed {
+                    // Downloads from now on check the same key.
+                    self.engine =
+                        Arc::new(self.factory.build(&self.settings, &self.pinned()).engine);
                 }
             }
             Err(e) => {
@@ -1034,9 +1062,9 @@ impl<F: BackendFactory> Supervisor<F> {
                 self.notice(format!("Removed '{name}' from the queue"));
             }
             FixAction::AcceptNewHostKey => {
-                self.store
-                    .remove_value(HOST_KEY)
-                    .map_err(|e| e.to_string())?;
+                for key in [HOST_KEY, HOST_PUBLIC_KEY] {
+                    self.store.remove_value(key).map_err(|e| e.to_string())?;
+                }
                 self.factory
                     .forget_host_key()
                     .map_err(|e| format!("could not reset the saved host key: {e}"))?;
@@ -1075,6 +1103,7 @@ impl<F: BackendFactory> Supervisor<F> {
         if address_changed {
             // A different server has a different key.
             let _ = self.store.remove_value(HOST_KEY);
+            let _ = self.store.remove_value(HOST_PUBLIC_KEY);
             let _ = self.factory.forget_host_key();
         }
         if connection_changed {
@@ -1085,8 +1114,7 @@ impl<F: BackendFactory> Supervisor<F> {
         } else {
             // Engine choice and its options apply to the next download;
             // running ones keep the engine they started with.
-            let pinned = self.store.value(HOST_KEY).ok().flatten();
-            self.engine = Arc::new(self.factory.build(&self.settings, pinned).engine);
+            self.engine = Arc::new(self.factory.build(&self.settings, &self.pinned()).engine);
         }
         // Anything that was waiting on a setting gets another go.
         self.problems.retain(|id, _| {
@@ -1106,10 +1134,14 @@ impl<F: BackendFactory> Supervisor<F> {
         Ok(())
     }
 
+    /// The seedbox identity saved so far.
+    fn pinned(&self) -> PinnedHostKey {
+        pinned_key(&self.store)
+    }
+
     fn rebuild_backend(&mut self) {
         self.generation += 1;
-        let pinned = self.store.value(HOST_KEY).ok().flatten();
-        let backend = self.factory.build(&self.settings, pinned);
+        let backend = self.factory.build(&self.settings, &self.pinned());
         self.engine = Arc::new(backend.engine);
         self.lister = Some(backend.lister);
         self.scanning_remote = false;
@@ -1406,8 +1438,7 @@ impl<F: BackendFactory> Supervisor<F> {
         }
         // Its own connection, with the same pinned host key, so a delete
         // never waits for (or disturbs) a scan.
-        let pinned = self.store.value(HOST_KEY).ok().flatten();
-        let mut lister = self.factory.build(&self.settings, pinned).lister;
+        let mut lister = self.factory.build(&self.settings, &self.pinned()).lister;
         let tx = self.events_tx.clone();
         let name = name.to_owned();
         info!(%name, "deleting on the seedbox");

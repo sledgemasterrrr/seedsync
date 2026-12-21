@@ -301,3 +301,23 @@ mod tests {
         assert_eq!(scan.files[0].size, 4);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Never more than the file's size, whatever the status file says.
+        #[test]
+        fn status_size_is_bounded(text in "(size=[0-9]{1,20}\n)?([0-9]{1,3}\\.(pos|limit)=[0-9]{1,20}\n|\\PC{0,10}\n){0,8}") {
+            let total = text
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("size="))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            prop_assert!(pget_status_size(&text) <= total);
+        }
+    }
+}

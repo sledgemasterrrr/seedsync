@@ -85,6 +85,17 @@ impl Server {
         t.connect_timeout = Duration::from_secs(10);
         t
     }
+
+    /// The server's public key as an OpenSSH line, read over a real login
+    /// (what SeedSync pins after its first scan).
+    pub async fn public_key(&self) -> String {
+        let mut c = SshClient::new(self.target());
+        let out = c.exec("true", Duration::from_secs(30)).await;
+        assert!(out.is_ok(), "could not log in to read the host key");
+        let key = c.host_public_key();
+        c.close().await;
+        key.unwrap_or_default()
+    }
 }
 
 /// A unique scratch folder on the server, removed on drop (best effort).

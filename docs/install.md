@@ -7,20 +7,27 @@ seedbox only needs SSH access.
 
 ## Unraid
 
-1. In the Docker tab choose **Add Container** and paste this into
-   **Template**:
-   `https://raw.githubusercontent.com/sledgemasterrrr/seedsync/master/packaging/unraid/seedsync-revamped.xml`
-2. Check the two folders:
+1. Open a terminal on the server (the `>_` icon at the top right) and save
+   the template where Unraid looks for your own templates:
+
+   ```sh
+   wget -O /boot/config/plugins/dockerMan/templates-user/my-seedsync-revamped.xml \
+     https://raw.githubusercontent.com/sledgemasterrrr/seedsync/master/packaging/unraid/seedsync-revamped.xml
+   ```
+
+2. In the **Docker** tab choose **Add Container** and pick
+   **SeedSync-Revamped** from the **Template** list.
+3. Check the two folders:
    - **Appdata** (`/config`): settings and history. To move over from
      SeedSync 0.8.6, point this at the old container's appdata folder.
    - **Downloads** (`/downloads`): where files go.
-3. Apply, then open the web UI from the container's menu.
+4. Apply, then open the web UI from the container's menu.
 
 PUID 99 and PGID 100 (Unraid's `nobody:users`) are set for you, so files
 end up owned the same way as from other Unraid apps. For key login, put
 your private key in a folder and set **SSH keys** to it; it is copied in
-with the permissions ssh needs. Until the first release is tagged, pick the
-`edge` tag.
+with the permissions ssh needs. The `latest` tag follows releases; `edge`
+follows every change on master.
 
 ## Docker
 
@@ -50,7 +57,9 @@ answering.
 
 ## Ubuntu 26.04 LTS / Debian testing
 
-Download the `.deb` for your CPU from the latest build and install it:
+Download the `.deb` for your CPU from the
+[latest release](https://github.com/sledgemasterrrr/seedsync/releases/latest)
+and install it:
 
 ```sh
 sudo apt install ./seedsync_*_amd64.deb
@@ -66,6 +75,18 @@ Debian 12 and Debian 13 ship lftp 4.9.2, so use Docker there.
 systemctl status seedsync
 journalctl -u seedsync -f
 ```
+
+## Opening it by name or through a reverse proxy
+
+SeedSync answers on its IP address (`http://192.168.1.10:8800`) and on local
+names such as `http://tower:8800` or `http://tower.local:8800`. Requests for
+any other name get a "doesn't answer to the name" page: that stops a website
+you visit from reaching SeedSync through your browser (DNS rebinding). If you
+use a reverse proxy or your own domain, open SeedSync by its IP address once,
+go to **Settings, Web page and logs, Extra host names**, and add the name,
+for example `seedsync.example.com` (`*.example.com` covers every sub-domain).
+SeedSync has no login of its own, as in 0.8.6, so only expose it outside
+your network behind a proxy that asks for one.
 
 ## Moving over from SeedSync 0.8.6
 

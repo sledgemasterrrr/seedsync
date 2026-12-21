@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["fuzz"]
 members = [
     "app",
     "crates/core",
@@ -13,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -29,10 +30,14 @@ seedsync-extract = { path = "crates/extract" }
 seedsync-supervisor = { path = "crates/supervisor" }
 seedsync-web = { path = "crates/web" }
 seedsync-test-support = { path = "crates/test-support" }
+# Property tests (dev only).
+proptest = "1.12.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
+# cargo-fuzz builds with `--cfg fuzzing`; see fuzz/README.md.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 unused_must_use = "deny"
 
 [workspace.lints.clippy]

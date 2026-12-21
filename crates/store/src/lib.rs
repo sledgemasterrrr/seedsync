@@ -129,6 +129,7 @@ impl Store {
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        restrict_permissions(path);
         conn.pragma_update(None, "synchronous", "FULL")?;
         let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         if check != "ok" {
@@ -422,6 +423,28 @@ fn is_damage(err: &StoreError) -> bool {
     }
 }
 
+/// The database holds the seedbox password, so only its owner may read it.
+/// SQLite gives the `-wal` and `-shm` files the database's permissions;
+/// existing ones are fixed too. A file system that can't do this (some
+/// network shares) only gets a warning.
+fn restrict_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let name = path.as_os_str().to_owned();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = name.clone();
+        p.push(suffix);
+        let p = std::path::PathBuf::from(p);
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
+        if meta.permissions().mode() & 0o077 != 0
+            && let Err(e) = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+        {
+            tracing::warn!(path = %p.display(), error = %e, "could not make the database private");
+        }
+    }
+}
+
 /// Renames a damaged database and its side files to the first free
 /// `<name>.damaged.N` and returns the new path of the main file.
 fn move_aside(path: &Path) -> Result<PathBuf, StoreError> {
@@ -468,6 +491,23 @@ mod tests {
         let (settings, problems) = store.load_settings().unwrap();
         assert_eq!(settings, Settings::default());
         assert!(problems.is_empty());
+    }
+
+    #[test]
+    fn database_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (mut store, _) = Store::open(dir.path()).unwrap();
+        store.save_settings(&Settings::default()).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let p = dir.path().join(format!("{DB_FILE_NAME}{suffix}"));
+            if let Ok(m) = std::fs::metadata(&p) {
+                assert_eq!(m.permissions().mode() & 0o777, 0o600, "{}", p.display());
+            }
+        }
     }
 
     #[test]

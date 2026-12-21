@@ -247,10 +247,12 @@ async fn put_settings(
     let current = s.supervisor.settings().await.map_err(ApiError::bad)?;
     match apply_patch(current, &patch) {
         Ok(new) => {
+            let hosts = new.web.allowed_hosts.clone();
             s.supervisor
                 .update_settings(new)
                 .await
                 .map_err(ApiError::bad)?;
+            s.hosts.set(&hosts);
             Ok(Json(json!({ "ok": true })).into_response())
         }
         Err(errors) => Ok((

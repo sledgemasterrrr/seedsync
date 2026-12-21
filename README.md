@@ -3,40 +3,71 @@
 </p>
 
 <p align="center">
-  <strong>A fast, resilient seedbox sync client — rebuilt in Rust.</strong>
+  <strong>Syncs your seedbox to your server, fast, over SSH. Rebuilt in Rust.</strong>
 </p>
 
 <p align="center">
+  <a href="https://github.com/sledgemasterrrr/seedsync/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/sledgemasterrrr/seedsync?label=release"></a>
+  <a href="https://github.com/sledgemasterrrr/seedsync/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/sledgemasterrrr/seedsync/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://www.rust-lang.org/"><img alt="Rust" src="https://img.shields.io/badge/Rust-1.89+-orange?logo=rust&logoColor=white"></a>
   <a href="LICENSE.txt"><img alt="License" src="https://img.shields.io/badge/license-Apache_2.0-blue"></a>
-  <a href="https://github.com/sledgemasterrrr/seedsync/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/sledgemasterrrr/seedsync/actions/workflows/ci.yml/badge.svg"></a>
 </p>
 
-> **Rewrite in progress:** SeedSync is being rebuilt as a single Rust binary with a modern web UI. The original Python + Angular app remains available in [`legacy/`](legacy/README.md) until the rewrite reaches feature parity.
+SeedSync Revamped watches a folder on your seedbox (or any Linux server you
+can SSH into), downloads what shows up to your own machine, and can unpack
+archives when they arrive. It is [SeedSync](https://github.com/ipsingh06/seedsync)
+v0.8.6 rewritten in Rust: the same job and the same settings, with a new web
+UI, faster downloads, and a backend that fixes what it can and tells you
+plainly what it can't.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.png">
+  <img src="docs/images/dashboard.png" alt="The Files page: two downloads in progress with speed and time left, one queued, finished and extracted files, and a file removed locally that auto-queue won't download again">
+</picture>
 
 ## What it does
 
-SeedSync automatically watches a remote Linux server or seedbox, queues files for download, transfers them to local storage, and can extract archives after they arrive.
-
-- Live dashboard for download speed, progress, ETA, queue state, and recent activity
-- Automatic queueing with glob-style patterns
-- lftp transfers plus an optional native SFTP engine
-- Automatic recovery from dropped connections, restarts, and failed transfers
-- Archive extraction for ZIP, 7z, RAR, and tar formats
-- SQLite-backed settings and download history
-- Docker, Unraid, Debian/Ubuntu, and systemd packaging
-
-## Screenshots
+- **Downloads over SSH only.** Every scan and transfer is SFTP, so files and
+  your password are encrypted on the way. The seedbox's host key is pinned on
+  first connect and a changed key stops everything until you accept it.
+- **Fast transfers.** lftp with several connections per file, as before, or
+  SeedSync's own segmented SFTP downloader. Both resume partial downloads,
+  even each other's. `seedsync benchmark` tells you which is faster on your
+  seedbox.
+- **Auto-queue** with the same patterns as v0.8.6 (`show.s01` or
+  `*.1080p.*`), or everything new.
+- **Never downloads twice.** Files you already got and then moved or deleted
+  stay skipped, with a Download again button and a per-folder switch.
+- **Never freezes silently.** The status bar always says what is happening.
+  Dropped connections, stuck downloads and a full disk are retried or
+  restarted on their own, and anything that needs you comes with numbered
+  steps and a button that fixes it.
+- **Unpacks archives** (ZIP, 7z, RAR, tar) after download, and deletes on
+  the seedbox, locally or both.
+- **Light and dark mode**, and a layout that works on a phone.
 
 <p align="center">
-  <img src="docs/images/dashboard.png" alt="SeedSync Revamped dashboard" width="100%">
+  <img src="docs/images/problem.png" alt="A problem card: can't reach the seedbox, with how-to-fix steps and Try again now, Reconnect and Open settings buttons, while each download shows when it will retry" width="100%">
 </p>
 
-<p align="center">
-  <img src="docs/images/settings.png" alt="SeedSync Revamped settings" width="100%">
-</p>
+## Install
 
-## Quick start with Docker
+### Unraid
+
+1. Open a terminal on the server (the `>_` icon) and fetch the template:
+
+   ```sh
+   wget -O /boot/config/plugins/dockerMan/templates-user/my-seedsync-revamped.xml \
+     https://raw.githubusercontent.com/sledgemasterrrr/seedsync/master/packaging/unraid/seedsync-revamped.xml
+   ```
+
+2. In the **Docker** tab choose **Add Container**, then pick
+   **SeedSync-Revamped** from the **Template** list.
+3. Check **Appdata** (`/config`) and **Downloads** (`/downloads`), then
+   **Apply**.
+4. Open the web UI from the container's menu and fill in **Settings**.
+
+### Docker
 
 ```sh
 docker run -d --name seedsync --restart unless-stopped \
@@ -47,44 +78,79 @@ docker run -d --name seedsync --restart unless-stopped \
   ghcr.io/sledgemasterrrr/seedsync-revamped:latest
 ```
 
-Open `http://<server>:8800`, then add your seedbox address, username, SSH key or password, remote folder, and download folder under **Settings**.
+Then open `http://<server>:8800` and fill in **Settings**: the seedbox
+address, user name, password or SSH key, and the seedbox folder to watch.
+The image runs on amd64 and arm64.
 
-Unraid users can use the included container template at [`packaging/unraid/seedsync-revamped.xml`](packaging/unraid/seedsync-revamped.xml). Debian and Ubuntu package details, Docker mounts, PUID/PGID behavior, and key login are covered in [`docs/install.md`](docs/install.md).
+### Ubuntu 26.04 / Debian testing
 
-## Moving from SeedSync 0.8.6
+Download the `.deb` for your CPU from the
+[latest release](https://github.com/sledgemasterrrr/seedsync/releases/latest)
+and install it:
 
-SeedSync can import the legacy settings and state on first start. Mount or point the Rust app at the existing `/config` folder (Docker) or `~/.seedsync` directory (Debian package). It reads:
+```sh
+sudo apt install ./seedsync_*_amd64.deb
+```
 
-- `settings.cfg`
-- `controller.persist`
-- `autoqueue.persist`
+It asks which user to run as and starts the `seedsync` service. Older
+releases of Ubuntu and Debian ship an lftp with SFTP bugs, so use Docker
+there.
 
-Importing preserves settings, downloaded and extracted file history, and auto-queue patterns. The legacy files are read-only and are not modified.
+[docs/install.md](docs/install.md) has the details: every Docker option, SSH
+key login, reverse proxies, and the service on Debian.
 
-## Benchmarking downloads
+## Coming from SeedSync 0.8.6
 
-Compare lftp with the native SFTP engine using a real file from your seedbox:
+Point SeedSync Revamped at your old config folder (the old container's
+`/config`, or `~/.seedsync`). On first start it reads `settings.cfg`,
+`controller.persist` and `autoqueue.persist`, so your settings, your
+patterns and the list of files already downloaded come along and nothing is
+fetched a second time. The old files are only read, never changed. The web
+UI stays on port 8800.
+
+## Which download engine?
+
+lftp is the default. To see whether the built-in downloader is faster on
+your connection, time both on a real file from your seedbox (each copy is
+checked byte for byte, then deleted):
 
 ```sh
 docker exec -u seedsync seedsync seedsync benchmark "Some.Big.File.mkv" --runs 3 --dir /downloads/.bench
 ```
 
-Both copies are checked byte for byte and removed after the test.
+Then pick the faster one under **Settings, Downloads**.
 
-## Rust architecture
+## Built to keep running
+
+Every change runs through integration tests against a real SSH server with
+faults injected on purpose (dropped connections, killed transfers, a full
+disk, restarts mid-download), property tests and fuzzing of everything it
+reads from the seedbox, and a soak test that runs the release build for
+hours through outages and crash drills and fails on any leak, stall or wrong
+byte. See [docs/developing.md](docs/developing.md) to build and test it
+yourself.
+
+<p align="center">
+  <img src="docs/images/settings.png" alt="The Settings page: seedbox connection with password or SSH key login and a Test connection button" width="100%">
+</p>
+
+## Project layout
 
 ```text
-app/          seedsync binary
+app/          the seedsync binary
 crates/       core, store, remote, transfer, extract, supervisor, web
-ui/           Svelte 5 + TypeScript web UI
-tests/e2e/    end-to-end and fault-injection tests
+ui/           Svelte 5 + TypeScript web UI, built into the binary
+fuzz/         fuzz targets for every parser
+tests/        end-to-end server script and the soak test
 packaging/    Docker, Unraid, Debian, systemd
-docs/         installation and developer documentation
-legacy/       frozen SeedSync v0.8.6 implementation
+docs/         install and developer guides
+legacy/       the original SeedSync v0.8.6, for reference
 ```
 
-See the [rewrite plan](docs/rewrite-plan.md) for the implementation roadmap and [developer guide](docs/developing.md) to build and test the workspace.
+[CHANGELOG.md](CHANGELOG.md) lists what changed in each release.
 
 ## License
 
-Apache 2.0 — see [`LICENSE.txt`](LICENSE.txt). Based on [SeedSync](https://github.com/ipsingh06/seedsync) by Inderpreet Singh.
+Apache 2.0, see [LICENSE.txt](LICENSE.txt). Based on
+[SeedSync](https://github.com/ipsingh06/seedsync) by Inderpreet Singh. Logo
+credits are in [docs/images/CREDITS.md](docs/images/CREDITS.md).

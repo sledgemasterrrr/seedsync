@@ -34,7 +34,7 @@ case "${1:-}" in
       'printf "\nPerSourcePenalties no\nMaxStartups 100\n" >> /config/sshd/sshd_config'
     docker restart "$NAME" >/dev/null
     for _ in $(seq 60); do
-      if docker logs "$NAME" 2>&1 | grep -q 'ls.io-init\] done' \
+      if grep -q 'ls.io-init\] done' < <(docker logs "$NAME" 2>&1) \
         && (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
         break
       fi

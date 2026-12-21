@@ -18,6 +18,11 @@ pub trait RemoteLister: Send + 'static {
     /// The host key fingerprint seen on the last connection, to pin it.
     fn host_key(&mut self) -> Option<String>;
 
+    /// The same key as an OpenSSH public key line, for lftp's ssh.
+    fn host_public_key(&mut self) -> Option<String> {
+        None
+    }
+
     /// Drops the connection so the next scan reconnects.
     fn disconnect(&mut self) -> impl Future<Output = ()> + Send;
 
@@ -36,6 +41,10 @@ impl RemoteLister for RemoteScanner {
 
     fn host_key(&mut self) -> Option<String> {
         self.client().host_key_fingerprint()
+    }
+
+    fn host_public_key(&mut self) -> Option<String> {
+        self.client().host_public_key()
     }
 
     async fn disconnect(&mut self) {
@@ -101,6 +110,15 @@ pub struct Backend<E, R> {
     pub lister: R,
 }
 
+/// The seedbox identity saved by earlier scans.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PinnedHostKey {
+    /// `SHA256:...` fingerprint, checked by the scan and the native engine.
+    pub fingerprint: Option<String>,
+    /// The full public key, written into lftp's `known_hosts`.
+    pub public_key: Option<String>,
+}
+
 /// Builds a backend from settings and the pinned host key (if one was saved).
 pub trait BackendFactory: Send + 'static {
     /// The engine type.
@@ -114,7 +132,7 @@ pub trait BackendFactory: Send + 'static {
     fn build(
         &self,
         settings: &Settings,
-        pinned_host_key: Option<String>,
+        pinned: &PinnedHostKey,
     ) -> Backend<Self::Engine, Self::Lister>;
 
     /// Forgets the seedbox's recorded host key, so the next connection
@@ -140,15 +158,17 @@ impl BackendFactory for LftpBackend {
     fn build(
         &self,
         settings: &Settings,
-        pinned_host_key: Option<String>,
+        pinned: &PinnedHostKey,
     ) -> Backend<AnyEngine, RemoteScanner> {
         let mut target = SshTarget::from_settings(settings);
-        target.pinned_host_key = pinned_host_key;
+        target.pinned_host_key = pinned.fingerprint.clone();
         let engine = match settings.lftp.transfer_engine {
-            TransferEngine::Lftp => AnyEngine::Lftp(LftpEngine::new(LftpConfig::from_settings(
-                settings,
-                self.known_hosts.clone(),
-            ))),
+            TransferEngine::Lftp => {
+                let mut config = LftpConfig::from_settings(settings, self.known_hosts.clone());
+                // Only a key whose fingerprint is pinned is handed on.
+                config.host_key = pinned.fingerprint.as_ref().and(pinned.public_key.clone());
+                AnyEngine::Lftp(LftpEngine::new(config))
+            }
             // Same login and the same pinned host key as the seedbox scan.
             TransferEngine::Native => {
                 AnyEngine::Native(SftpEngine::new(SftpConfig::new(target.clone())))

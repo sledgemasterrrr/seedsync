@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use seedsync_core::Settings;
 use seedsync_store::Store;
 use seedsync_supervisor::{LftpBackend, SupervisorConfig, SupervisorHandle};
-use seedsync_web::{AppState, LogBuffer, router};
+use seedsync_web::{AppState, HostCheck, LogBuffer, router};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +43,7 @@ fn app_with(settings: Option<Settings>) -> App {
         supervisor: supervisor.clone(),
         logs: logs.clone(),
         config_dir: Some(Arc::new(dir.path().to_path_buf())),
+        hosts: HostCheck::default(),
     });
     App {
         router,
@@ -144,6 +145,60 @@ async fn writes_from_another_site_are_refused() {
         "http://seedsync.local:8800".parse().unwrap(),
     );
     let (s, _, _) = send(&app, req).await;
+    assert_eq!(s, StatusCode::OK);
+    app.supervisor.shutdown().await;
+}
+
+/// DNS rebinding: another site points its own name at this machine. The
+/// request then looks same-origin, so only the Host name gives it away.
+#[tokio::test]
+async fn requests_for_unknown_host_names_are_refused() {
+    let app = app();
+    let rebound = |method: &str, path: &str, body: &Value| {
+        let mut req = json_req(method, path, body);
+        req.headers_mut()
+            .insert(header::HOST, "attacker.example.com:8800".parse().unwrap());
+        req.headers_mut().insert(
+            header::ORIGIN,
+            "http://attacker.example.com:8800".parse().unwrap(),
+        );
+        req
+    };
+    let (s, _, body) = send(
+        &app,
+        rebound(
+            "PUT",
+            "/api/settings",
+            &json!({"Lftp": {"remote_address": "evil"}}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::MISDIRECTED_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("Extra host names"));
+    let mut req = Request::get("/api/status").body(Body::empty()).unwrap();
+    req.headers_mut()
+        .insert(header::HOST, "attacker.example.com".parse().unwrap());
+    let (s, _, _) = send(&app, req).await;
+    assert_eq!(s, StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(
+        app.supervisor.settings().await.unwrap().lftp.remote_address,
+        ""
+    );
+
+    // Listing the name (as for a reverse proxy) lets it through at once.
+    let (s, _) = call(
+        &app,
+        "PUT",
+        "/api/settings",
+        json!({"Web": {"allowed_hosts": "attacker.example.com"}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = send(
+        &app,
+        rebound("POST", "/api/autoqueue/patterns", &json!({"pattern": "x"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     app.supervisor.shutdown().await;
 }
