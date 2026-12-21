@@ -21,7 +21,10 @@ seedbox only needs SSH access.
    - **Appdata** (`/config`): settings and history. To move over from
      SeedSync 0.8.6, point this at the old container's appdata folder.
    - **Downloads** (`/downloads`): where files go.
-4. Apply, then open the web UI from the container's menu.
+4. Optional: fill in **Web UI password** to choose the login password.
+   Left empty, SeedSync makes one up on first start (see
+   [Logging in](#logging-in)).
+5. Apply, then open the web UI from the container's menu.
 
 PUID 99 and PGID 100 (Unraid's `nobody:users`) are set for you, so files
 end up owned the same way as from other Unraid apps. For key login, put
@@ -47,6 +50,7 @@ docker run -d --name seedsync --restart unless-stopped \
 | `/config` | Settings, history, the seedbox's key fingerprint |
 | `/downloads` | Download folder (already filled in on first start) |
 | `/keys` (optional) | Folder with your SSH private key, copied in for key login |
+| `SEEDSYNC_WEB_PASSWORD` (optional) | Web UI password, set on every start (see [Logging in](#logging-in)) |
 
 SeedSync never runs as root inside the container (unless you set
 `PUID=0`). The old way of running 0.8.6, `--user UID:GID` with your
@@ -67,7 +71,15 @@ sudo apt install ./seedsync_*_amd64.deb
 
 It asks which user the service should run as (as 0.8.6 did; change it later
 with `sudo dpkg-reconfigure seedsync`) and starts the `seedsync` service.
-Settings live in that user's `~/.seedsync`. It needs lftp 4.9.3 or newer
+The suggested answer is `seedsync`, a system user made for it with its home
+in `/var/lib/seedsync`; avoid `root`. Settings live in that user's
+`~/.seedsync`.
+
+A new install only answers on the server itself (`127.0.0.1`). To open the
+web UI from other computers, set `SEEDSYNC_BIND=0.0.0.0` in
+`/etc/default/seedsync` and run `sudo systemctl restart seedsync`. An
+upgrade from 1.0.0 keeps answering on every address and keeps the user you
+chose before. It needs lftp 4.9.3 or newer
 (older versions have SFTP bugs that can cut files short). Ubuntu 24.04,
 Debian 12 and Debian 13 ship lftp 4.9.2, so use Docker there.
 
@@ -85,8 +97,46 @@ you visit from reaching SeedSync through your browser (DNS rebinding). If you
 use a reverse proxy or your own domain, open SeedSync by its IP address once,
 go to **Settings, Web page and logs, Extra host names**, and add the name,
 for example `seedsync.example.com` (`*.example.com` covers every sub-domain).
-SeedSync has no login of its own, as in 0.8.6, so only expose it outside
-your network behind a proxy that asks for one.
+If the proxy serves SeedSync over HTTPS, have it send
+`X-Forwarded-Proto: https` so the login cookie is marked secure. Even with
+the login, keep SeedSync inside your network or behind a VPN; don't open
+port 8800 to the internet.
+
+## Logging in
+
+The web UI asks for a password. There is one password and no user name.
+
+- **First start:** SeedSync makes up a password and prints it once in its
+  log, in a box that starts with `SeedSync web UI password`. On Unraid open
+  the container's **Logs**; with Docker run `docker logs seedsync`; with the
+  package run `journalctl -u seedsync`. Log in with it, then pick your own
+  under **Settings, Login**. Until you do, the page shows a reminder.
+- **Set it yourself:** set `SEEDSYNC_WEB_PASSWORD` (the **Web UI password**
+  field in the Unraid template). It is applied on every start, so changing
+  it in the UI only lasts until the next restart.
+- **Forgot it:** run `docker exec -it seedsync seedsync set-password`, type
+  the new one twice, then restart the container. For the package:
+  `sudo -u seedsync seedsync set-password --config-dir /var/lib/seedsync/.seedsync`
+  (use the service's user and its `~/.seedsync`), then
+  `sudo systemctl restart seedsync`.
+
+Five wrong passwords from one address within 15 minutes lock that address
+out for 15 minutes. A login lasts 30 days of not using it; **Log out** in
+Settings ends it, and so does restarting SeedSync.
+
+The Docker image answers on every address (`SEEDSYNC_BIND=0.0.0.0`), since
+Docker's port mapping decides who can reach it. Run straight from the
+binary or the package, SeedSync answers only on `127.0.0.1` unless you set
+`SEEDSYNC_BIND`.
+
+### Upgrading from 1.0.0
+
+1.0.0 had no login. After upgrading, the web UI asks for a password: read
+it from the log as above, or set `SEEDSYNC_WEB_PASSWORD` first. On Unraid,
+an existing container doesn't get the new **Web UI password** field by
+itself: either take the password from **Logs**, or add a variable named
+`SEEDSYNC_WEB_PASSWORD` under **Add another Path, Port, Variable**.
+Nothing else changes: same port, same folders, same settings.
 
 ## Moving over from SeedSync 0.8.6
 

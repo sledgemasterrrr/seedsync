@@ -98,8 +98,15 @@ async fn serve(
         Ok(v) if !v.is_empty() => v
             .parse()
             .map_err(|_| format!("SEEDSYNC_BIND '{v}' is not an IP address"))?,
-        _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        // This computer only unless asked; the Docker image sets 0.0.0.0.
+        _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
+    if bind.is_loopback() {
+        info!(
+            "the web UI only answers on this computer; set SEEDSYNC_BIND=0.0.0.0 to open it from others"
+        );
+    }
+    let auth = crate::password::load(&mut store)?;
 
     let backend = LftpBackend {
         known_hosts: config_dir.join("known_hosts"),
@@ -110,6 +117,7 @@ async fn serve(
         logs,
         config_dir: Some(Arc::new(config_dir)),
         hosts: seedsync_web::HostCheck::new(&settings.web.allowed_hosts),
+        auth,
     };
 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

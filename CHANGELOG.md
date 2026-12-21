@@ -4,6 +4,48 @@ All notable changes to SeedSync Revamped. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Fixes from a security and reliability review of 1.0.0.
+
+### Security
+
+- **The web UI now has a login.** One password, no user name. On first
+  start SeedSync makes one up and prints it once in its log; set your own
+  under Settings, Login, with `SEEDSYNC_WEB_PASSWORD`, or with
+  `seedsync set-password`. Five wrong guesses from one address lock it out
+  for 15 minutes. Upgrading from 1.0.0: see "Upgrading from 1.0.0" in
+  docs/install.md.
+- **Safer address default.** Outside Docker, SeedSync now answers only on
+  `127.0.0.1` unless `SEEDSYNC_BIND` says otherwise. The Docker image still
+  answers on every address. Upgrades of the `.deb` keep `0.0.0.0`.
+- **The `.deb` no longer suggests root.** New installs run as a `seedsync`
+  system user; upgrades keep the user chosen before.
+- **The seedbox's key is checked everywhere.** After the first scan pins the
+  key, the scanner's reconnects, lftp and Settings' Test connection all use
+  the pinned key instead of trusting whatever key answers.
+- **The seedbox password is never saved in a database others can read.** If
+  the database file can't be made private (some network shares ignore
+  permissions), saving the password fails with an explanation instead.
+
+### Fixed
+
+- **Resumed downloads can't mix two files.** The built-in SFTP downloader
+  records which seedbox file (size and modification time) a partial
+  download came from and starts over if it changed. Before finishing, it
+  checks the file didn't change on the seedbox while downloading.
+- **Extraction never leaves half-written or silently replaced files.**
+  Archives unpack into a hidden work folder and are moved in only when
+  complete. Existing files with different contents stop the extraction with
+  a clear message, unless the new **Replace existing files when extracting**
+  setting is on.
+- **An incomplete seedbox listing no longer drops queued downloads.** If the
+  listing stops early or skips unreadable folders, files missing from it
+  are kept instead of being treated as deleted.
+- **Changing the seedbox or folders mid-download can't mix up history.**
+  Downloads, scans and extractions started under the old settings are
+  stopped and their late results ignored.
+
 ## [1.0.0] - 2026-12-21
 
 The first release of SeedSync Revamped: SeedSync v0.8.6 rewritten in Rust,
@@ -64,4 +106,5 @@ same settings, plus a new web UI, faster downloads and automatic recovery.
 - A soak test that runs the release build for hours through outages and
   crash drills and fails on any leak, stall, wrong byte or re-download.
 
+[Unreleased]: https://github.com/sledgemasterrrr/seedsync/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/sledgemasterrrr/seedsync/releases/tag/v1.0.0

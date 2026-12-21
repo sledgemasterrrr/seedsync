@@ -10,8 +10,10 @@ publish.workspace = true
 build = "build.rs"
 
 [dependencies]
+argon2 = "0.6.0"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+rand = "0.10.5"
 rust-embed = { version = "8.14.0", features = ["debug-embed", "mime-guess"] }
 seedsync-core.workspace = true
 seedsync-remote.workspace = true
@@ -19,6 +21,7 @@ seedsync-supervisor.workspace = true
 seedsync-transfer.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 tokio = { version = "1.54.2", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tracing = "0.1.45"

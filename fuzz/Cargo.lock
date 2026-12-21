@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "seedsync-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "seedsync-remote"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rand",
  "russh",
@@ -1600,17 +1600,18 @@ dependencies = [
 
 [[package]]
 name = "seedsync-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rusqlite",
  "seedsync-core",
  "serde_json",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
 name = "seedsync-transfer"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "futures-util",
  "russh-sftp",

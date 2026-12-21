@@ -5,6 +5,7 @@
 mod bench;
 mod health;
 mod owner;
+mod password;
 mod run;
 
 use seedsync_core::Settings;
@@ -18,6 +19,7 @@ Usage:
   seedsync import-legacy --from <OLD_CONFIG_DIR> --config-dir <NEW_CONFIG_DIR>
   seedsync benchmark <NAME> [--runs <N>] [--dir <DIR>] [--config-dir <DIR>]
   seedsync healthcheck [--config-dir <DIR>]
+  seedsync set-password [--config-dir <DIR>]
   seedsync --version
 
 Commands:
@@ -34,9 +36,16 @@ Commands:
                   (seedsync benchmark --help for details).
   healthcheck     Exit 0 if the web UI of a running SeedSync answers (used by
                   the Docker image's health check).
+  set-password    Set the web UI password (read from standard input). Takes
+                  effect when SeedSync next starts.
 
 Environment:
-  SEEDSYNC_BIND   Address the web UI listens on (default 0.0.0.0)
+  SEEDSYNC_BIND   Address the web UI listens on (default 127.0.0.1, this
+                  computer only; the Docker image sets 0.0.0.0)
+  SEEDSYNC_WEB_PASSWORD
+                  Web UI password, applied on every start (at least 8
+                  characters). Without it, the first start makes one up and
+                  prints it to the log once
   SEEDSYNC_DEFAULT_LOCAL_PATH
                   Download folder to use when none is set yet (the Docker
                   image sets /downloads)
@@ -95,6 +104,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("set-password") => match password::main(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::FAILURE
+            }
+        },
         Some("healthcheck") => match health::main(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {

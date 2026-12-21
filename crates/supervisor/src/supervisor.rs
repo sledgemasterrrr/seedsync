@@ -37,6 +37,13 @@ pub const HOST_KEY: &str = "remote_host_key";
 /// ssh is given so it checks the same identity.
 pub const HOST_PUBLIC_KEY: &str = "remote_host_public_key";
 
+/// Store key: the web UI password's Argon2id hash.
+pub const WEB_PASSWORD_HASH: &str = "web_password_hash";
+
+/// Store key: set while the web UI password is the one generated on first
+/// start (the UI asks for a new one).
+pub const WEB_PASSWORD_TEMPORARY: &str = "web_password_temporary";
+
 /// Timings that are not in the settings file.
 #[derive(Debug, Clone)]
 pub struct SupervisorConfig {
@@ -100,6 +107,10 @@ enum Request {
     },
     GetPin {
         reply: oneshot::Sender<PinnedHostKey>,
+    },
+    SaveWebPassword {
+        hash: String,
+        reply: Reply,
     },
     AddPattern {
         pattern: AutoQueuePattern,
@@ -184,6 +195,12 @@ impl SupervisorHandle {
             .await
             .map_err(|_| GONE.to_owned())?;
         rx.await.map_err(|_| GONE.to_owned())
+    }
+
+    /// Saves a new web UI password hash (no longer the generated one).
+    pub async fn save_web_password(&self, hash: String) -> Result<(), String> {
+        self.ask(|reply| Request::SaveWebPassword { hash, reply })
+            .await
     }
 
     /// The seedbox identity pinned so far (empty before the first scan).
@@ -1014,6 +1031,14 @@ impl<F: BackendFactory> Supervisor<F> {
             }
             Request::UpdateSettings { settings, reply } => {
                 let r = self.update_settings(*settings).await;
+                let _ = reply.send(r);
+            }
+            Request::SaveWebPassword { hash, reply } => {
+                let r = self
+                    .store
+                    .set_value(WEB_PASSWORD_HASH, &hash)
+                    .and_then(|()| self.store.remove_value(WEB_PASSWORD_TEMPORARY))
+                    .map_err(|e| format!("could not save the password: {e}"));
                 let _ = reply.send(r);
             }
             Request::GetPin { reply } => {

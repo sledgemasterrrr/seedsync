@@ -1,7 +1,9 @@
 Template: seedsync/username
 Type: string
-Default: root
+Default: seedsync
 Description: User for SeedSync service
- The service will run under this user.
- All transferred files will be owned by this user.
- Settings are kept in this user's ~/.seedsync folder.
+ The service will run under this user. All transferred files will be owned
+ by this user. Settings are kept in this user's ~/.seedsync folder.
+ .
+ The default, "seedsync", is a system user created for it (home
+ /var/lib/seedsync). Running as root is possible but not recommended.

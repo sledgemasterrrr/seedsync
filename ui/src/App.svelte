@@ -2,7 +2,7 @@
   import ConfirmDialog from "./lib/ConfirmDialog.svelte";
   import { ago, duration } from "./lib/format";
   import Icon from "./lib/Icon.svelte";
-  import { go, live, route, setTheme, theme, type Page } from "./lib/state.svelte";
+  import { auth, go, live, route, setTheme, theme, type Page } from "./lib/state.svelte";
   import Toasts from "./lib/Toasts.svelte";
   import About from "./pages/About.svelte";
   import AutoQueue from "./pages/AutoQueue.svelte";
@@ -109,6 +109,18 @@
           is running.
         </div>
       {/if}
+    </div>
+  </div>
+{/if}
+
+{#if auth.temporary}
+  <div class="temppw" role="status">
+    <div class="inner">
+      <Icon name="shield" />
+      <div>
+        You're logged in with the password SeedSync made up on first start.
+        <a href="#/settings" onclick={() => setTimeout(() => document.getElementById("login")?.scrollIntoView(), 50)}>Pick your own</a>.
+      </div>
     </div>
   </div>
 {/if}
@@ -252,6 +264,22 @@
     align-items: flex-start;
     padding-top: 10px;
     padding-bottom: 10px;
+  }
+  .temppw {
+    background: var(--warn-soft);
+    color: var(--warn);
+    border-bottom: 1px solid var(--warn);
+  }
+  .temppw .inner {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+  .temppw a {
+    color: inherit;
+    font-weight: 600;
   }
   main.inner {
     padding-top: 20px;
