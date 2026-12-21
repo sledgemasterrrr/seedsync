@@ -223,8 +223,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+        # The release may already exist if it was published from the GitHub
+        # web page (which is also how the tag gets made there): then the
+        # files and notes are added to it.
         run: |
-          gh release create "$TAG" dist/*.deb dist/SHA256SUMS \
-            --title "SeedSync Revamped ${TAG#v}" \
-            --notes-file notes.md \
-            --verify-tag
+          title="SeedSync Revamped ${TAG#v}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.deb dist/SHA256SUMS --clobber
+            gh release edit "$TAG" --title "$title" --notes-file notes.md
+          else
+            gh release create "$TAG" dist/*.deb dist/SHA256SUMS \
+              --title "$title" --notes-file notes.md --verify-tag
+          fi
