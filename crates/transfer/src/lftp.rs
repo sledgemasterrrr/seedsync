@@ -27,8 +27,9 @@ use tracing::{debug, info, warn};
 pub enum LftpAuth {
     /// Password login. lftp answers ssh's password prompt itself.
     Password(Secret),
-    /// SSH key login. `None` uses ssh's default key files.
-    Key(Option<PathBuf>),
+    /// SSH key login with these key files. Empty leaves the choice to
+    /// ssh, which looks in the home folder of the user in /etc/passwd.
+    Key(Vec<PathBuf>),
 }
 
 /// Connection settings shared by every transfer.
@@ -90,7 +91,15 @@ impl LftpConfig {
     pub fn from_settings(settings: &Settings, known_hosts: PathBuf) -> Self {
         let l = &settings.lftp;
         let auth = if l.use_ssh_key {
-            LftpAuth::Key(None)
+            // The same key files the scan and the native engine use
+            // ($HOME/.ssh). ssh itself ignores $HOME and reads the passwd
+            // home, which differs when, say, the container runs as root.
+            LftpAuth::Key(
+                seedsync_remote::ssh::Auth::default_keys()
+                    .into_iter()
+                    .filter(|k| k.is_file())
+                    .collect(),
+            )
         } else {
             LftpAuth::Password(l.remote_password.clone())
         };
@@ -534,8 +543,8 @@ fn validate(config: &LftpConfig, job: &TransferJob) -> Result<(), TransferError>
         ));
     }
     for path in std::iter::once(&config.known_hosts).chain(match &config.auth {
-        LftpAuth::Key(Some(p)) => Some(p),
-        _ => None,
+        LftpAuth::Key(keys) => keys.iter(),
+        LftpAuth::Password(_) => [].iter(),
     }) {
         let s = path.to_string_lossy();
         if s.contains('"') || has_line_break(&s) || path.to_str().is_none() {
@@ -721,13 +730,11 @@ fn connect_program(config: &LftpConfig) -> String {
                 ]
                 .map(String::from),
             );
-            if let Some(key) = key {
-                args.extend([
-                    "-o".into(),
-                    "IdentitiesOnly=yes".into(),
-                    "-i".into(),
-                    lftp_quote(&key.display().to_string()),
-                ]);
+            if !key.is_empty() {
+                args.extend(["-o".into(), "IdentitiesOnly=yes".into()]);
+            }
+            for k in key {
+                args.extend(["-i".into(), lftp_quote(&k.display().to_string())]);
             }
         }
     }
@@ -896,7 +903,7 @@ mod tests {
         assert!(!s.contains("pw"), "password must not be in the script");
         // Nothing on disk yet: no -c, so lftp saves its status before writing.
         let fresh = build_script(
-            &config(LftpAuth::Key(None)),
+            &config(LftpAuth::Key(Vec::new())),
             &job("new.mkv", false),
             partial::Start::Fresh,
         );
@@ -906,7 +913,7 @@ mod tests {
     #[test]
     fn dir_script() {
         let s = build_script(
-            &config(LftpAuth::Key(None)),
+            &config(LftpAuth::Key(Vec::new())),
             &job("Show S01", true),
             partial::Start::Continue,
         );
@@ -922,11 +929,20 @@ mod tests {
             "{c}"
         );
         assert!(c.contains("PubkeyAuthentication=no"));
-        let k = connect_program(&config(LftpAuth::Key(Some(PathBuf::from(
-            "/config/id key",
-        )))));
+        let k = connect_program(&config(LftpAuth::Key(vec![
+            PathBuf::from("/config/id key"),
+            PathBuf::from("/config/id_rsa"),
+        ])));
         assert!(k.contains(r#"-i "/config/id key""#), "{k}");
+        assert!(k.contains(r#"-i "/config/id_rsa""#), "{k}");
+        assert!(k.contains("IdentitiesOnly=yes"), "{k}");
         assert!(k.contains("BatchMode=yes"));
+        // No key files found: ssh picks, so it isn't told to use none.
+        let none = connect_program(&config(LftpAuth::Key(Vec::new())));
+        assert!(
+            !none.contains("IdentitiesOnly") && !none.contains("-i "),
+            "{none}"
+        );
     }
 
     #[test]
@@ -938,7 +954,7 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_names() {
-        let c = config(LftpAuth::Key(None));
+        let c = config(LftpAuth::Key(Vec::new()));
         for name in ["", ".", "..", "a/b", "line\nbreak"] {
             let err = validate(&c, &job(name, false)).unwrap_err();
             assert_eq!(err.kind, TransferErrorKind::RemoteMissing, "{name:?}");

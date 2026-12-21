@@ -222,6 +222,17 @@ CONTAINERS+=(seedsync-image-keys)
 docker run -d --name seedsync-image-keys --network host \
     -v "$CFG3:/config" -v "$DL3:/downloads" -v "$KEYS:/keys:ro" "$IMAGE" >/dev/null
 wait_downloaded "$DL3" "key login from /keys"
+
+# ---- 3c: the same as root (PUID=0): root's passwd home is /root but
+# SeedSync's is /home/seedsync, and lftp's ssh must still find the key ----
+CFG4="$WORK/c4/config" DL4="$WORK/c4/downloads"
+legacy_config "$CFG4" $((PORT + 3))
+sed -i -e 's/^use_ssh_key = False/use_ssh_key = True/' -e 's/^remote_password = .*/remote_password =/' "$CFG4/settings.cfg"
+mkdir -p "$DL4"
+CONTAINERS+=(seedsync-image-root-keys)
+docker run -d --name seedsync-image-root-keys --network host -e PUID=0 -e PGID=0 \
+    -v "$CFG4:/config" -v "$DL4:/downloads" -v "$KEYS:/keys:ro" "$IMAGE" >/dev/null
+wait_downloaded "$DL4" "key login from /keys as root (PUID=0)"
 docker exec "$SSH_CONTAINER" sed -i '/seedsync-image-test/d' /config/.ssh/authorized_keys
 
 # ---- 4: tools ----

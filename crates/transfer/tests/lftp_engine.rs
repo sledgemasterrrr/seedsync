@@ -401,7 +401,7 @@ async fn no_pinned_key_waits() {
         "127.0.0.1",
         22,
         "x",
-        LftpAuth::Key(None),
+        LftpAuth::Key(Vec::new()),
         dir.path().join("kh"),
     );
     let job = TransferJob {
@@ -446,7 +446,7 @@ async fn key_login() {
     .await;
     c.close().await;
     let mut config = f.config(&s);
-    config.auth = LftpAuth::Key(Some(key));
+    config.auth = LftpAuth::Key(vec![key]);
     LftpEngine::new(config)
         .start(&f.job(AWKWARD, false))
         .await
@@ -525,7 +525,7 @@ async fn missing_lftp_is_reported() {
         "127.0.0.1",
         22,
         "x",
-        LftpAuth::Key(None),
+        LftpAuth::Key(Vec::new()),
         dir.path().join("kh"),
     );
     config.host_key = Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA".into());
