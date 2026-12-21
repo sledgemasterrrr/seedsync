@@ -157,6 +157,33 @@ async fn scan_matches_in_both_listing_modes() {
     expected_top(&scan2.files);
 }
 
+/// A clean listing is complete; one that skipped an unreadable folder still
+/// lists what it could but says it is partial.
+#[tokio::test]
+async fn unreadable_folder_makes_the_listing_partial() {
+    let Some(s) = server() else { return };
+    let mut c = SshClient::new(s.target());
+    let dir = RemoteDir::new(&mut c).await;
+    let q = seedsync_remote::ssh::shell_quote(&dir.path);
+    sh(
+        &mut c,
+        &format!("cd {q} && mkdir -p a/inner b && head -c 9 /dev/zero > b/f"),
+    )
+    .await;
+    let mut scanner = RemoteScanner::new(SshClient::new(s.target()), &dir.path);
+    let scan = scanner.scan().await.unwrap();
+    assert!(scan.complete, "{:?}", scan.warnings);
+    assert!(scan.warnings.is_empty());
+
+    sh(&mut c, &format!("chmod 000 {q}/a")).await;
+    let scan = scanner.scan().await.unwrap();
+    sh(&mut c, &format!("chmod 755 {q}/a")).await;
+    let names: Vec<&str> = scan.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert!(!scan.complete);
+    assert!(!scan.warnings.is_empty());
+}
+
 #[tokio::test]
 async fn missing_remote_folder_is_a_config_error() {
     let Some(s) = server() else { return };

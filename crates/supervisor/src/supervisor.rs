@@ -7,7 +7,7 @@
 //! backoff, pause until fixed, or drop the job, and the user always sees
 //! which one happened and how to fix it.
 
-use crate::backend::{BackendFactory, PinnedHostKey, RemoteLister, Unpacker};
+use crate::backend::{BackendFactory, Listing, PinnedHostKey, RemoteLister, Unpacker};
 use crate::problem::{FixAction, Problem, ProblemId};
 use crate::snapshot::{
     Activity, ExtractView, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot,
@@ -238,7 +238,7 @@ enum Event<R> {
     RemoteScanned {
         generation: u64,
         lister: R,
-        result: Result<Vec<ScannedFile>, RemoteError>,
+        result: Result<Listing, RemoteError>,
         host_key: Option<String>,
         host_public_key: Option<String>,
     },
@@ -332,6 +332,9 @@ struct Supervisor<F: BackendFactory> {
     snapshot_tx: watch::Sender<Arc<Snapshot>>,
 
     remote: Option<Vec<ScannedFile>>,
+    /// True when the last listing was complete. Queued items are only
+    /// dropped for being gone from the seedbox after a complete listing.
+    remote_complete: bool,
     local: Vec<ScannedFile>,
     model: Vec<ModelFile>,
     prev_model_for_autoqueue: Vec<ModelFile>,
@@ -365,6 +368,19 @@ struct Supervisor<F: BackendFactory> {
     next_disk_check: Option<Instant>,
     last_remote_scan_at: Option<i64>,
     dirty: bool,
+}
+
+/// A partial listing (some entries couldn't be read) keeps every entry of
+/// the last listing that it didn't mention, so nothing looks deleted from
+/// the seedbox and nothing queued is dropped because of it.
+fn merge_partial(previous: Vec<ScannedFile>, fresh: Vec<ScannedFile>) -> Vec<ScannedFile> {
+    let mut merged = fresh;
+    for old in previous {
+        if let Err(i) = merged.binary_search_by(|f| f.name.cmp(&old.name)) {
+            merged.insert(i, old);
+        }
+    }
+    merged
 }
 
 /// The seedbox identity saved in the store.
@@ -434,6 +450,7 @@ impl<F: BackendFactory> Supervisor<F> {
             events_rx,
             snapshot_tx,
             remote: None,
+            remote_complete: false,
             local: Vec::new(),
             model: Vec::new(),
             prev_model_for_autoqueue: Vec::new(),
@@ -740,17 +757,23 @@ impl<F: BackendFactory> Supervisor<F> {
 
     fn on_remote_scanned(
         &mut self,
-        result: Result<Vec<ScannedFile>, RemoteError>,
+        result: Result<Listing, RemoteError>,
         host_key: Option<String>,
         host_public_key: Option<String>,
     ) {
         let interval = ms(self.settings.controller.interval_ms_remote_scan);
         match result {
-            Ok(files) => {
+            Ok(listing) => {
                 if self.remote_failures > 0 {
                     self.notice("Connected to the seedbox again".to_owned());
                 }
-                self.remote = Some(files);
+                self.remote_complete = listing.complete;
+                self.remote = Some(if listing.complete {
+                    listing.files
+                } else {
+                    warn!("the seedbox listing skipped some entries; keeping the ones it missed");
+                    merge_partial(self.remote.take().unwrap_or_default(), listing.files)
+                });
                 self.remote_failures = 0;
                 self.remote_state = RemoteState::Connected;
                 self.last_remote_scan_at = Some(unix_now());
@@ -1100,6 +1123,7 @@ impl<F: BackendFactory> Supervisor<F> {
         }
         if connection_changed {
             self.remote = None;
+            self.remote_complete = false;
             self.local.clear();
             self.local_scanned = false;
             self.rebuild_backend();
@@ -1278,12 +1302,14 @@ impl<F: BackendFactory> Supervisor<F> {
                 _ => {}
             }
         }
-        // Items no longer on the seedbox leave the queue.
+        // Items no longer on the seedbox leave the queue, but only when the
+        // last listing was complete: a partial one proves nothing is gone.
         let gone: Vec<String> = self
             .queue
             .iter()
             .filter(|q| {
-                !self.running.contains_key(&q.name)
+                self.remote_complete
+                    && !self.running.contains_key(&q.name)
                     && !self
                         .model_file(&q.name)
                         .is_some_and(ModelFile::exists_remotely)

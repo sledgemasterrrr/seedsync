@@ -8,8 +8,8 @@ use seedsync_extract::ExtractError;
 use seedsync_remote::RemoteError;
 use seedsync_store::Store;
 use seedsync_supervisor::{
-    Backend, BackendFactory, FixAction, PinnedHostKey, ProblemId, ProgressFn, RemoteLister,
-    RemoteState, Snapshot, SupervisorConfig, SupervisorHandle, Unpacker, spawn,
+    Backend, BackendFactory, FixAction, Listing, PinnedHostKey, ProblemId, ProgressFn,
+    RemoteLister, RemoteState, Snapshot, SupervisorConfig, SupervisorHandle, Unpacker, spawn,
 };
 use seedsync_transfer::{
     Engine, StopHandle, Transfer, TransferError, TransferErrorKind as K, TransferJob,
@@ -67,6 +67,8 @@ struct World {
     scan_pins: Vec<Option<String>>,
     /// The pin each backend was built with.
     builds: Vec<PinnedHostKey>,
+    /// Report listings as partial (some entries unreadable).
+    partial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -103,13 +105,20 @@ impl Fake {
 struct FakeLister(Fake, PinnedHostKey);
 
 impl RemoteLister for FakeLister {
-    async fn scan(&mut self) -> Result<Vec<ScannedFile>, RemoteError> {
+    async fn scan(&mut self) -> Result<Listing, RemoteError> {
         self.0.with(|w| {
             w.scans += 1;
             w.scan_pins.push(self.1.fingerprint.clone());
             match w.remote_error {
                 Some(make) => Err(make()),
-                None => Ok(w.remote.clone()),
+                None => {
+                    let mut files = w.remote.clone();
+                    files.sort_by(|a, b| a.name.cmp(&b.name));
+                    Ok(Listing {
+                        files,
+                        complete: !w.partial,
+                    })
+                }
             }
         })
     }
@@ -798,6 +807,60 @@ fn verified_public_key_needs_a_matching_pin() {
         None
     );
     assert_eq!(pin(Some(KEY_FP), None).verified_public_key(), None);
+}
+
+/// Review finding 5: a partial listing that misses a queued item must not
+/// drop it from the queue or make it look deleted; a complete one does.
+#[tokio::test]
+async fn partial_listing_never_drops_queued_items() {
+    let env = Env::new();
+    env.fake
+        .set_remote(vec![file("keep", 10), file("other", 5)]);
+    // Downloads hang so "keep" stays queued behind a full slot.
+    env.fake.plan("other", &[Plan::Hang]);
+    env.fake.plan("keep", &[Plan::Hang]);
+    let mut s = settings(&env.local);
+    s.lftp.num_max_parallel_downloads = nz(1);
+    s.autoqueue.enabled = false;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    let h = env.start();
+    wait_for(&h, "listed", |s| state(s, "keep").is_some()).await;
+    h.command("other", Command::Queue).await.unwrap();
+    h.command("keep", Command::Queue).await.unwrap();
+    wait_for(&h, "both queued", |s| s.queue.len() == 2).await;
+
+    // The seedbox listing now skips "keep" and says it is partial.
+    env.fake.with(|w| {
+        w.partial = true;
+        w.remote.retain(|f| f.name != "keep");
+    });
+    let scans = env.fake.with(|w| w.scans);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while env.fake.with(|w| w.scans) < scans + 3 {
+        assert!(tokio::time::Instant::now() < deadline, "no more scans");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let snap = h.snapshot();
+    assert!(
+        snap.queue.iter().any(|q| q.name == "keep"),
+        "{:#?}",
+        snap.queue
+    );
+    assert!(
+        state(&snap, "keep").is_some(),
+        "kept from the last full listing"
+    );
+
+    // A complete listing without it really is gone.
+    env.fake.with(|w| w.partial = false);
+    wait_for(&h, "dropped after a complete listing", |s| {
+        !s.queue.iter().any(|q| q.name == "keep")
+    })
+    .await;
+    h.shutdown().await;
 }
 
 #[tokio::test]

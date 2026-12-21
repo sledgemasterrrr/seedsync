@@ -13,7 +13,7 @@ pub mod snapshot;
 mod supervisor;
 
 pub use backend::{
-    Backend, BackendFactory, LftpBackend, PinnedHostKey, ProgressFn, RemoteLister,
+    Backend, BackendFactory, LftpBackend, Listing, PinnedHostKey, ProgressFn, RemoteLister,
     SevenZipUnpacker, Unpacker,
 };
 pub use problem::{FixAction, Problem, ProblemId};

@@ -35,6 +35,32 @@ pub struct RemoteScan {
     pub files: Vec<ScannedFile>,
     /// Entries that could not be read (permissions, vanished mid-scan).
     pub warnings: Vec<String>,
+    /// True when the listing command finished cleanly (exit 0), so a name
+    /// missing from `files` really is gone from the seedbox. `false` when
+    /// `find` finished but skipped entries it couldn't read: the names it
+    /// did list are real, but a missing name proves nothing.
+    pub complete: bool,
+}
+
+/// How far a listing command got, from its exit status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finished {
+    /// Exit 0: every entry was listed.
+    Complete,
+    /// Exit 1 with output: `find` walked everything but couldn't read some
+    /// entries (permissions, a file removed mid-scan).
+    SkippedSome,
+    /// Anything else: killed, cut off, timed out or failed outright. The
+    /// output may stop part-way, so it isn't used at all.
+    Failed,
+}
+
+fn finished(exit: Option<u32>, has_output: bool) -> Finished {
+    match exit {
+        Some(0) => Finished::Complete,
+        Some(1) if has_output => Finished::SkippedSome,
+        _ => Finished::Failed,
+    }
 }
 
 /// Scans one folder on the seedbox.
@@ -101,13 +127,22 @@ impl RemoteScanner {
             .filter(|l| !l.trim().is_empty())
             .map(str::to_owned)
             .collect();
-        if !out.success() && out.stdout.is_empty() && !warnings.is_empty() {
-            return Err(RemoteError::CommandFailed {
-                command: "scan".to_owned(),
-                exit: out.exit_status,
-                stderr: out.stderr_text(),
-            });
-        }
+        let complete = match finished(out.exit_status, !out.stdout.is_empty()) {
+            Finished::Complete => true,
+            Finished::SkippedSome => false,
+            Finished::Failed => {
+                let stderr = out.stderr_text();
+                return Err(RemoteError::CommandFailed {
+                    command: "scan".to_owned(),
+                    exit: out.exit_status,
+                    stderr: if stderr.is_empty() {
+                        "the listing stopped before it finished".to_owned()
+                    } else {
+                        stderr
+                    },
+                });
+            }
+        };
         let (entries, mut parse_warnings) = match mode {
             ListMode::GnuFind => parse_gnu_find(&out.stdout),
             ListMode::FindStat => parse_find_stat(&out.stdout),
@@ -116,6 +151,7 @@ impl RemoteScanner {
         Ok(RemoteScan {
             files: build_tree(entries),
             warnings: parse_warnings,
+            complete,
         })
     }
 
@@ -320,6 +356,21 @@ garbage\0";
         assert_eq!(entries[1].path, "dir/a|b.txt");
         assert_eq!(entries[1].size, 5);
         assert_eq!(warnings.len(), 1);
+    }
+
+    /// Review finding 5: a listing that was cut off (no exit status, a
+    /// signal, a failure) must never count as complete, even with output.
+    #[test]
+    fn only_a_clean_exit_is_a_complete_listing() {
+        assert_eq!(finished(Some(0), true), Finished::Complete);
+        assert_eq!(finished(Some(0), false), Finished::Complete);
+        assert_eq!(finished(Some(1), true), Finished::SkippedSome);
+        assert_eq!(finished(Some(1), false), Finished::Failed);
+        assert_eq!(finished(None, true), Finished::Failed);
+        assert_eq!(finished(None, false), Finished::Failed);
+        assert_eq!(finished(Some(2), true), Finished::Failed);
+        assert_eq!(finished(Some(137), true), Finished::Failed);
+        assert_eq!(finished(Some(NO_DIR_EXIT), true), Finished::Failed);
     }
 
     #[test]

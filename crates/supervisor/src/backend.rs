@@ -10,10 +10,21 @@ use std::future::Future;
 use std::path::PathBuf;
 use tokio::sync::watch;
 
+/// One listing of the seedbox folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// Top-level files and folders, sorted by name.
+    pub files: Vec<ScannedFile>,
+    /// True only when the listing finished cleanly, so a name missing from
+    /// `files` is really gone. A partial listing (some entries unreadable)
+    /// never removes anything.
+    pub complete: bool,
+}
+
 /// Lists the seedbox folder.
 pub trait RemoteLister: Send + 'static {
     /// One scan of the top-level entries.
-    fn scan(&mut self) -> impl Future<Output = Result<Vec<ScannedFile>, RemoteError>> + Send;
+    fn scan(&mut self) -> impl Future<Output = Result<Listing, RemoteError>> + Send;
 
     /// The host key fingerprint seen on the last connection, to pin it.
     fn host_key(&mut self) -> Option<String>;
@@ -31,12 +42,15 @@ pub trait RemoteLister: Send + 'static {
 }
 
 impl RemoteLister for RemoteScanner {
-    async fn scan(&mut self) -> Result<Vec<ScannedFile>, RemoteError> {
+    async fn scan(&mut self) -> Result<Listing, RemoteError> {
         let scan = RemoteScanner::scan(self).await?;
         for w in &scan.warnings {
             tracing::warn!(warning = %w, "remote scan");
         }
-        Ok(scan.files)
+        Ok(Listing {
+            files: scan.files,
+            complete: scan.complete,
+        })
     }
 
     fn host_key(&mut self) -> Option<String> {
