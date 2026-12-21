@@ -48,6 +48,14 @@ pub enum StoreError {
     /// A setting value was invalid.
     #[error(transparent)]
     Setting(#[from] SettingError),
+    /// The database file can't be made readable by its owner only, so a
+    /// password is not written to it.
+    #[error(
+        "the seedbox password was not saved: {path} can't be made private to its owner ({detail}). \
+         Keep the config folder on a disk that supports Linux file permissions (not a network share \
+         or FAT/exFAT drive), or log in with an SSH key instead of a password"
+    )]
+    NotPrivate { path: PathBuf, detail: String },
 }
 
 /// What happened while opening the store.
@@ -91,6 +99,11 @@ pub struct QueueEntry {
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    /// The database file; `None` for an in-memory store.
+    path: Option<PathBuf>,
+    /// Test hook: pretend making the file private fails.
+    #[cfg(test)]
+    fail_private: bool,
 }
 
 impl Store {
@@ -122,14 +135,18 @@ impl Store {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let mut conn = Connection::open_in_memory()?;
         schema::migrate(&mut conn, Path::new(":memory:"))?;
-        Ok(Self { conn })
+        Ok(Self::with(conn, None))
     }
 
     fn open_file(path: &Path) -> Result<Self, StoreError> {
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        restrict_permissions(path);
+        if let Err((p, e)) = restrict_permissions(path) {
+            // Opening still works (the app must start to show the problem);
+            // saving a password refuses instead.
+            tracing::warn!(path = %p.display(), error = %e, "could not make the database private");
+        }
         conn.pragma_update(None, "synchronous", "FULL")?;
         let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         if check != "ok" {
@@ -139,7 +156,44 @@ impl Store {
             )));
         }
         schema::migrate(&mut conn, path)?;
-        Ok(Self { conn })
+        Ok(Self::with(conn, Some(path.to_owned())))
+    }
+
+    fn with(conn: Connection, path: Option<PathBuf>) -> Self {
+        Self {
+            conn,
+            path,
+            #[cfg(test)]
+            fail_private: false,
+        }
+    }
+
+    /// Fails unless the database (and its `-wal` and `-shm` files) is
+    /// readable by its owner only. Checked right before a password is
+    /// written, so a password never lands in a file others can read.
+    fn ensure_private(&self) -> Result<(), StoreError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        if self.fail_private {
+            return Err(StoreError::NotPrivate {
+                path: path.clone(),
+                detail: "test".into(),
+            });
+        }
+        restrict_permissions(path).map_err(|(p, e)| StoreError::NotPrivate {
+            path: p,
+            detail: e.to_string(),
+        })
+    }
+
+    fn check_before_saving(&self, settings: &Settings) -> Result<(), StoreError> {
+        if settings.lftp.remote_password.is_empty() {
+            Ok(())
+        } else {
+            self.ensure_private()
+        }
     }
 
     // ---- settings ----
@@ -170,7 +224,11 @@ impl Store {
     }
 
     /// Saves every setting in one transaction.
+    ///
+    /// A non-empty seedbox password is only written if the database is
+    /// private to its owner ([`StoreError::NotPrivate`] otherwise).
     pub fn save_settings(&mut self, settings: &Settings) -> Result<(), StoreError> {
+        self.check_before_saving(settings)?;
         let tx = self.conn.transaction()?;
         write_settings(&tx, settings)?;
         tx.commit()?;
@@ -187,6 +245,7 @@ impl Store {
     ) -> Result<Settings, StoreError> {
         let (mut settings, _) = self.load_settings()?;
         settings.set(section, key, value)?;
+        self.check_before_saving(&settings)?;
         let stored = settings.get(section, key)?;
         self.conn.execute(
             "INSERT INTO settings (section, key, value) VALUES (?1, ?2, ?3)
@@ -425,24 +484,38 @@ fn is_damage(err: &StoreError) -> bool {
 
 /// The database holds the seedbox password, so only its owner may read it.
 /// SQLite gives the `-wal` and `-shm` files the database's permissions;
-/// existing ones are fixed too. A file system that can't do this (some
-/// network shares) only gets a warning.
-fn restrict_permissions(path: &Path) {
+/// existing ones are fixed too. Fails with the first file that can't be made
+/// private, or whose permissions don't stick (some network shares and FAT
+/// drives accept the change but ignore it).
+fn restrict_permissions(path: &Path) -> Result<(), (PathBuf, std::io::Error)> {
     use std::os::unix::fs::PermissionsExt;
     let name = path.as_os_str().to_owned();
     for suffix in ["", "-wal", "-shm"] {
         let mut p = name.clone();
         p.push(suffix);
-        let p = std::path::PathBuf::from(p);
+        let p = PathBuf::from(p);
         let Ok(meta) = std::fs::metadata(&p) else {
             continue;
         };
-        if meta.permissions().mode() & 0o077 != 0
-            && let Err(e) = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
-        {
-            tracing::warn!(path = %p.display(), error = %e, "could not make the database private");
+        if meta.permissions().mode() & 0o077 == 0 {
+            continue;
+        }
+        let fixed = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+            .and_then(|()| std::fs::metadata(&p))
+            .and_then(|m| {
+                if m.permissions().mode() & 0o077 == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(
+                        "the file system ignored the permission change",
+                    ))
+                }
+            });
+        if let Err(e) = fixed {
+            return Err((p, e));
         }
     }
+    Ok(())
 }
 
 /// Renames a damaged database and its side files to the first free
@@ -508,6 +581,53 @@ mod tests {
                 assert_eq!(m.permissions().mode() & 0o777, 0o600, "{}", p.display());
             }
         }
+    }
+
+    /// Review finding 7: a password is never written to a database others
+    /// could read. Other settings still save.
+    #[test]
+    fn password_is_not_saved_when_the_database_cannot_be_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = Store::open(dir.path()).unwrap();
+        store.fail_private = true;
+        let mut s = Settings::default();
+        s.lftp.remote_address = "seedbox.example".into();
+        store.save_settings(&s).unwrap();
+        s.lftp.remote_password = seedsync_core::Secret::new("hunter2");
+        let err = store.save_settings(&s).unwrap_err();
+        assert!(matches!(err, StoreError::NotPrivate { .. }), "{err}");
+        assert!(!err.to_string().contains("hunter2"));
+        assert!(err.to_string().contains("SSH key"), "{err}");
+        let err = store
+            .set_setting("Lftp", "remote_password", "hunter2")
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotPrivate { .. }), "{err}");
+        let (saved, _) = store.load_settings().unwrap();
+        assert!(saved.lftp.remote_password.is_empty());
+        assert_eq!(saved.lftp.remote_address, "seedbox.example");
+        let raw: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM settings WHERE value LIKE '%hunter2%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw, 0);
+    }
+
+    #[test]
+    fn permissions_are_fixed_and_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(restrict_permissions(&path).is_ok());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // A missing file is fine (nothing to protect yet).
+        assert!(restrict_permissions(&dir.path().join("nope.db")).is_ok());
     }
 
     #[test]
