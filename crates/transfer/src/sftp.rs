@@ -899,9 +899,53 @@ async fn same_bytes(
     ranges: &[Span],
     stop: &watch::Receiver<bool>,
 ) -> Result<bool, TransferError> {
+    let mut attempt = 0;
+    loop {
+        let conn = connect_with_retries(pool, stop).await?;
+        let result = compare_samples(&conn, item, part, ranges).await;
+        if !retry_on_new_conn(pool, conn, &result, &mut attempt, stop).await? {
+            return result;
+        }
+    }
+}
+
+/// After a check on a pooled connection: gives a working connection back,
+/// and closes a broken one and says whether to try again on a new one
+/// (with backoff). A connection that the seedbox or the network dropped,
+/// such as an idle one left in the pool, must not fail the download.
+async fn retry_on_new_conn<T>(
+    pool: &Pool,
+    conn: Conn,
+    result: &Result<T, TransferError>,
+    attempt: &mut u32,
+    stop: &watch::Receiver<bool>,
+) -> Result<bool, TransferError> {
+    match result {
+        Ok(_) => {
+            pool.put_back(conn);
+            Ok(false)
+        }
+        Err(e) => {
+            conn.close().await;
+            if is_fatal(e) || *attempt >= pool.config.max_retries {
+                return Ok(false);
+            }
+            debug!(error = %e, attempt = *attempt, "connection lost; checking again on a new one");
+            backoff(&pool.config, *attempt, stop).await?;
+            *attempt += 1;
+            Ok(true)
+        }
+    }
+}
+
+async fn compare_samples(
+    conn: &Conn,
+    item: &Item,
+    part: &Path,
+    ranges: &[Span],
+) -> Result<bool, TransferError> {
     let shown = String::from_utf8_lossy(&item.remote).into_owned();
-    let conn = connect_with_retries(pool, stop).await?;
-    let result = async {
+    {
         let handle = conn
             .sftp
             .open(
@@ -949,9 +993,6 @@ async fn same_bytes(
         let _ = conn.sftp.close(handle).await;
         outcome.map(|()| same)
     }
-    .await;
-    pool.put_back(conn);
-    result
 }
 
 /// Checks that the seedbox file is still the one this download started
@@ -962,11 +1003,20 @@ async fn still_same_source(
     stop: &watch::Receiver<bool>,
 ) -> Result<bool, TransferError> {
     let shown = String::from_utf8_lossy(&item.remote).into_owned();
-    let conn = connect_with_retries(pool, stop).await?;
-    let attrs = conn.sftp.stat(item.remote.as_slice()).await;
-    pool.put_back(conn);
-    let attrs = attrs.map_err(|e| from_sftp(&shown, &e))?.attrs;
-    Ok(attrs.size.unwrap_or(0) == item.size && (item.mtime.is_none() || attrs.mtime == item.mtime))
+    let mut attempt = 0;
+    loop {
+        let conn = connect_with_retries(pool, stop).await?;
+        let result = conn
+            .sftp
+            .stat(item.remote.as_slice())
+            .await
+            .map_err(|e| from_sftp(&shown, &e));
+        if !retry_on_new_conn(pool, conn, &result, &mut attempt, stop).await? {
+            let attrs = result?.attrs;
+            return Ok(attrs.size.unwrap_or(0) == item.size
+                && (item.mtime.is_none() || attrs.mtime == item.mtime));
+        }
+    }
 }
 
 async fn blocking<T: Send + 'static>(

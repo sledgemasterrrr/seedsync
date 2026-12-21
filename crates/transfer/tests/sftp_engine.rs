@@ -355,16 +355,21 @@ async fn file_changed_on_the_seedbox_mid_download_is_fetched_again() {
     let Some(s) = server() else { return };
     let f = fixture(&s).await;
     let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
-    proxy.set_latency(3);
+    // Slow enough that 40 MB can't finish before the change below.
+    proxy.set_latency(50);
     let t = SftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port))
         .start(&f.job("big.bin", false))
         .await
         .unwrap();
     let waiter = tokio::spawn(t.wait());
     wait_for_bytes(&f.downloads(), "big.bin", 512 * 1024).await;
+    // Hold the download (it can't finish while each chunk takes a second)
+    // so the change lands mid-download even on a fast machine.
+    proxy.set_latency(1000);
     let mut c = SshClient::new(s.target());
     let p = seedsync_remote::ssh::shell_quote(&format!("{}/big.bin", f.remote_root));
     sh(&mut c, &format!("touch -d '2001-02-03 04:05:06' {p}")).await;
+    assert!(!waiter.is_finished(), "finished before the change");
     c.close().await;
     proxy.set_latency(0);
     let err = waiter.await.unwrap().unwrap_err();
