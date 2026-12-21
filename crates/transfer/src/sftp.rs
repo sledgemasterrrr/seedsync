@@ -10,6 +10,11 @@
 //! Partial downloads use lftp's own `.lftp-pget-status` file, so progress
 //! shows the same way, and a download started with one engine can be
 //! finished by the other. Everything goes over SSH with the pinned host key.
+//!
+//! A resume only keeps bytes from the same seedbox file: its size and date
+//! are recorded next to the partial file, a partial without that record
+//! (made by lftp) has samples of its bytes compared with the seedbox, and
+//! the seedbox file is checked again right before the file is finished.
 
 use crate::error::{TransferError, TransferErrorKind};
 use crate::lftp::{StopHandle, TransferJob, check_free_space, validate_name};
@@ -330,6 +335,10 @@ async fn run_job(
     }
     result
 }
+
+/// How much of a partial file without a source record is compared with
+/// the seedbox at each sample point.
+const SAMPLE_BYTES: u64 = 64 * 1024;
 
 /// One file to fetch.
 struct Item {
@@ -703,40 +712,261 @@ fn save_status(status: &Path, size: u64, missing: &[Span]) -> std::io::Result<()
     std::fs::rename(&tmp, status)
 }
 
-/// Works out what is missing from what is on disk, like `pget -c`.
-fn resume_point(part: &Path, status: &Path, size: u64) -> std::io::Result<(Vec<Span>, bool)> {
-    let whole = vec![Span {
-        pos: 0,
-        limit: size,
-    }];
-    let on_disk = match std::fs::metadata(part) {
-        Ok(m) => Some(m.len()),
+/// Which seedbox file a partial download belongs to: its size and date.
+/// Saved next to the partial file, so a resume never mixes bytes of two
+/// different files that happen to share a name (or a length).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Source {
+    size: u64,
+    mtime: Option<u32>,
+}
+
+impl Source {
+    fn record(&self) -> String {
+        let mtime = self.mtime.map_or_else(|| "-".to_owned(), |t| t.to_string());
+        format!("seedsync-source 1\nsize={}\nmtime={mtime}\n", self.size)
+    }
+}
+
+/// Where the [`Source`] of `part` is saved. Hidden, and ending in the
+/// status suffix so the scans never list it.
+fn source_path(part: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".seedsync-source-");
+    name.push(part.file_name().unwrap_or_default());
+    name.push(LFTP_STATUS_SUFFIX);
+    part.with_file_name(name)
+}
+
+/// Saves the source record atomically.
+fn save_source(path: &Path, source: Source) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, source.record())?;
+    std::fs::rename(&tmp, path)
+}
+
+fn remove_if_there(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// What to do with what is already on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Resume {
+    /// Ranges still to fetch.
+    missing: Vec<Span>,
+    /// Throw away what is on disk first.
+    restart: bool,
+    /// What is on disk is known to come from this seedbox file (its saved
+    /// source matches, or its date does for a complete file). When false
+    /// and something is kept, the kept bytes are compared with the seedbox
+    /// before carrying on.
+    trusted: bool,
+}
+
+/// Works out what is missing from what is on disk, like `pget -c`, but only
+/// keeps bytes that belong to the same seedbox file: a saved source record
+/// for another size or date starts over.
+fn resume_point(part: &Path, status: &Path, source: Source) -> std::io::Result<Resume> {
+    let size = source.size;
+    let whole = || {
+        vec![Span {
+            pos: 0,
+            limit: size,
+        }]
+    };
+    let restart = || Resume {
+        missing: whole(),
+        restart: true,
+        trusted: true,
+    };
+    let meta = match std::fs::metadata(part) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Resume {
+                missing: whole(),
+                restart: false,
+                trusted: true,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    let len = meta.len();
+    let saved = match std::fs::read_to_string(source_path(part)) {
+        Ok(text) => Some(text == source.record()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let Some(len) = on_disk else {
-        return Ok((whole, false));
-    };
+    if saved == Some(false) {
+        // Recorded for another version of the file.
+        return Ok(restart());
+    }
+    let trusted = saved == Some(true);
     if let Ok(text) = std::fs::read_to_string(status) {
         if let Some((s, missing)) = parse_status(&text)
             && s == size
         {
-            return Ok((missing, false));
+            return Ok(Resume {
+                missing,
+                restart: false,
+                trusted,
+            });
         }
         // A status file for another size: the seedbox file changed.
-        return Ok((whole, true));
+        return Ok(restart());
     }
     Ok(match len.cmp(&size) {
-        std::cmp::Ordering::Less => (
-            vec![Span {
+        std::cmp::Ordering::Less => Resume {
+            missing: vec![Span {
                 pos: len,
                 limit: size,
             }],
-            false,
-        ),
-        std::cmp::Ordering::Equal => (Vec::new(), false),
-        std::cmp::Ordering::Greater => (whole, true),
+            restart: false,
+            trusted,
+        },
+        std::cmp::Ordering::Equal => {
+            // A finished file gets the seedbox's date.
+            let same_date = source.mtime.is_some_and(|t| {
+                meta.modified()
+                    .ok()
+                    .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                    .is_some_and(|d| d.as_secs() == u64::from(t))
+            });
+            Resume {
+                missing: Vec::new(),
+                restart: false,
+                trusted: trusted || same_date,
+            }
+        }
+        std::cmp::Ordering::Greater => restart(),
     })
+}
+
+/// The ranges of `[0, size)` that are already downloaded.
+fn done_ranges(size: u64, missing: &[Span]) -> Vec<Span> {
+    let mut done = Vec::new();
+    let mut pos = 0;
+    for m in missing {
+        if m.pos > pos {
+            done.push(Span { pos, limit: m.pos });
+        }
+        pos = pos.max(m.limit);
+    }
+    if pos < size {
+        done.push(Span { pos, limit: size });
+    }
+    done
+}
+
+/// Up to four sample ranges of at most `block` bytes from the downloaded
+/// ranges: the start and end of the first and of the last one.
+fn samples(done: &[Span], block: u64) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    let ends = match done {
+        [] => return out,
+        [only] => vec![*only],
+        [first, .., last] => vec![*first, *last],
+    };
+    for r in ends {
+        for s in [
+            Span {
+                pos: r.pos,
+                limit: r.limit.min(r.pos + block),
+            },
+            Span {
+                pos: r.limit.saturating_sub(block).max(r.pos),
+                limit: r.limit,
+            },
+        ] {
+            if s.left() > 0 && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Compares sample ranges of the partial file with the seedbox file. Used
+/// when a partial file has no source record (lftp made it, or an older
+/// SeedSync), so a resume is still tied to the right file's bytes.
+async fn same_bytes(
+    pool: &Arc<Pool>,
+    item: &Item,
+    part: &Path,
+    ranges: &[Span],
+    stop: &watch::Receiver<bool>,
+) -> Result<bool, TransferError> {
+    let shown = String::from_utf8_lossy(&item.remote).into_owned();
+    let conn = connect_with_retries(pool, stop).await?;
+    let result = async {
+        let handle = conn
+            .sftp
+            .open(
+                item.remote.as_slice(),
+                OpenFlags::READ,
+                FileAttributes::empty(),
+            )
+            .await
+            .map_err(|e| from_sftp(&shown, &e))?
+            .handle;
+        let mut same = true;
+        let mut outcome = Ok(());
+        for r in ranges {
+            let mut remote = Vec::with_capacity(r.left() as usize);
+            while (remote.len() as u64) < r.left() {
+                let offset = r.pos + remote.len() as u64;
+                let want = (r.left() - remote.len() as u64).min(u64::from(conn.read_len)) as u32;
+                match conn.sftp.read(handle.clone(), offset, want).await {
+                    Ok(d) if !d.data.is_empty() => remote.extend_from_slice(&d.data),
+                    // The seedbox file is shorter than the range: different.
+                    Ok(_) => break,
+                    Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break,
+                    Err(e) => {
+                        outcome = Err(from_sftp(&shown, &e));
+                        break;
+                    }
+                }
+            }
+            if outcome.is_err() {
+                break;
+            }
+            let (path, pos, len) = (part.to_owned(), r.pos, r.left() as usize);
+            let local = blocking(move || {
+                let f = std::fs::File::open(&path)?;
+                let mut buf = vec![0u8; len];
+                f.read_exact_at(&mut buf, pos)?;
+                Ok(buf)
+            })
+            .await;
+            if local.ok().as_deref() != Some(remote.as_slice()) {
+                same = false;
+                break;
+            }
+        }
+        let _ = conn.sftp.close(handle).await;
+        outcome.map(|()| same)
+    }
+    .await;
+    pool.put_back(conn);
+    result
+}
+
+/// Checks that the seedbox file is still the one this download started
+/// from, right before the download is finished off.
+async fn still_same_source(
+    pool: &Arc<Pool>,
+    item: &Item,
+    stop: &watch::Receiver<bool>,
+) -> Result<bool, TransferError> {
+    let shown = String::from_utf8_lossy(&item.remote).into_owned();
+    let conn = connect_with_retries(pool, stop).await?;
+    let attrs = conn.sftp.stat(item.remote.as_slice()).await;
+    pool.put_back(conn);
+    let attrs = attrs.map_err(|e| from_sftp(&shown, &e))?.attrs;
+    Ok(attrs.size.unwrap_or(0) == item.size && (item.mtime.is_none() || attrs.mtime == item.mtime))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -763,21 +993,49 @@ async fn fetch_file(
     let status = suffixed(&part, LFTP_STATUS_SUFFIX);
     let size = item.size;
 
-    // Already here and complete (temp mode: under the final name).
+    // Already here and complete (temp mode: under the final name), with
+    // the seedbox's date that a finished download gets.
     if use_temp
         && let Ok(m) = tokio::fs::metadata(&item.local).await
         && m.len() == size
+        && item.mtime.is_none_or(|t| {
+            m.modified()
+                .ok()
+                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                .is_some_and(|d| d.as_secs() == u64::from(t))
+        })
         && !tokio::fs::try_exists(&status).await.unwrap_or(false)
     {
         return Ok(());
     }
 
+    let source = Source {
+        size,
+        mtime: item.mtime,
+    };
+    let source_file = source_path(&part);
     let (part2, status2) = (part.clone(), status.clone());
-    let (mut missing, restart) = blocking(move || resume_point(&part2, &status2, size))
+    let Resume {
+        mut missing,
+        mut restart,
+        trusted,
+    } = blocking(move || resume_point(&part2, &status2, source))
         .await
         .map_err(|e| from_local(&part, &e))?;
     missing.retain(|s| s.left() > 0);
-    let (part2, status2) = (part.clone(), status.clone());
+    if !restart && !trusted {
+        let check = samples(&done_ranges(size, &missing), SAMPLE_BYTES);
+        if !check.is_empty() && !same_bytes(pool, item, &part, &check, &stop).await? {
+            warn!(file = %shown, "the partial file doesn't match the seedbox's; starting it again");
+            restart = true;
+            missing = vec![Span {
+                pos: 0,
+                limit: size,
+            }];
+            missing.retain(|s| s.left() > 0);
+        }
+    }
+    let (part2, status2, source2) = (part.clone(), status.clone(), source_file.clone());
     let file = blocking(move || {
         let f = std::fs::OpenOptions::new()
             .create(true)
@@ -786,8 +1044,12 @@ async fn fetch_file(
             .open(&part2)?;
         if restart {
             f.set_len(0)?;
+            remove_if_there(&status2)?;
         }
         if !missing.is_empty() {
+            // Recorded before any byte is written, so a resume can always
+            // tell which seedbox file these bytes came from.
+            save_source(&source2, source)?;
             save_status(&status2, size, &missing)?;
         }
         Ok((Arc::new(f), missing))
@@ -879,6 +1141,17 @@ async fn fetch_file(
         // Workers that failed after everything arrived don't matter.
     }
 
+    // The seedbox file must still be the one these bytes came from: if it
+    // was replaced or changed while downloading, start again.
+    if !still_same_source(pool, item, &stop).await? {
+        let source_file = source_file.clone();
+        let _ = blocking(move || remove_if_there(&source_file)).await;
+        return Err(err(
+            TransferErrorKind::Temporary,
+            format!("{shown} changed on the seedbox while downloading; it will be fetched again"),
+        ));
+    }
+
     // Complete: exact size, no status file, the seedbox's date, final name.
     let (local, mtime) = (item.local.clone(), item.mtime);
     blocking(move || {
@@ -886,14 +1159,13 @@ async fn fetch_file(
         if let Some(t) = mtime {
             let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(t)));
         }
+        file.sync_all()?;
         drop(file);
-        match std::fs::remove_file(&status) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        remove_if_there(&status)?;
         if use_temp {
             std::fs::rename(&part, &local)?;
         }
+        remove_if_there(&source_file)?;
         Ok(())
     })
     .await
@@ -1169,28 +1441,41 @@ mod tests {
         assert!(!p.is_done());
     }
 
+    fn resume(missing: Vec<Span>, restart: bool, trusted: bool) -> Resume {
+        Resume {
+            missing,
+            restart,
+            trusted,
+        }
+    }
+
     #[test]
     fn resume_matches_pget_c() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("f");
         let status = dir.path().join("f.lftp-pget-status");
+        let src = |size| Source { size, mtime: None };
         // Nothing yet.
         assert_eq!(
-            resume_point(&part, &status, 10).unwrap(),
-            (vec![span(0, 10)], false)
+            resume_point(&part, &status, src(10)).unwrap(),
+            resume(vec![span(0, 10)], false, true)
         );
-        // A plain partial file continues at its end.
+        // A plain partial file continues at its end, once its bytes are
+        // checked (no source record).
         std::fs::write(&part, [0; 4]).unwrap();
         assert_eq!(
-            resume_point(&part, &status, 10).unwrap(),
-            (vec![span(4, 10)], false)
+            resume_point(&part, &status, src(10)).unwrap(),
+            resume(vec![span(4, 10)], false, false)
         );
-        // Complete.
-        assert_eq!(resume_point(&part, &status, 4).unwrap(), (vec![], false));
+        // Complete (no date to go by, so checked too).
+        assert_eq!(
+            resume_point(&part, &status, src(4)).unwrap(),
+            resume(vec![], false, false)
+        );
         // Bigger than the seedbox's: start over.
         assert_eq!(
-            resume_point(&part, &status, 3).unwrap(),
-            (vec![span(0, 3)], true)
+            resume_point(&part, &status, src(3)).unwrap(),
+            resume(vec![span(0, 3)], true, true)
         );
         // The status file wins.
         std::fs::write(
@@ -1199,13 +1484,85 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            resume_point(&part, &status, 10).unwrap(),
-            (vec![span(2, 5), span(7, 10)], false)
+            resume_point(&part, &status, src(10)).unwrap(),
+            resume(vec![span(2, 5), span(7, 10)], false, false)
         );
         // A status file for another size means the file changed.
         assert_eq!(
-            resume_point(&part, &status, 12).unwrap(),
-            (vec![span(0, 12)], true)
+            resume_point(&part, &status, src(12)).unwrap(),
+            resume(vec![span(0, 12)], true, true)
+        );
+    }
+
+    /// Review finding 3: a resume is tied to the seedbox file's size and
+    /// date, not just the byte count.
+    #[test]
+    fn resume_needs_the_same_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f");
+        let status = dir.path().join("f.lftp-pget-status");
+        let v1 = Source {
+            size: 10,
+            mtime: Some(1_000),
+        };
+        std::fs::write(&part, [7; 4]).unwrap();
+        std::fs::write(&status, "size=10\n0.pos=4\n0.limit=10\n").unwrap();
+        save_source(&source_path(&part), v1).unwrap();
+        // Same file: carry on, trusted.
+        assert_eq!(
+            resume_point(&part, &status, v1).unwrap(),
+            resume(vec![span(4, 10)], false, true)
+        );
+        // Same size, new date (replaced on the seedbox): start over.
+        let v2 = Source {
+            size: 10,
+            mtime: Some(2_000),
+        };
+        assert_eq!(
+            resume_point(&part, &status, v2).unwrap(),
+            resume(vec![span(0, 10)], true, true)
+        );
+        // A complete file with the seedbox's date is trusted without a record.
+        std::fs::remove_file(source_path(&part)).unwrap();
+        std::fs::remove_file(&status).unwrap();
+        std::fs::write(&part, [7; 10]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&part)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000))
+            .unwrap();
+        assert_eq!(
+            resume_point(&part, &status, v1).unwrap(),
+            resume(vec![], false, true)
+        );
+        assert_eq!(
+            resume_point(&part, &status, v2).unwrap(),
+            resume(vec![], false, false)
+        );
+        // The record is hidden from scans like the status file.
+        let name = source_path(&part);
+        let name = name.file_name().unwrap().to_string_lossy();
+        assert!(
+            name.starts_with('.') && name.ends_with(LFTP_STATUS_SUFFIX),
+            "{name}"
+        );
+    }
+
+    #[test]
+    fn done_ranges_and_samples() {
+        assert_eq!(done_ranges(10, &[span(0, 10)]), vec![]);
+        assert_eq!(done_ranges(10, &[]), vec![span(0, 10)]);
+        assert_eq!(
+            done_ranges(10, &[span(2, 5), span(7, 9)]),
+            vec![span(0, 2), span(5, 7), span(9, 10)]
+        );
+        assert_eq!(samples(&[], 4), vec![]);
+        assert_eq!(samples(&[span(0, 3)], 4), vec![span(0, 3)]);
+        assert_eq!(samples(&[span(0, 100)], 4), vec![span(0, 4), span(96, 100)]);
+        assert_eq!(
+            samples(&[span(0, 10), span(20, 30), span(50, 60)], 4),
+            vec![span(0, 4), span(6, 10), span(50, 54), span(56, 60)]
         );
     }
 
