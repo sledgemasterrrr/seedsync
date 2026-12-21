@@ -119,6 +119,19 @@ pub struct PinnedHostKey {
     pub public_key: Option<String>,
 }
 
+impl PinnedHostKey {
+    /// The saved public key, but only if it really is the pinned key: its
+    /// own fingerprint must equal the pinned fingerprint. Anything else
+    /// (no pin, a key from another server, a damaged value) gives `None`, so
+    /// lftp's ssh is never told to trust a key the scan didn't check.
+    pub fn verified_public_key(&self) -> Option<String> {
+        let pinned = self.fingerprint.as_deref()?;
+        let key = self.public_key.as_deref()?;
+        (seedsync_remote::public_key_fingerprint(key).as_deref() == Some(pinned))
+            .then(|| key.trim().to_owned())
+    }
+}
+
 /// Builds a backend from settings and the pinned host key (if one was saved).
 pub trait BackendFactory: Send + 'static {
     /// The engine type.
@@ -165,8 +178,8 @@ impl BackendFactory for LftpBackend {
         let engine = match settings.lftp.transfer_engine {
             TransferEngine::Lftp => {
                 let mut config = LftpConfig::from_settings(settings, self.known_hosts.clone());
-                // Only a key whose fingerprint is pinned is handed on.
-                config.host_key = pinned.fingerprint.as_ref().and(pinned.public_key.clone());
+                // Only a key whose fingerprint is the pinned one is handed on.
+                config.host_key = pinned.verified_public_key();
                 AnyEngine::Lftp(LftpEngine::new(config))
             }
             // Same login and the same pinned host key as the seedbox scan.

@@ -26,11 +26,17 @@ struct App {
 }
 
 fn app_with(settings: Option<Settings>) -> App {
+    app_with_store(|store| {
+        if let Some(s) = settings {
+            store.save_settings(&s).unwrap();
+        }
+    })
+}
+
+fn app_with_store(prepare: impl FnOnce(&mut Store)) -> App {
     let dir = tempfile::tempdir().unwrap();
     let (mut store, _) = Store::open(dir.path()).unwrap();
-    if let Some(s) = settings {
-        store.save_settings(&s).unwrap();
-    }
+    prepare(&mut store);
     let supervisor = seedsync_supervisor::spawn(
         store,
         LftpBackend {
@@ -353,6 +359,44 @@ async fn test_connection_reports_a_plain_failure() {
             .is_empty()
     );
     app.supervisor.shutdown().await;
+}
+
+/// Review finding: the Settings test built an unpinned connection, so it
+/// said "Connected" to a server whose key no longer matched. For the saved
+/// server it now checks the pinned key, like the scanner.
+#[tokio::test]
+async fn test_connection_checks_the_pinned_host_key() {
+    let Some(server) = seedsync_test_support::server() else {
+        return;
+    };
+    let real = seedsync_remote::public_key_fingerprint(&server.public_key().await).unwrap();
+    let settings = {
+        let mut s = Settings::default();
+        for (k, v) in [
+            ("remote_address", server.host.clone()),
+            ("remote_port", server.port.to_string()),
+            ("remote_username", server.user.clone()),
+            ("remote_password", server.password.clone()),
+            ("remote_path", "/config".to_owned()),
+            ("local_path", "/tmp/seedsync-web-test".to_owned()),
+        ] {
+            s.set("Lftp", k, &v).unwrap();
+        }
+        s
+    };
+    for (pin, ok) in [("SHA256:not-this-server", false), (real.as_str(), true)] {
+        let app = app_with_store(|store| {
+            store.save_settings(&settings).unwrap();
+            store.set_value(seedsync_supervisor::HOST_KEY, pin).unwrap();
+        });
+        let (s, body) = call(&app, "POST", "/api/settings/test", json!({})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(body["ok"], ok, "pin {pin}: {body}");
+        if !ok {
+            assert_eq!(body["step"], "hostkeychanged", "{body}");
+        }
+        app.supervisor.shutdown().await;
+    }
 }
 
 #[tokio::test]

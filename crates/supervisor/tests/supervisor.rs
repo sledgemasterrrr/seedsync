@@ -59,6 +59,14 @@ struct World {
     max_unpacking: usize,
     deleted_remote: Vec<String>,
     engines_used: Vec<TransferEngine>,
+    /// The host key the fake seedbox shows (`SHA256:fake` when unset).
+    host_key: Option<String>,
+    /// Its public key line, if any.
+    host_public_key: Option<String>,
+    /// The pinned fingerprint each scan ran with.
+    scan_pins: Vec<Option<String>>,
+    /// The pin each backend was built with.
+    builds: Vec<PinnedHostKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,12 +100,13 @@ impl Fake {
 }
 
 #[derive(Debug)]
-struct FakeLister(Fake);
+struct FakeLister(Fake, PinnedHostKey);
 
 impl RemoteLister for FakeLister {
     async fn scan(&mut self) -> Result<Vec<ScannedFile>, RemoteError> {
         self.0.with(|w| {
             w.scans += 1;
+            w.scan_pins.push(self.1.fingerprint.clone());
             match w.remote_error {
                 Some(make) => Err(make()),
                 None => Ok(w.remote.clone()),
@@ -105,7 +114,14 @@ impl RemoteLister for FakeLister {
         })
     }
     fn host_key(&mut self) -> Option<String> {
-        Some("SHA256:fake".into())
+        Some(
+            self.0
+                .with(|w| w.host_key.clone())
+                .unwrap_or_else(|| "SHA256:fake".into()),
+        )
+    }
+    fn host_public_key(&mut self) -> Option<String> {
+        self.0.with(|w| w.host_public_key.clone())
     }
     async fn disconnect(&mut self) {}
     async fn delete(&mut self, name: &str) -> Result<(), RemoteError> {
@@ -258,10 +274,11 @@ impl BackendFactory for Fake {
     type Engine = FakeEngine;
     type Lister = FakeLister;
     type Unpacker = FakeUnpacker;
-    fn build(&self, settings: &Settings, _: &PinnedHostKey) -> Backend<FakeEngine, FakeLister> {
+    fn build(&self, settings: &Settings, pin: &PinnedHostKey) -> Backend<FakeEngine, FakeLister> {
+        self.with(|w| w.builds.push(pin.clone()));
         Backend {
             engine: FakeEngine(self.clone(), settings.lftp.transfer_engine),
-            lister: FakeLister(self.clone()),
+            lister: FakeLister(self.clone(), pin.clone()),
         }
     }
     fn forget_host_key(&self) -> std::io::Result<()> {
@@ -694,6 +711,93 @@ async fn changed_host_key_needs_the_user_to_accept() {
     wait_for(&h, "connected", |s| s.remote == RemoteState::Connected).await;
     assert!(env.fake.with(|w| w.forgot_key));
     h.shutdown().await;
+}
+
+/// An OpenSSH key line and its `ssh-keygen -lf` fingerprint.
+const KEY_LINE: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPe7a8CXyCuRiHah+8O0+sEkfW7YscvvreugN9RMwkYy";
+const KEY_FP: &str = "SHA256:CUQjfaMYilS+QcHyMCHx8TkCIP1kRUIldVH1He7fpdM";
+
+/// Review finding: after the first pin only the engine was rebuilt, so the
+/// scanner reconnected unpinned. Every scan after the first must run with
+/// the pin, and the engine gets the matching public key.
+#[tokio::test]
+async fn first_pin_applies_to_the_scanner_and_the_engine() {
+    let env = Env::new();
+    env.fake.with(|w| {
+        w.host_key = Some(KEY_FP.into());
+        w.host_public_key = Some(KEY_LINE.into());
+    });
+    let h = env.start();
+    wait_for(&h, "connected", |s| s.remote == RemoteState::Connected).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while env.fake.with(|w| w.scans) < 4 {
+        assert!(tokio::time::Instant::now() < deadline, "no more scans");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    h.shutdown().await;
+    let (pins, builds) = env.fake.with(|w| (w.scan_pins.clone(), w.builds.clone()));
+    assert_eq!(pins[0], None, "the very first scan has nothing to pin yet");
+    assert!(
+        pins[1..].iter().all(|p| p.as_deref() == Some(KEY_FP)),
+        "later scans must be pinned: {pins:?}"
+    );
+    let last = builds.last().unwrap();
+    assert_eq!(last.fingerprint.as_deref(), Some(KEY_FP));
+    assert_eq!(last.verified_public_key().as_deref(), Some(KEY_LINE));
+
+    // A restart loads the same pin for the first scan.
+    let h = env.start();
+    wait_for(&h, "connected", |s| s.remote == RemoteState::Connected).await;
+    h.shutdown().await;
+    let first_after_restart = env.fake.with(|w| w.scan_pins[pins.len()].clone());
+    assert_eq!(first_after_restart.as_deref(), Some(KEY_FP));
+}
+
+/// A public key whose fingerprint isn't the pinned one is never saved or
+/// handed to lftp.
+#[tokio::test]
+async fn public_key_that_does_not_match_the_pin_is_ignored() {
+    let env = Env::new();
+    env.fake.with(|w| {
+        w.host_key = Some("SHA256:someone-else".into());
+        w.host_public_key = Some(KEY_LINE.into());
+    });
+    let h = env.start();
+    wait_for(&h, "connected", |s| s.remote == RemoteState::Connected).await;
+    h.shutdown().await;
+    let builds = env.fake.with(|w| w.builds.clone());
+    assert!(builds.iter().all(|b| b.public_key.is_none()), "{builds:?}");
+    let (store, _) = Store::open(&env.config_dir).unwrap();
+    assert_eq!(
+        store.value("remote_host_key").unwrap().as_deref(),
+        Some("SHA256:someone-else")
+    );
+    assert_eq!(store.value("remote_host_public_key").unwrap(), None);
+}
+
+#[test]
+fn verified_public_key_needs_a_matching_pin() {
+    let pin = |fp: Option<&str>, key: Option<&str>| PinnedHostKey {
+        fingerprint: fp.map(Into::into),
+        public_key: key.map(Into::into),
+    };
+    assert_eq!(
+        pin(Some(KEY_FP), Some(KEY_LINE))
+            .verified_public_key()
+            .as_deref(),
+        Some(KEY_LINE)
+    );
+    assert_eq!(pin(None, Some(KEY_LINE)).verified_public_key(), None);
+    assert_eq!(
+        pin(Some("SHA256:x"), Some(KEY_LINE)).verified_public_key(),
+        None
+    );
+    assert_eq!(
+        pin(Some(KEY_FP), Some("garbage")).verified_public_key(),
+        None
+    );
+    assert_eq!(pin(Some(KEY_FP), None).verified_public_key(), None);
 }
 
 #[tokio::test]

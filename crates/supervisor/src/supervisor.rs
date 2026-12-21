@@ -98,6 +98,9 @@ enum Request {
     GetSettings {
         reply: oneshot::Sender<Settings>,
     },
+    GetPin {
+        reply: oneshot::Sender<PinnedHostKey>,
+    },
     AddPattern {
         pattern: AutoQueuePattern,
         reply: Reply,
@@ -178,6 +181,16 @@ impl SupervisorHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Request::GetSettings { reply })
+            .await
+            .map_err(|_| GONE.to_owned())?;
+        rx.await.map_err(|_| GONE.to_owned())
+    }
+
+    /// The seedbox identity pinned so far (empty before the first scan).
+    pub async fn pinned_host_key(&self) -> Result<PinnedHostKey, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Request::GetPin { reply })
             .await
             .map_err(|_| GONE.to_owned())?;
         rx.await.map_err(|_| GONE.to_owned())
@@ -311,6 +324,9 @@ struct Supervisor<F: BackendFactory> {
     engine: Arc<F::Engine>,
     lister: Option<F::Lister>,
     generation: u64,
+    /// The seedbox identity in force, kept in memory too so a failed save
+    /// never leaves the next connection unpinned.
+    pin: PinnedHostKey,
     events_tx: mpsc::Sender<Event<F::Lister>>,
     events_rx: mpsc::Receiver<Event<F::Lister>>,
     snapshot_tx: watch::Sender<Arc<Snapshot>>,
@@ -383,7 +399,8 @@ impl<F: BackendFactory> Supervisor<F> {
         for e in bad {
             warn!(error = %e, "ignored a bad stored setting");
         }
-        let backend = factory.build(&settings, &pinned_key(&store));
+        let pin = pinned_key(&store);
+        let backend = factory.build(&settings, &pin);
         let unpacker = Arc::new(factory.unpacker());
         let (events_tx, events_rx) = mpsc::channel(256);
         let now = Instant::now();
@@ -412,6 +429,7 @@ impl<F: BackendFactory> Supervisor<F> {
             engine: Arc::new(backend.engine),
             lister: Some(backend.lister),
             generation: 0,
+            pin,
             events_tx,
             events_rx,
             snapshot_tx,
@@ -745,31 +763,7 @@ impl<F: BackendFactory> Supervisor<F> {
                 ] {
                     self.clear_problem(&id);
                 }
-                let mut pinned_changed = false;
-                if let Some(key) = host_key
-                    && self.store.value(HOST_KEY).ok().flatten().is_none()
-                {
-                    info!(%key, "pinning the seedbox host key");
-                    if let Err(e) = self.store.set_value(HOST_KEY, &key) {
-                        self.set_problem(Problem::database(e.to_string()));
-                    }
-                    pinned_changed = true;
-                }
-                // The scan just checked this key against the pinned
-                // fingerprint, so lftp's ssh can be given the same key.
-                if let Some(public) = host_public_key
-                    && self.store.value(HOST_PUBLIC_KEY).ok().flatten().as_ref() != Some(&public)
-                {
-                    if let Err(e) = self.store.set_value(HOST_PUBLIC_KEY, &public) {
-                        self.set_problem(Problem::database(e.to_string()));
-                    }
-                    pinned_changed = true;
-                }
-                if pinned_changed {
-                    // Downloads from now on check the same key.
-                    self.engine =
-                        Arc::new(self.factory.build(&self.settings, &self.pinned()).engine);
-                }
+                self.update_pin(host_key, host_public_key);
             }
             Err(e) => {
                 let detail = e.to_string();
@@ -946,6 +940,9 @@ impl<F: BackendFactory> Supervisor<F> {
                 let r = self.update_settings(*settings).await;
                 let _ = reply.send(r);
             }
+            Request::GetPin { reply } => {
+                let _ = reply.send(self.pin.clone());
+            }
             Request::GetSettings { reply } => {
                 self.dirty = false;
                 let _ = reply.send(self.settings.clone());
@@ -1062,12 +1059,7 @@ impl<F: BackendFactory> Supervisor<F> {
                 self.notice(format!("Removed '{name}' from the queue"));
             }
             FixAction::AcceptNewHostKey => {
-                for key in [HOST_KEY, HOST_PUBLIC_KEY] {
-                    self.store.remove_value(key).map_err(|e| e.to_string())?;
-                }
-                self.factory
-                    .forget_host_key()
-                    .map_err(|e| format!("could not reset the saved host key: {e}"))?;
+                self.forget_pin()?;
                 self.clear_problem(&ProblemId::HostKeyChanged);
                 self.rebuild_backend();
                 self.notice("Accepted the seedbox's new identity".into());
@@ -1102,9 +1094,9 @@ impl<F: BackendFactory> Supervisor<F> {
         self.settings = settings;
         if address_changed {
             // A different server has a different key.
-            let _ = self.store.remove_value(HOST_KEY);
-            let _ = self.store.remove_value(HOST_PUBLIC_KEY);
-            let _ = self.factory.forget_host_key();
+            if let Err(e) = self.forget_pin() {
+                warn!(error = %e, "could not forget the old server's host key");
+            }
         }
         if connection_changed {
             self.remote = None;
@@ -1136,7 +1128,61 @@ impl<F: BackendFactory> Supervisor<F> {
 
     /// The seedbox identity saved so far.
     fn pinned(&self) -> PinnedHostKey {
-        pinned_key(&self.store)
+        self.pin.clone()
+    }
+
+    /// Pins the identity a successful scan saw. The first scan pins the
+    /// fingerprint; the public key (for lftp's ssh) is kept only when its
+    /// fingerprint is the pinned one. When the pin changes, the scanner and
+    /// the engine are both rebuilt, so every later connection (a reconnect
+    /// of the scanner included) checks the same key.
+    fn update_pin(&mut self, host_key: Option<String>, host_public_key: Option<String>) {
+        let mut pin = self.pin.clone();
+        if pin.fingerprint.is_none()
+            && let Some(key) = host_key
+        {
+            info!(%key, "pinning the seedbox host key");
+            if let Err(e) = self.store.set_value(HOST_KEY, &key) {
+                self.set_problem(Problem::database(e.to_string()));
+            }
+            pin.fingerprint = Some(key);
+        }
+        if let Some(public) = host_public_key {
+            let candidate = PinnedHostKey {
+                fingerprint: pin.fingerprint.clone(),
+                public_key: Some(public),
+            };
+            match candidate.verified_public_key() {
+                Some(public) if pin.public_key.as_ref() != Some(&public) => {
+                    if let Err(e) = self.store.set_value(HOST_PUBLIC_KEY, &public) {
+                        self.set_problem(Problem::database(e.to_string()));
+                    }
+                    pin.public_key = Some(public);
+                }
+                Some(_) => {}
+                None => warn!("the seedbox's public key doesn't match the pinned fingerprint"),
+            }
+        }
+        if pin != self.pin {
+            self.pin = pin;
+            let backend = self.factory.build(&self.settings, &self.pin);
+            self.engine = Arc::new(backend.engine);
+            if let Some(mut old) = self.lister.replace(backend.lister) {
+                tokio::spawn(async move { old.disconnect().await });
+            }
+        }
+    }
+
+    /// Forgets the seedbox identity (a new server, or a key change the user
+    /// accepted).
+    fn forget_pin(&mut self) -> Result<(), String> {
+        self.pin = PinnedHostKey::default();
+        for key in [HOST_KEY, HOST_PUBLIC_KEY] {
+            self.store.remove_value(key).map_err(|e| e.to_string())?;
+        }
+        self.factory
+            .forget_host_key()
+            .map_err(|e| format!("could not reset the saved host key: {e}"))
     }
 
     fn rebuild_backend(&mut self) {

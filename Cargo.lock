@@ -2093,6 +2093,7 @@ dependencies = [
  "seedsync-remote",
  "seedsync-store",
  "seedsync-supervisor",
+ "seedsync-test-support",
  "seedsync-transfer",
  "serde",
  "serde_json",

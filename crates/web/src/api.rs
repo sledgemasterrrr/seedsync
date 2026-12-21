@@ -270,6 +270,10 @@ async fn test_connection(
     Json(patch): Json<SettingsPatch>,
 ) -> ApiResult<Response> {
     let current = s.supervisor.settings().await.map_err(ApiError::bad)?;
+    let current_server = (
+        current.lftp.remote_address.clone(),
+        current.lftp.remote_port,
+    );
     let settings = match apply_patch(current, &patch) {
         Ok(v) => v,
         Err(errors) => {
@@ -289,6 +293,16 @@ async fn test_connection(
     }
     let mut target = seedsync_remote::SshTarget::from_settings(&settings);
     target.connect_timeout = Duration::from_secs(15);
+    // Same server as the saved settings: check it against the pinned key,
+    // exactly like the scanner does. A new address has no pin yet.
+    if same_server(&current_server, &settings) {
+        target.pinned_host_key = s
+            .supervisor
+            .pinned_host_key()
+            .await
+            .map_err(ApiError::bad)?
+            .fingerprint;
+    }
     let mut scanner = seedsync_remote::RemoteScanner::new(
         seedsync_remote::SshClient::new(target),
         settings.lftp.remote_path.clone(),
@@ -308,6 +322,13 @@ async fn test_connection(
         }
     };
     Ok(Json(body).into_response())
+}
+
+/// True when `settings` point at the same seedbox (address and port) as
+/// the saved ones, so the saved host key applies. Same rule the supervisor
+/// uses to drop the pin when the server changes.
+fn same_server(saved: &(String, std::num::NonZeroU16), settings: &Settings) -> bool {
+    saved.0 == settings.lftp.remote_address && saved.1 == settings.lftp.remote_port
 }
 
 async fn file_command(
