@@ -1634,8 +1634,17 @@ mod tests {
         f.write_all_at(&vec![1u8; 200_000], 0).unwrap();
         f.write_all_at(&vec![2u8; 300_000], 6 * mib).unwrap();
         f.set_len(12 * mib).unwrap();
-        let (missing, restart) = resume_point(&part, &status, 12 * mib).unwrap();
-        assert!(!restart);
+        let r = resume_point(
+            &part,
+            &status,
+            Source {
+                size: 12 * mib,
+                mtime: None,
+            },
+        )
+        .unwrap();
+        assert!(!r.restart);
+        let missing = r.missing;
         assert_eq!(missing.len(), 1);
         assert!(missing[0].pos <= 200_000, "{missing:?}");
         assert_eq!(missing[0].limit, 12 * mib);
