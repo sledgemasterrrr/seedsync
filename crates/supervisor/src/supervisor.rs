@@ -242,14 +242,21 @@ enum Event<R> {
         host_key: Option<String>,
         host_public_key: Option<String>,
     },
-    LocalScanned(Result<Vec<ScannedFile>, String>),
-    Progress(Vec<(String, Option<ScannedFile>)>),
+    LocalScanned {
+        config: u64,
+        result: Result<Vec<ScannedFile>, String>,
+    },
+    Progress {
+        config: u64,
+        entries: Vec<(String, Option<ScannedFile>)>,
+    },
     Started {
         name: String,
         stop: StopHandle,
     },
     Ended {
         name: String,
+        config: u64,
         result: Result<(), TransferError>,
     },
     ExtractProgress {
@@ -258,10 +265,12 @@ enum Event<R> {
     },
     ExtractEnded {
         name: String,
+        config: u64,
         result: Result<(), ExtractError>,
     },
     Deleted {
         name: String,
+        config: u64,
         on_seedbox: bool,
         result: Result<(), String>,
     },
@@ -270,6 +279,8 @@ enum Event<R> {
 #[derive(Debug)]
 struct Extracting {
     name: String,
+    /// The settings generation it started under.
+    config: u64,
     percent: Option<u8>,
     stop: watch::Sender<bool>,
 }
@@ -284,6 +295,8 @@ struct QueueItem {
 
 #[derive(Debug)]
 struct Running {
+    /// The settings generation it started under.
+    config: u64,
     stop: Option<StopHandle>,
     stop_reason: Option<StopReason>,
     started: Instant,
@@ -298,6 +311,8 @@ enum StopReason {
     Stalled,
     Restart,
     Shutdown,
+    /// The server or a folder changed; its result no longer applies.
+    SettingsChanged,
 }
 
 /// Starts the supervisor on the current tokio runtime.
@@ -324,6 +339,11 @@ struct Supervisor<F: BackendFactory> {
     engine: Arc<F::Engine>,
     lister: Option<F::Lister>,
     generation: u64,
+    /// Bumped when the server, login or a folder changes. Every job and
+    /// scan carries the generation it started under, and results from an
+    /// older one are dropped, so they can't touch the new setup's history,
+    /// queue or file lists.
+    config_generation: u64,
     /// The seedbox identity in force, kept in memory too so a failed save
     /// never leaves the next connection unpinned.
     pin: PinnedHostKey,
@@ -445,6 +465,7 @@ impl<F: BackendFactory> Supervisor<F> {
             engine: Arc::new(backend.engine),
             lister: Some(backend.lister),
             generation: 0,
+            config_generation: 0,
             pin,
             events_tx,
             events_rx,
@@ -608,6 +629,7 @@ impl<F: BackendFactory> Supervisor<F> {
         let path = PathBuf::from(&self.settings.lftp.local_path);
         let temp = self.settings.lftp.use_temp_file;
         let tx = self.events_tx.clone();
+        let config = self.config_generation;
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 LocalScanner::new(path, temp)
@@ -617,7 +639,7 @@ impl<F: BackendFactory> Supervisor<F> {
             })
             .await
             .unwrap_or_else(|e| Err(format!("local scan crashed: {e}")));
-            let _ = tx.send(Event::LocalScanned(result)).await;
+            let _ = tx.send(Event::LocalScanned { config, result }).await;
         });
     }
 
@@ -631,6 +653,7 @@ impl<F: BackendFactory> Supervisor<F> {
             self.settings.lftp.use_temp_file,
         );
         let tx = self.events_tx.clone();
+        let config = self.config_generation;
         tokio::spawn(async move {
             let entries = tokio::task::spawn_blocking(move || {
                 names
@@ -643,7 +666,7 @@ impl<F: BackendFactory> Supervisor<F> {
             })
             .await
             .unwrap_or_default();
-            let _ = tx.send(Event::Progress(entries)).await;
+            let _ = tx.send(Event::Progress { config, entries }).await;
         });
     }
 
@@ -682,8 +705,12 @@ impl<F: BackendFactory> Supervisor<F> {
                 self.lister = Some(lister);
                 self.on_remote_scanned(result, host_key, host_public_key);
             }
-            Event::LocalScanned(result) => {
+            Event::LocalScanned { config, result } => {
                 self.scanning_local = false;
+                if config != self.config_generation {
+                    // Scanned the old download folder.
+                    return;
+                }
                 self.next_local_scan =
                     Instant::now() + ms(self.settings.controller.interval_ms_local_scan);
                 match result {
@@ -698,8 +725,11 @@ impl<F: BackendFactory> Supervisor<F> {
                     }
                 }
             }
-            Event::Progress(entries) => {
+            Event::Progress { config, entries } => {
                 self.measuring = false;
+                if config != self.config_generation {
+                    return;
+                }
                 self.next_progress =
                     Instant::now() + ms(self.settings.controller.interval_ms_downloading_scan);
                 let now = Instant::now();
@@ -738,7 +768,11 @@ impl<F: BackendFactory> Supervisor<F> {
                     r.stop = Some(stop);
                 }
             }
-            Event::Ended { name, result } => self.on_transfer_ended(name, result),
+            Event::Ended {
+                name,
+                config,
+                result,
+            } => self.on_transfer_ended(name, config, result),
             Event::ExtractProgress { name, percent } => {
                 if let Some(x) = self.extracting.as_mut()
                     && x.name == name
@@ -746,12 +780,22 @@ impl<F: BackendFactory> Supervisor<F> {
                     x.percent = Some(percent);
                 }
             }
-            Event::ExtractEnded { name, result } => self.on_extract_ended(name, result),
+            Event::ExtractEnded {
+                name,
+                config,
+                result,
+            } => self.on_extract_ended(name, config, result),
             Event::Deleted {
                 name,
+                config,
                 on_seedbox,
                 result,
-            } => self.on_deleted(name, on_seedbox, result),
+            } => {
+                self.deleting.remove(&name);
+                if config == self.config_generation {
+                    self.on_deleted(name, on_seedbox, result);
+                }
+            }
         }
     }
 
@@ -836,10 +880,17 @@ impl<F: BackendFactory> Supervisor<F> {
         self.set_problem(problem);
     }
 
-    fn on_transfer_ended(&mut self, name: String, result: Result<(), TransferError>) {
+    fn on_transfer_ended(&mut self, name: String, config: u64, result: Result<(), TransferError>) {
+        if !self.running.get(&name).is_some_and(|r| r.config == config) {
+            return;
+        }
         let Some(run) = self.running.remove(&name) else {
             return;
         };
+        if config != self.config_generation {
+            info!(%name, "a download from before the settings change ended; ignoring its result");
+            return;
+        }
         let elapsed = run.started.elapsed();
         match result {
             Ok(()) => {
@@ -865,7 +916,9 @@ impl<F: BackendFactory> Supervisor<F> {
                     self.remove_from_queue(name);
                     self.notice(format!("Stopped '{name}'"));
                 }
-                Some(StopReason::Restart) | Some(StopReason::Shutdown) => {}
+                Some(StopReason::Restart)
+                | Some(StopReason::Shutdown)
+                | Some(StopReason::SettingsChanged) => {}
                 Some(StopReason::Stalled) | None => {
                     self.retry_later(name, "stopped making progress".into())
                 }
@@ -1122,6 +1175,17 @@ impl<F: BackendFactory> Supervisor<F> {
             }
         }
         if connection_changed {
+            // Jobs started for the old server or folders stop, and their
+            // results are ignored when they arrive.
+            self.config_generation += 1;
+            let names: Vec<String> = self.running.keys().cloned().collect();
+            for name in &names {
+                self.stop_running(name, StopReason::SettingsChanged);
+            }
+            if let Some(x) = &self.extracting {
+                let _ = x.stop.send(true);
+            }
+            self.extract_queue.clear();
             self.remote = None;
             self.remote_complete = false;
             self.local.clear();
@@ -1338,6 +1402,7 @@ impl<F: BackendFactory> Supervisor<F> {
         self.running.insert(
             name.clone(),
             Running {
+                config: self.config_generation,
                 stop: None,
                 stop_reason: None,
                 started: now,
@@ -1349,6 +1414,7 @@ impl<F: BackendFactory> Supervisor<F> {
         info!(%name, is_dir, "starting download");
         let engine = self.engine.clone();
         let tx = self.events_tx.clone();
+        let config = self.config_generation;
         tokio::spawn(async move {
             let result = match engine.start(&job).await {
                 Ok(t) => {
@@ -1362,7 +1428,13 @@ impl<F: BackendFactory> Supervisor<F> {
                 }
                 Err(e) => Err(e),
             };
-            let _ = tx.send(Event::Ended { name, result }).await;
+            let _ = tx
+                .send(Event::Ended {
+                    name,
+                    config,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -1396,8 +1468,10 @@ impl<F: BackendFactory> Supervisor<F> {
             return;
         };
         let (stop_tx, stop_rx) = watch::channel(false);
+        let config = self.config_generation;
         self.extracting = Some(Extracting {
             name: name.clone(),
+            config,
             percent: None,
             stop: stop_tx,
         });
@@ -1420,13 +1494,28 @@ impl<F: BackendFactory> Supervisor<F> {
             let result = unpacker
                 .unpack(local_root, name.clone(), out_base, progress, stop_rx)
                 .await;
-            let _ = tx.send(Event::ExtractEnded { name, result }).await;
+            let _ = tx
+                .send(Event::ExtractEnded {
+                    name,
+                    config,
+                    result,
+                })
+                .await;
         });
     }
 
-    fn on_extract_ended(&mut self, name: String, result: Result<(), ExtractError>) {
-        if self.extracting.as_ref().is_some_and(|x| x.name == name) {
+    fn on_extract_ended(&mut self, name: String, config: u64, result: Result<(), ExtractError>) {
+        if self
+            .extracting
+            .as_ref()
+            .is_some_and(|x| x.name == name && x.config == config)
+        {
             self.extracting = None;
+        }
+        if config != self.config_generation {
+            info!(%name, "an extraction from before the settings change ended; ignoring its result");
+            self.dirty = true;
+            return;
         }
         match result {
             Ok(()) => {
@@ -1474,6 +1563,7 @@ impl<F: BackendFactory> Supervisor<F> {
         }
         let path = PathBuf::from(&self.settings.lftp.local_path).join(name);
         let tx = self.events_tx.clone();
+        let config = self.config_generation;
         let name = name.to_owned();
         info!(%name, "deleting local copy");
         tokio::spawn(async move {
@@ -1492,6 +1582,7 @@ impl<F: BackendFactory> Supervisor<F> {
             let _ = tx
                 .send(Event::Deleted {
                     name,
+                    config,
                     on_seedbox: false,
                     result,
                 })
@@ -1512,6 +1603,7 @@ impl<F: BackendFactory> Supervisor<F> {
         // never waits for (or disturbs) a scan.
         let mut lister = self.factory.build(&self.settings, &self.pinned()).lister;
         let tx = self.events_tx.clone();
+        let config = self.config_generation;
         let name = name.to_owned();
         info!(%name, "deleting on the seedbox");
         tokio::spawn(async move {
@@ -1520,6 +1612,7 @@ impl<F: BackendFactory> Supervisor<F> {
             let _ = tx
                 .send(Event::Deleted {
                     name,
+                    config,
                     on_seedbox: true,
                     result,
                 })
@@ -1530,7 +1623,6 @@ impl<F: BackendFactory> Supervisor<F> {
     }
 
     fn on_deleted(&mut self, name: String, on_seedbox: bool, result: Result<(), String>) {
-        self.deleting.remove(&name);
         let place = if on_seedbox {
             "the seedbox"
         } else {
@@ -1830,8 +1922,10 @@ impl<F: BackendFactory> Supervisor<F> {
                         r.stop = Some(stop);
                     }
                 }
-                Ok(Some(Event::Ended { name, .. })) => {
-                    self.running.remove(&name);
+                Ok(Some(Event::Ended { name, config, .. })) => {
+                    if self.running.get(&name).is_some_and(|r| r.config == config) {
+                        self.running.remove(&name);
+                    }
                 }
                 Ok(Some(Event::ExtractEnded { .. })) => self.extracting = None,
                 Ok(Some(_)) => {}

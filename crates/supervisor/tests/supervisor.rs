@@ -31,6 +31,9 @@ enum Plan {
     Fail(K),
     /// Write nothing and wait until stopped.
     Hang,
+    /// Wait until stopped, then finish anyway (a download that completes
+    /// just as it is told to stop).
+    FinishAfterStop,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -41,6 +44,8 @@ enum Unpack {
     Fail(fn() -> ExtractError),
     /// Wait until stopped.
     Hang,
+    /// Wait until stopped, then report success anyway.
+    FinishAfterStop,
 }
 
 #[derive(Debug, Default)]
@@ -172,14 +177,18 @@ impl Unpacker for FakeUnpacker {
                 Ok(())
             }
             Unpack::Fail(make) => Err(make()),
-            Unpack::Hang => {
+            Unpack::Hang | Unpack::FinishAfterStop => {
                 progress(10);
                 while !*stop.borrow() {
                     if stop.changed().await.is_err() {
                         break;
                     }
                 }
-                Err(ExtractError::Stopped)
+                if matches!(plan, Unpack::Hang) {
+                    Err(ExtractError::Stopped)
+                } else {
+                    Ok(())
+                }
             }
         };
         self.0.with(|w| w.unpacking_now -= 1);
@@ -250,16 +259,20 @@ impl Transfer for FakeTransfer {
                 kind,
                 message: format!("scripted {kind:?}"),
             }),
-            Plan::Hang => {
+            Plan::Hang | Plan::FinishAfterStop => {
                 while !*self.stop_rx.borrow() {
                     if self.stop_rx.changed().await.is_err() {
                         break;
                     }
                 }
-                Err(TransferError {
-                    kind: K::Stopped,
-                    message: "stopped".into(),
-                })
+                if matches!(self.plan, Plan::Hang) {
+                    Err(TransferError {
+                        kind: K::Stopped,
+                        message: "stopped".into(),
+                    })
+                } else {
+                    Ok(())
+                }
             }
         };
         self.world.with(|w| w.running_now -= 1);
@@ -924,6 +937,63 @@ async fn stalled_download_is_restarted() {
             .any(|n| n.text.contains("stopped making progress"))
     );
     h.shutdown().await;
+}
+
+/// Review finding 6: a download or extraction from before a server or
+/// folder change that finishes afterwards must not write into the new
+/// setup's history.
+#[tokio::test]
+async fn results_from_before_a_settings_change_are_ignored() {
+    let env = Env::new();
+    env.fake
+        .set_remote(vec![file("old.bin", 10), file("old.rar", 10)]);
+    env.fake.plan("old.bin", &[Plan::FinishAfterStop]);
+    env.fake.plan_unpack("old.rar", &[Unpack::FinishAfterStop]);
+    let mut s = settings(&env.local);
+    s.autoqueue.enabled = false;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    std::fs::write(env.local.join("old.rar"), vec![0u8; 10]).unwrap();
+    let h = env.start();
+    wait_for(&h, "listed", |s| state(s, "old.bin").is_some()).await;
+    h.command("old.bin", Command::Queue).await.unwrap();
+    h.command("old.rar", Command::Extract).await.unwrap();
+    wait_for(&h, "running", |s| {
+        s.queue.iter().any(|q| q.running) && state(s, "old.rar") == Some(FileState::Extracting)
+    })
+    .await;
+
+    // Point at another server: both jobs are stopped, and finish "fine".
+    let new_local = env.local.parent().unwrap().join("downloads2");
+    std::fs::create_dir_all(&new_local).unwrap();
+    s.lftp.remote_address = "other.test".into();
+    s.lftp.local_path = new_local.to_string_lossy().into_owned();
+    env.fake.set_remote(vec![file("new.bin", 3)]);
+    h.update_settings(s).await.unwrap();
+    wait_for(&h, "old jobs gone", |s| {
+        !s.queue.iter().any(|q| q.running) && s.files.iter().all(|f| f.name != "old.bin")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let snap = h.snapshot();
+    h.shutdown().await;
+
+    let (store, _) = Store::open(&env.config_dir).unwrap();
+    let history = store.download_history().unwrap();
+    assert!(!history.contains_key("old.bin"), "{history:?}");
+    let extracted = store.files(seedsync_store::FileList::Extracted).unwrap();
+    assert!(!extracted.contains("old.rar"), "{extracted:?}");
+    assert!(
+        !snap
+            .notices
+            .iter()
+            .any(|n| n.text.contains("Downloaded 'old.bin'")
+                || n.text.contains("Extracted 'old.rar'")),
+        "{:#?}",
+        snap.notices
+    );
 }
 
 #[tokio::test]
