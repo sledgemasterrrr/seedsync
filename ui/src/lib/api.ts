@@ -14,6 +14,9 @@ export class ApiError extends Error {
 }
 
 const TIMEOUT_MS = 20_000;
+/** Testing the connection logs in and lists the folder; the server gives up
+ *  by itself before this. */
+const TEST_TIMEOUT_MS = 90_000;
 
 /** Called when the server says this browser isn't logged in (any more). */
 let loginNeeded: () => void = () => {};
@@ -21,9 +24,9 @@ export function onLoginNeeded(f: () => void) {
   loginNeeded = f;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, timeoutMs = TIMEOUT_MS): Promise<T> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   let res: Response;
   try {
     res = await fetch(path, {
@@ -69,12 +72,14 @@ const seg = encodeURIComponent;
 export interface Session {
   logged_in: boolean;
   temporary: boolean;
+  /** The password is set by SEEDSYNC_WEB_PASSWORD on every start. */
+  password_from_env: boolean;
 }
 
 export const api = {
   session: () => request<Session>("GET", "/api/session"),
   login: (password: string) =>
-    request<{ ok: true; temporary: boolean }>("POST", "/api/login", { password }),
+    request<Omit<Session, "logged_in">>("POST", "/api/login", { password }),
   logout: () => request<{ ok: true }>("POST", "/api/logout"),
   changePassword: (current: string, next: string) =>
     request<{ ok: true }>("POST", "/api/password", { current, new: next }),
@@ -82,12 +87,13 @@ export const api = {
   logs: (after = 0) => request<LogLine[]>("GET", `/api/logs?after=${after}`),
   settings: () => request<SettingsResponse>("GET", "/api/settings"),
   saveSettings: (patch: Record<string, Record<string, string>>) =>
-    request<{ ok: true }>("PUT", "/api/settings", patch),
+    request<{ ok: true; restart_needed: boolean }>("PUT", "/api/settings", patch),
   testConnection: (patch: Record<string, Record<string, string>>) =>
     request<{ ok: boolean; message: string; step?: string; host_key?: string }>(
       "POST",
       "/api/settings/test",
       patch,
+      TEST_TIMEOUT_MS,
     ),
   file: (name: string, command: FileCommand) =>
     request<{ ok: true }>("POST", `/api/files/${seg(name)}/${command}`),
@@ -99,5 +105,5 @@ export const api = {
   addPattern: (pattern: string) =>
     request<{ ok: true }>("POST", "/api/autoqueue/patterns", { pattern }),
   removePattern: (pattern: string) =>
-    request<{ ok: true }>("DELETE", `/api/autoqueue/patterns/${seg(pattern)}`),
+    request<{ ok: true }>("DELETE", "/api/autoqueue/patterns", { pattern }),
 };

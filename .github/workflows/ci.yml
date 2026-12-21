@@ -135,6 +135,33 @@ jobs:
           path: ui/dist
           retention-days: 7
 
+  browser:
+    name: Browser tests (real page, server and SSH server)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install lftp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lftp openssh-client
+      - name: Build the web UI and SeedSync
+        run: |
+          (cd ui && npm ci && npm run build && npx playwright install --with-deps chromium)
+          cargo build --locked
+      - name: Start SSH test server
+        run: tests/e2e/ssh-test-server.sh start | sed "s/^export //" >> "$GITHUB_ENV"
+      - name: Run the browser tests
+        env:
+          SEEDSYNC_REQUIRE_SSH_TESTS: "1"
+        run: cd ui && npx playwright test
+
   release:
     name: Release build (with the web UI)
     runs-on: ubuntu-latest

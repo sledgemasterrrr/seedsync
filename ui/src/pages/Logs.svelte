@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { clock } from "../lib/format";
-  import { live } from "../lib/state.svelte";
+  import { live, toast } from "../lib/state.svelte";
 
   const LEVELS = ["ERROR", "WARN", "INFO", "DEBUG"] as const;
   let level = $state<(typeof LEVELS)[number]>("INFO");
@@ -21,7 +21,8 @@
   });
 
   $effect(() => {
-    void shown.length;
+    // The newest line, not the count: that stops changing at the maximum.
+    void shown[shown.length - 1]?.id;
     if (follow && box) void tick().then(() => box && (box.scrollTop = box.scrollHeight));
   });
 
@@ -30,9 +31,29 @@
     follow = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   }
 
-  function copy() {
+  async function copyText(text: string) {
+    // Browsers only offer navigator.clipboard over HTTPS or on localhost,
+    // and SeedSync is usually opened as http://<address>:8800.
+    if (navigator.clipboard) return navigator.clipboard.writeText(text);
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    const done = document.execCommand("copy");
+    area.remove();
+    if (!done) throw new Error("copy refused");
+  }
+
+  async function copy() {
     const text = shown.map((l) => `${new Date(l.at_ms).toISOString()} ${l.level} ${l.message}`).join("\n");
-    void navigator.clipboard?.writeText(text);
+    try {
+      await copyText(text);
+      toast("ok", `Copied ${shown.length} ${shown.length === 1 ? "line" : "lines"}`);
+    } catch {
+      toast("error", "Your browser didn't allow copying. Select the lines and copy them by hand.");
+    }
   }
 </script>
 

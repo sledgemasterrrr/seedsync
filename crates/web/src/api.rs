@@ -7,6 +7,8 @@
 //! on another site can't make the browser change SeedSync's settings.
 
 use crate::AppState;
+use crate::input::{self, Input};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -56,7 +58,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/files/{name}/{command}", post(file_command))
         .route("/api/files/{name}/protection", put(set_protection))
         .route("/api/fix", post(fix))
-        .route("/api/autoqueue/patterns", post(add_pattern))
+        .route(
+            "/api/autoqueue/patterns",
+            post(add_pattern).delete(remove_pattern_by_body),
+        )
         .route("/api/autoqueue/patterns/{pattern}", delete(remove_pattern))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
@@ -101,7 +106,11 @@ async fn login(
                 header::SET_COOKIE,
                 crate::auth::session_cookie(&token, over_https(&headers)),
             )],
-            Json(json!({ "ok": true, "temporary": s.auth.is_temporary() })),
+            Json(json!({
+                "ok": true,
+                "temporary": s.auth.is_temporary(),
+                "password_from_env": s.auth.is_from_env(),
+            })),
         )
             .into_response(),
         Err(crate::auth::LoginError::Wrong) => {
@@ -146,6 +155,7 @@ async fn session(State(s): State<AppState>, headers: HeaderMap) -> Response {
     Json(json!({
         "logged_in": logged_in,
         "temporary": logged_in && s.auth.is_temporary(),
+        "password_from_env": logged_in && s.auth.is_from_env(),
     }))
     .into_response()
 }
@@ -333,17 +343,102 @@ async fn get_settings(State(s): State<AppState>) -> ApiResult<Response> {
 
 /// `{"Lftp": {"remote_address": "box.example", ...}, ...}`. Keys left out
 /// keep their value; an empty secret keeps the saved one.
-type SettingsPatch = BTreeMap<String, BTreeMap<String, String>>;
+type SettingsPatch = BTreeMap<String, BTreeMap<String, Input>>;
+
+/// The patch, or a readable error instead of axum's plain-text one.
+fn read_patch(body: Result<Json<SettingsPatch>, JsonRejection>) -> Result<SettingsPatch, ApiError> {
+    body.map(|Json(p)| p).map_err(|e| {
+        ApiError::bad(format!(
+            "could not read the settings sent: {}",
+            e.body_text()
+        ))
+    })
+}
+
+fn field_error(section: &str, key: &str, error: &str) -> Value {
+    json!({ "section": section, "key": key, "error": error })
+}
+
+fn invalid(errors: &[Value]) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({ "error": "some values are invalid", "fields": errors })),
+    )
+        .into_response()
+}
+
+/// Settings that are fine by themselves but would lock the user out of
+/// SeedSync or stop it from working.
+async fn check_consequences(
+    s: &AppState,
+    headers: &HeaderMap,
+    old: &Settings,
+    new: &Settings,
+) -> Vec<Value> {
+    let mut errors = Vec::new();
+    // Without a folder to extract to, SeedSync would stop syncing entirely.
+    let c = &new.controller;
+    if !c.use_local_path_as_extract_path && c.extract_path.is_empty() && *c != old.controller {
+        errors.push(field_error(
+            "Controller",
+            "extract_path",
+            "Enter the folder to extract to.",
+        ));
+    }
+    // A port that can't be opened would keep SeedSync from starting again.
+    if new.web.port != old.web.port
+        && let Some(listen) = s.listen
+        && new.web.port.get() != listen.port()
+    {
+        let addr = std::net::SocketAddr::new(listen.ip(), new.web.port.get());
+        if let Err(e) = tokio::net::TcpListener::bind(addr).await {
+            let why = match e.kind() {
+                std::io::ErrorKind::AddrInUse => "another program is using it".to_owned(),
+                std::io::ErrorKind::PermissionDenied => {
+                    "SeedSync isn't allowed to; pick one above 1023".to_owned()
+                }
+                _ => e.to_string(),
+            };
+            errors.push(field_error(
+                "Web",
+                "port",
+                &format!("Can't open port {}: {why}.", new.web.port),
+            ));
+        }
+    }
+    // Removing the name this very page was opened by would lock it out.
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    if new.web.allowed_hosts != old.web.allowed_hosts
+        && s.hosts.allows(host)
+        && !crate::HostCheck::new(&new.web.allowed_hosts).allows(host)
+    {
+        errors.push(field_error(
+            "Web",
+            "allowed_hosts",
+            &format!(
+                "You have this page open as {}. Keep that name in the list, or open SeedSync by its IP address first.",
+                host.unwrap_or("")
+            ),
+        ));
+    }
+    errors
+}
 
 fn apply_patch(mut settings: Settings, patch: &SettingsPatch) -> Result<Settings, Vec<Value>> {
     let mut errors = Vec::new();
     for (section, values) in patch {
         for (key, value) in values {
+            let value = value.text();
             if Settings::is_secret(section, key) && value.is_empty() {
                 continue;
             }
-            if let Err(e) = settings.set(section, key, value) {
-                errors.push(json!({ "section": section, "key": key, "error": e.to_string() }));
+            let result = input::clean(key, &value).and_then(|value| {
+                settings
+                    .set(section, key, &value)
+                    .map_err(|e| e.to_string())
+            });
+            if let Err(e) = result {
+                errors.push(field_error(section, key, &e));
             }
         }
     }
@@ -356,24 +451,31 @@ fn apply_patch(mut settings: Settings, patch: &SettingsPatch) -> Result<Settings
 
 async fn put_settings(
     State(s): State<AppState>,
-    Json(patch): Json<SettingsPatch>,
+    headers: HeaderMap,
+    patch: Result<Json<SettingsPatch>, JsonRejection>,
 ) -> ApiResult<Response> {
+    let patch = read_patch(patch)?;
     let current = s.supervisor.settings().await.map_err(ApiError::bad)?;
-    match apply_patch(current, &patch) {
+    match apply_patch(current.clone(), &patch) {
         Ok(new) => {
+            let errors = check_consequences(&s, &headers, &current, &new).await;
+            if !errors.is_empty() {
+                return Ok(invalid(&errors));
+            }
+            let restart_needed = s.listen.is_some_and(|l| {
+                new.web.port != current.web.port && new.web.port.get() != l.port()
+            });
+            let debug = new.general.debug;
             let hosts = new.web.allowed_hosts.clone();
             s.supervisor
                 .update_settings(new)
                 .await
                 .map_err(ApiError::bad)?;
             s.hosts.set(&hosts);
-            Ok(Json(json!({ "ok": true })).into_response())
+            s.debug_logs.set(debug);
+            Ok(Json(json!({ "ok": true, "restart_needed": restart_needed })).into_response())
         }
-        Err(errors) => Ok((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": "some values are invalid", "fields": errors })),
-        )
-            .into_response()),
+        Err(errors) => Ok(invalid(&errors)),
     }
 }
 
@@ -381,8 +483,9 @@ async fn put_settings(
 /// seedbox folder. Answers with a plain result for the Settings page.
 async fn test_connection(
     State(s): State<AppState>,
-    Json(patch): Json<SettingsPatch>,
+    patch: Result<Json<SettingsPatch>, JsonRejection>,
 ) -> ApiResult<Response> {
+    let patch = read_patch(patch)?;
     let current = s.supervisor.settings().await.map_err(ApiError::bad)?;
     let current_server = (
         current.lftp.remote_address.clone(),
@@ -390,20 +493,14 @@ async fn test_connection(
     );
     let settings = match apply_patch(current, &patch) {
         Ok(v) => v,
-        Err(errors) => {
-            return Ok((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({ "error": "some values are invalid", "fields": errors })),
-            )
-                .into_response());
-        }
+        Err(errors) => return Ok(invalid(&errors)),
     };
-    let missing = settings.missing_required();
-    if let Some((_, key)) = missing.iter().find(|(_, k)| *k != "local_path") {
-        return Ok(Json(
-            json!({ "ok": false, "step": "settings", "message": format!("{key} is empty") }),
-        )
-        .into_response());
+    let missing = input::missing_for_test(&settings);
+    if !missing.is_empty() {
+        let message = format!("Fill in first: {}.", missing.join(", "));
+        return Ok(
+            Json(json!({ "ok": false, "step": "settings", "message": message })).into_response(),
+        );
     }
     let mut target = seedsync_remote::SshTarget::from_settings(&settings);
     target.connect_timeout = Duration::from_secs(15);
@@ -532,6 +629,15 @@ async fn add_pattern(State(s): State<AppState>, Json(body): Json<PatternBody>) -
     let p = AutoQueuePattern::new(body.pattern).map_err(|e| ApiError::bad(e.to_string()))?;
     s.supervisor.add_pattern(p).await.map_err(ApiError::bad)?;
     ok()
+}
+
+/// Removes the pattern named in the body. The web page uses this one: in a
+/// URL, the patterns `.` and `..` get resolved away by the browser.
+async fn remove_pattern_by_body(
+    state: State<AppState>,
+    Json(body): Json<PatternBody>,
+) -> ApiResult {
+    remove_pattern(state, Path(body.pattern)).await
 }
 
 async fn remove_pattern(State(s): State<AppState>, Path(pattern): Path<String>) -> ApiResult {

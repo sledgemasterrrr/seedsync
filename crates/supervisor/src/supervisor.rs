@@ -314,6 +314,8 @@ struct QueueItem {
 struct Running {
     /// The settings generation it started under.
     config: u64,
+    /// It writes to a temporary name (the setting when it started).
+    temp_file: bool,
     stop: Option<StopHandle>,
     stop_reason: Option<StopReason>,
     started: Instant,
@@ -644,7 +646,9 @@ impl<F: BackendFactory> Supervisor<F> {
     fn start_local_scan(&mut self) {
         self.scanning_local = true;
         let path = PathBuf::from(&self.settings.lftp.local_path);
-        let temp = self.settings.lftp.use_temp_file;
+        // A download keeps the naming it started with when the setting is
+        // changed, so go on recognising its temporary file.
+        let temp = self.settings.lftp.use_temp_file || self.running.values().any(|r| r.temp_file);
         let tx = self.events_tx.clone();
         let config = self.config_generation;
         tokio::spawn(async move {
@@ -664,18 +668,20 @@ impl<F: BackendFactory> Supervisor<F> {
     /// folder holds thousands of files.
     fn measure_progress(&mut self) {
         self.measuring = true;
-        let names: Vec<String> = self.running.keys().cloned().collect();
-        let scanner = LocalScanner::new(
-            PathBuf::from(&self.settings.lftp.local_path),
-            self.settings.lftp.use_temp_file,
-        );
+        let names: Vec<(String, bool)> = self
+            .running
+            .iter()
+            .map(|(n, r)| (n.clone(), r.temp_file))
+            .collect();
+        let root = PathBuf::from(&self.settings.lftp.local_path);
         let tx = self.events_tx.clone();
         let config = self.config_generation;
         tokio::spawn(async move {
             let entries = tokio::task::spawn_blocking(move || {
                 names
                     .into_iter()
-                    .map(|n| {
+                    .map(|(n, temp)| {
+                        let scanner = LocalScanner::new(root.clone(), temp);
                         let f = scanner.scan_single(&n).ok().flatten();
                         (n, f)
                     })
@@ -1192,6 +1198,7 @@ impl<F: BackendFactory> Supervisor<F> {
         }
         let address_changed = self.settings.lftp.remote_address != settings.lftp.remote_address
             || self.settings.lftp.remote_port != settings.lftp.remote_port;
+        let local_path_changed = self.settings.lftp.local_path != settings.lftp.local_path;
         self.settings = settings;
         if address_changed {
             // A different server has a different key.
@@ -1222,16 +1229,19 @@ impl<F: BackendFactory> Supervisor<F> {
             self.engine = Arc::new(self.factory.build(&self.settings, &self.pinned()).engine);
         }
         // Anything that was waiting on a setting gets another go.
-        self.problems.retain(|id, _| {
-            !matches!(
-                id,
-                ProblemId::LoginRefused
-                    | ProblemId::RemoteFolder
-                    | ProblemId::LocalFolder
-                    | ProblemId::EngineMissing
-                    | ProblemId::NotConfigured
-            )
+        self.problems.retain(|id, _| match id {
+            ProblemId::LoginRefused
+            | ProblemId::RemoteFolder
+            | ProblemId::LocalFolder
+            | ProblemId::EngineMissing
+            | ProblemId::NotConfigured => false,
+            // These were about the old download folder.
+            ProblemId::DiskFull | ProblemId::LocalPermission(_) => !local_path_changed,
+            _ => true,
         });
+        for q in &mut self.queue {
+            q.retry_at = None;
+        }
         self.remote_failures = 0;
         self.next_remote_scan = Instant::now();
         self.next_local_scan = Instant::now();
@@ -1428,6 +1438,7 @@ impl<F: BackendFactory> Supervisor<F> {
             name.clone(),
             Running {
                 config: self.config_generation,
+                temp_file: job.use_temp_file,
                 stop: None,
                 stop_reason: None,
                 started: now,
