@@ -343,7 +343,8 @@ auto_extract = False
         next_switch = start + 300
         # Crash drills only in the first half: the second half runs without
         # restarts so the leak checks see one long-lived process.
-        next_crash = start + 420
+        # A short run still gets a drill.
+        next_crash = start + min(420, (end - start) / 4)
         crashes = 0
         epoch_start = 0  # index of the first sample since the last restart
         engine = "lftp"
