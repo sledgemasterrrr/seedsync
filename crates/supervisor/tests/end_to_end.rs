@@ -380,3 +380,85 @@ async fn resumes_whole_with_one_connection_final_names() {
 async fn resumes_whole_with_one_connection_temp_names() {
     resumes_whole_with_one_connection(true).await;
 }
+
+/// The coordinator's question on the gap thread's three open lftp points:
+/// whatever lftp makes of a broken leftover, the check against the seedbox
+/// catches it, so none of these shows as Downloaded with wrong bytes.
+/// 1. A half-written status file next to wrong data (big.bin).
+/// 2. A file under 128 KiB with a leftover status file (small.bin).
+/// 3. An empty file next to a status file that says data was written,
+///    inside a folder (Pack/a.bin).
+/// Each is SeedSync's own (claimed), so lftp resumes it as it is.
+#[tokio::test]
+async fn broken_lftp_leftovers_never_count_as_downloaded() {
+    let Some(s) = server() else { return };
+    let e = env(&s).await;
+    let mut c = SshClient::new(s.target());
+    let q = seedsync_remote::ssh::shell_quote(&e.remote_root);
+    // Old dates, or mirror starts files over instead of resuming them.
+    sh(
+        &mut c,
+        &format!(
+            "cd {q} && rm -r 'Show S01' && head -c 100000 /dev/urandom > small.bin && \
+             mkdir Pack && head -c 3000000 /dev/urandom > Pack/a.bin && \
+             touch -d 2020-01-01 big.bin small.bin Pack/a.bin"
+        ),
+    )
+    .await;
+    c.close().await;
+    let claim = |name: &str| seedsync_transfer::partial::claim(&e.local, name).unwrap();
+    let status = |p: &Path| seedsync_transfer::partial::status_path(p);
+    // 1. Wrong bytes, and a status cut off half-way through a line.
+    claim("big.bin");
+    let big = e.local.join("big.bin");
+    std::fs::write(&big, vec![0x55u8; 4 * 1024 * 1024]).unwrap();
+    std::fs::write(
+        status(&big),
+        format!("size={BIG}\n0.pos=4194304\n0.limit={}\n1.pos=2000", BIG / 2),
+    )
+    .unwrap();
+    // 2. A small file, wrong bytes, a status that says it is half done.
+    claim("small.bin");
+    let small = e.local.join("small.bin");
+    std::fs::write(&small, vec![0x66u8; 50_000]).unwrap();
+    std::fs::write(status(&small), "size=100000\n0.pos=50000\n0.limit=100000\n").unwrap();
+    // 3. In a folder: an empty file whose status says 1 MB is there.
+    claim("Pack");
+    std::fs::create_dir(e.local.join("Pack")).unwrap();
+    let a = e.local.join("Pack/a.bin");
+    std::fs::write(&a, b"").unwrap();
+    std::fs::write(status(&a), "size=3000000\n0.pos=1000000\n0.limit=3000000\n").unwrap();
+    for p in [&big, &small, &a] {
+        let t = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_times(t)
+            .unwrap();
+    }
+
+    let h = e.start(&e.settings(&s, &s.host, s.port));
+    let snap = wait_for(&h, "all three downloaded and checked", 90, |snap| {
+        ["big.bin", "small.bin", "Pack"]
+            .iter()
+            .all(|n| state(snap, n) == Some(FileState::Downloaded))
+    })
+    .await;
+    h.shutdown().await;
+    // Downloaded means the bytes are the seedbox's.
+    for name in ["big.bin", "small.bin", "Pack"] {
+        e.assert_same(&s, name).await;
+    }
+    // And each leftover did come out wrong first: the check is what
+    // caught it.
+    for name in ["big.bin", "small.bin", "Pack/a.bin"] {
+        assert!(
+            snap.notices.iter().any(|n| n
+                .text
+                .contains(&format!("'{name}' did not match the seedbox"))),
+            "{name}: {:?}",
+            snap.notices
+        );
+    }
+}
