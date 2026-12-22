@@ -64,6 +64,8 @@ struct World {
     max_unpacking: usize,
     deleted_remote: Vec<String>,
     engines_used: Vec<TransferEngine>,
+    /// Each start, and whether it was told to use a temporary name.
+    temp_names: Vec<(String, bool)>,
     /// The host key the fake seedbox shows (`SHA256:fake` when unset).
     host_key: Option<String>,
     /// Its public key line, if any.
@@ -214,6 +216,7 @@ impl Engine for FakeEngine {
     async fn start(&self, job: &TransferJob) -> Result<FakeTransfer, TransferError> {
         let plan = self.0.with(|w| {
             w.started.push(job.name.clone());
+            w.temp_names.push((job.name.clone(), job.use_temp_file));
             w.engines_used.push(self.1);
             w.running_now += 1;
             w.max_running = w.max_running.max(w.running_now);
@@ -940,6 +943,111 @@ async fn stalled_download_is_restarted() {
     h.shutdown().await;
 }
 
+/// Switching "Download to a temporary name first" off while a download is
+/// writing to its temporary name: its progress still counts and the
+/// temporary file isn't listed as a file of its own.
+#[tokio::test]
+async fn temporary_name_is_recognised_until_the_download_that_uses_it_ends() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 50)]);
+    env.fake.plan("a", &[Plan::Hang]);
+    let mut s = settings(&env.local);
+    s.lftp.use_temp_file = true;
+    let h = env.start();
+    h.update_settings(s.clone()).await.unwrap();
+    wait_for(&h, "running", |s| s.queue.iter().any(|q| q.running)).await;
+    // Which setting the first start saw is up to timing; start it afresh.
+    h.command("a", Command::Stop).await.unwrap();
+    wait_for(&h, "stopped", |s| s.queue.is_empty()).await;
+    env.fake.plan("a", &[Plan::Hang]);
+    h.command("a", Command::Queue).await.unwrap();
+    std::fs::write(env.local.join("a.lftp"), vec![0u8; 20]).unwrap();
+    wait_for(&h, "progress", |s| {
+        s.files
+            .iter()
+            .any(|f| f.name == "a" && f.local_size == Some(20))
+    })
+    .await;
+
+    s.lftp.use_temp_file = false;
+    h.update_settings(s).await.unwrap();
+    std::fs::write(env.local.join("a.lftp"), vec![0u8; 30]).unwrap();
+    let snap = wait_for(&h, "still counted", |s| {
+        s.files
+            .iter()
+            .any(|f| f.name == "a" && f.local_size == Some(30))
+    })
+    .await;
+    assert!(snap.files.iter().all(|f| f.name != "a.lftp"));
+    // Also after a few more full scans of the folder.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let snap = h.snapshot();
+    assert!(snap.files.iter().all(|f| f.name != "a.lftp"), "{snap:#?}");
+    h.shutdown().await;
+}
+
+/// A download that is stopped and started again keeps the names of the
+/// partial files it left behind, whatever the setting says by then.
+#[tokio::test]
+async fn a_retry_goes_on_with_the_names_of_the_partial_file() {
+    for temp in [true, false] {
+        let env = Env::new();
+        let h = env.start();
+        let mut s = settings(&env.local);
+        s.lftp.use_temp_file = !temp;
+        h.update_settings(s).await.unwrap();
+        let partial = if temp { "a.lftp" } else { "a.lftp-pget-status" };
+        std::fs::write(env.local.join(partial), "size=50\n").unwrap();
+        env.fake.plan("a", &[Plan::Hang]);
+        env.fake.plan("new", &[Plan::Hang]);
+        env.fake.set_remote(vec![file("a", 50), file("new", 50)]);
+        wait_for(&h, "both running", |s| {
+            s.queue.iter().filter(|q| q.running).count() == 2
+        })
+        .await;
+        let named = |name: &str| {
+            let names = env.fake.with(|w| w.temp_names.clone());
+            names.iter().find(|(n, _)| n == name).map(|(_, t)| *t)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while named("a").is_none() || named("new").is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(named("a"), Some(temp));
+        assert_eq!(named("new"), Some(!temp), "nothing to go on with");
+        h.shutdown().await;
+    }
+}
+
+/// Saving settings retries waiting downloads at once, and a new download
+/// folder clears problems that were about the old one.
+#[tokio::test]
+async fn saving_settings_retries_and_drops_problems_of_the_old_folder() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("ro", 5), file("slow", 5)]);
+    env.fake.plan("ro", &[Plan::Fail(K::LocalPermission)]);
+    env.fake.plan("slow", &[Plan::Fail(K::Temporary)]);
+    let mut cfg = config();
+    cfg.backoff.initial = Duration::from_secs(600);
+    cfg.backoff.max = Duration::from_secs(600);
+    let h = env.start_with(cfg);
+    wait_for(&h, "both failed", |s| {
+        has_problem(s, &ProblemId::LocalPermission("ro".into()))
+            && s.queue.iter().any(|q| q.name == "slow" && q.attempts == 1)
+    })
+    .await;
+    let new_local = env.local.parent().unwrap().join("downloads2");
+    std::fs::create_dir_all(&new_local).unwrap();
+    h.update_settings(settings(&new_local)).await.unwrap();
+    wait_for(&h, "slow downloaded", |s| {
+        state(s, "slow") == Some(FileState::Downloaded)
+            && !has_problem(s, &ProblemId::LocalPermission("ro".into()))
+    })
+    .await;
+    h.shutdown().await;
+}
+
 /// Review finding 6: a download or extraction from before a server or
 /// folder change that finishes afterwards must not write into the new
 /// setup's history.
@@ -958,7 +1066,14 @@ async fn results_from_before_a_settings_change_are_ignored() {
     }
     std::fs::write(env.local.join("old.rar"), vec![0u8; 10]).unwrap();
     let h = env.start();
-    wait_for(&h, "listed", |s| state(s, "old.bin").is_some()).await;
+    // Both scans: old.rar is extracted from the local copy.
+    wait_for(&h, "listed", |s| {
+        state(s, "old.bin").is_some()
+            && s.files
+                .iter()
+                .any(|f| f.name == "old.rar" && f.local_size.is_some())
+    })
+    .await;
     h.command("old.bin", Command::Queue).await.unwrap();
     h.command("old.rar", Command::Extract).await.unwrap();
     wait_for(&h, "running", |s| {

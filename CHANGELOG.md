@@ -30,6 +30,37 @@ Fixes from a security and reliability review of 1.0.0.
 
 ### Fixed
 
+- **Number settings save again.** Changing any number on the Settings page
+  (the SSH port, connection counts, scan times, the web page port) failed
+  with "error 422", and so did Test connection with a new port.
+- **Bad values say what to enter.** Each number shows its allowed range, a
+  pasted `sftp://` address and a `~/` folder are tidied, and a user name,
+  port or folder typed into the address box is explained. The page jumps to
+  the first box that needs fixing.
+- **Settings can't lock you out.** A web page port that is taken, and an
+  extra host names list without the name you are using, are refused instead
+  of saved. Host names pasted as links work.
+- **Unsaved settings survive a look at another page**, the Save button is no
+  longer covered by messages on phones, and pressing Enter without a change
+  no longer says "Settings saved".
+- **Test connection** only checks the seedbox boxes, names what is missing
+  the way the page does, and gives slow seedboxes up to a minute instead of
+  15 seconds. It says so when only the folder listing was too slow.
+- **Detailed logs** switch on and off without a restart.
+- **Switching "Download to a temporary name first" during a download** no
+  longer loses its progress display, and a retry goes on with the partial
+  file instead of starting over and leaving it behind.
+- **Saving settings retries waiting downloads right away**, and a new
+  download folder clears warnings about the old one.
+- **Logs keep updating after SeedSync restarts**, after 1500 lines and
+  when the window changes size, and Copy works when SeedSync is opened over
+  plain http.
+- **Stop works right after a download starts.** For a moment it was refused
+  because the page still had the old state.
+- **Any auto-queue pattern can be removed**, also `.` and `..`.
+- The Files page no longer calls the folders empty when the seedbox can't be
+  reached, and the Login settings say so when `SEEDSYNC_WEB_PASSWORD` sets
+  the password.
 - **Resumed downloads can't mix two files.** The built-in SFTP downloader
   records which seedbox file (size and modification time) a partial
   download came from and starts over if it changed. Before finishing, it

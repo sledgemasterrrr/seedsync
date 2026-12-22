@@ -11,7 +11,6 @@ export interface Field {
   help?: string;
   kind: Kind;
   placeholder?: string;
-  min?: number;
   /** The choices for a "select" field. */
   options?: { value: string; label: string }[];
   /** Only shown when this other bool field is on (true) or off (false). */
@@ -33,7 +32,7 @@ export const GROUPS: Group[] = [
     intro: "Everything goes over SSH (SFTP), so your files and password are always encrypted in transit.",
     fields: [
       { section: L, key: "remote_address", label: "Seedbox address", kind: "text", placeholder: "seedbox.example.com" },
-      { section: L, key: "remote_port", label: "SSH port", kind: "number", min: 1 },
+      { section: L, key: "remote_port", label: "SSH port", kind: "number" },
       { section: L, key: "remote_username", label: "User name", kind: "text" },
       {
         section: L,
@@ -53,7 +52,7 @@ export const GROUPS: Group[] = [
         section: L,
         key: "remote_path",
         label: "Seedbox folder",
-        help: "The folder on the seedbox to download from.",
+        help: "The folder on the seedbox to download from. Without a / at the start it is looked up in your seedbox home folder.",
         kind: "text",
         placeholder: "/home/me/downloads/complete",
       },
@@ -61,6 +60,7 @@ export const GROUPS: Group[] = [
   },
   {
     title: "Downloads",
+    intro: "Speed settings and the engine apply to downloads that start after you save.",
     fields: [
       {
         section: L,
@@ -70,13 +70,12 @@ export const GROUPS: Group[] = [
         kind: "text",
         placeholder: "/downloads",
       },
-      { section: L, key: "num_max_parallel_downloads", label: "Downloads at the same time", kind: "number", min: 1 },
+      { section: L, key: "num_max_parallel_downloads", label: "Downloads at the same time", kind: "number" },
       {
         section: L,
         key: "num_max_parallel_files_per_download",
         label: "Files at the same time per folder",
         kind: "number",
-        min: 1,
       },
       {
         section: L,
@@ -84,22 +83,19 @@ export const GROUPS: Group[] = [
         label: "Connections per single file",
         help: "More connections can make one big file download faster.",
         kind: "number",
-        min: 1,
       },
       {
         section: L,
         key: "num_max_connections_per_dir_file",
         label: "Connections per file inside a folder",
         kind: "number",
-        min: 1,
       },
       {
         section: L,
         key: "num_max_total_connections",
         label: "Connection limit",
-        help: "Cap on all connections together. 0 means no cap.",
+        help: "Cap on all connections together, shared evenly between the downloads that may run at the same time: a limit of 16 with 2 downloads gives each 8. 0 means no cap.",
         kind: "number",
-        min: 0,
       },
       {
         section: L,
@@ -164,14 +160,13 @@ export const GROUPS: Group[] = [
     title: "Scanning",
     intro: "How often SeedSync looks for changes. Times are in milliseconds (1000 = 1 second).",
     fields: [
-      { section: C, key: "interval_ms_remote_scan", label: "Seedbox scan every", kind: "number", min: 1 },
-      { section: C, key: "interval_ms_local_scan", label: "Download folder scan every", kind: "number", min: 1 },
+      { section: C, key: "interval_ms_remote_scan", label: "Seedbox scan every", kind: "number" },
+      { section: C, key: "interval_ms_local_scan", label: "Download folder scan every", kind: "number" },
       {
         section: C,
         key: "interval_ms_downloading_scan",
         label: "Progress update every",
         kind: "number",
-        min: 1,
       },
     ],
   },
@@ -184,7 +179,6 @@ export const GROUPS: Group[] = [
         label: "Web page port",
         help: "Takes effect after SeedSync restarts. In Docker, change the port mapping instead.",
         kind: "number",
-        min: 1,
       },
       {
         section: "Web",
@@ -198,7 +192,7 @@ export const GROUPS: Group[] = [
         section: "General",
         key: "debug",
         label: "Detailed logs",
-        help: "Adds debug lines to the log. Takes effect after SeedSync restarts.",
+        help: "Adds debug lines to the log. Pick Everything on the Logs page to see them.",
         kind: "bool",
       },
     ],

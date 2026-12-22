@@ -65,6 +65,22 @@ and fails on any warning, as CI does.
 Without a built UI the binary still works and shows a page saying how to
 build it.
 
+### Browser tests
+
+`ui/e2e` opens the real page in Chromium against the real binary, each test
+with its own port and config folder. They save and reload every setting and
+try bad values. With the test SSH server running they also check that the
+settings change what is downloaded and how; those need `lftp`.
+
+```sh
+cd ui && npm run build && cargo build && npx playwright install chromium
+eval "$(../tests/e2e/ssh-test-server.sh start)"   # optional
+npm run e2e
+```
+
+A new field on the Settings page has to be added to
+`ui/e2e/settings.spec.ts`; a test there fails until it is.
+
 `cargo run` stores its settings in `~/.config/seedsync` (or `/config` in
 Docker). Use `--config-dir` or `SEEDSYNC_CONFIG_DIR` for another folder.
 
@@ -76,6 +92,7 @@ Docker). Use `--config-dir` or `SEEDSYNC_CONFIG_DIR` for another folder.
 | Lint | Clippy warnings, `unwrap`/`expect` outside tests |
 | Unit tests on x86_64 and arm64 | Logic errors on both CPU types |
 | Integration tests | Real SSH logins, scans and downloads with both engines (lftp and native SFTP) checked by SHA-256; stop and resume, cut links, outages, slow links, wrong password, changed host key, full disk; the whole backend restarted mid-download and resuming; real archive extraction (zip, 7z, RAR, tar) and delete on both sides; run three times |
+| Browser tests | The real page against the real server: every setting saves, survives a restart and takes effect; login, logs, auto-queue |
 | Dependency audit | Known vulnerabilities, unmaintained crates, license problems, unknown sources |
 | Docs | Broken doc links |
 | Web UI | TypeScript and Svelte errors or warnings, UI build |

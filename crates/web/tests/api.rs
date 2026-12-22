@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use seedsync_core::Settings;
 use seedsync_store::Store;
 use seedsync_supervisor::{LftpBackend, SupervisorConfig, SupervisorHandle};
-use seedsync_web::{AppState, Auth, HostCheck, LogBuffer, router};
+use seedsync_web::{AppState, Auth, DebugSwitch, HostCheck, LogBuffer, router};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,6 +63,8 @@ async fn app_with_store(prepare: impl FnOnce(&mut Store)) -> App {
         config_dir: Some(Arc::new(dir.path().to_path_buf())),
         hosts: HostCheck::default(),
         auth: Auth::new(test_hash(), false),
+        listen: None,
+        debug_logs: DebugSwitch::default(),
     });
     let mut app = App {
         router,
@@ -358,6 +360,61 @@ async fn invalid_settings_are_rejected_field_by_field_and_nothing_changes() {
     assert!(fields.iter().any(|f| f["key"] == "port"));
     let saved = app.supervisor.settings().await.unwrap();
     assert_eq!(saved.lftp.remote_username, "seed", "nothing saved");
+    app.supervisor.shutdown().await;
+}
+
+/// The 422 bug: number boxes in the page send JSON numbers, not text.
+#[tokio::test]
+async fn settings_accept_json_numbers_and_booleans() {
+    let app = app_with(Some(saved_settings())).await;
+    let patch = json!({"Lftp": {
+        "num_max_connections_per_root_file": 16,
+        "num_max_connections_per_dir_file": "16",
+        "num_max_total_connections": 0,
+        "use_temp_file": true,
+    }});
+    let (s, body) = call(&app, "PUT", "/api/settings", patch).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let saved = app.supervisor.settings().await.unwrap();
+    assert_eq!(saved.lftp.num_max_connections_per_root_file.get(), 16);
+    assert_eq!(saved.lftp.num_max_connections_per_dir_file.get(), 16);
+    assert_eq!(saved.lftp.num_max_total_connections, 0);
+    assert!(saved.lftp.use_temp_file);
+
+    // An emptied box, and a body that isn't settings at all: a JSON error.
+    let empty = json!({"Lftp": {"remote_port": null}});
+    let (s, body) = call(&app, "PUT", "/api/settings", empty).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body["fields"][0]["error"],
+        "Enter a whole number from 1 to 65535."
+    );
+    for path in ["/api/settings", "/api/settings/test"] {
+        let method = if path.ends_with("test") {
+            "POST"
+        } else {
+            "PUT"
+        };
+        let (s, body) = call(&app, method, path, json!({"Lftp": ["x"]})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(body["error"].is_string(), "{body}");
+    }
+    app.supervisor.shutdown().await;
+}
+
+/// A value an older version saved outside today's limits doesn't get in the
+/// way of changing something else.
+#[tokio::test]
+async fn limits_only_apply_to_the_values_being_changed() {
+    let mut old = saved_settings();
+    old.set("Lftp", "num_max_connections_per_root_file", "500")
+        .unwrap();
+    let app = app_with(Some(old)).await;
+    let patch = json!({"Lftp": {"remote_username": "new"}});
+    let (s, _) = call(&app, "PUT", "/api/settings", patch).await;
+    assert_eq!(s, StatusCode::OK);
+    let saved = app.supervisor.settings().await.unwrap();
+    assert_eq!(saved.lftp.num_max_connections_per_root_file.get(), 500);
     app.supervisor.shutdown().await;
 }
 
