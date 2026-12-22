@@ -123,6 +123,7 @@ fn fold(c: char) -> char {
 pub(crate) struct Member {
     pub path: PathBuf,
     pub is_dir: bool,
+    pub is_link: bool,
 }
 
 /// The first two members that would land on the same file when case is
@@ -164,11 +165,25 @@ pub(crate) fn parse_7z_listing(text: &str) -> Vec<Member> {
             members.push(Member {
                 path: path.into(),
                 is_dir: false,
+                is_link: false,
             });
-        } else if (line == "Folder = +" || line.starts_with("Attributes = D"))
-            && let Some(last) = members.last_mut()
-        {
-            last.is_dir = true;
+            continue;
+        }
+        let (Some(last), Some((key, value))) = (members.last_mut(), line.split_once(" = ")) else {
+            continue;
+        };
+        match key {
+            "Folder" => last.is_dir |= value == "+",
+            "Symbolic Link" => last.is_link |= !value.is_empty(),
+            // "D drwxr-xr-x", "A lrwxrwxrwx", or only the second part.
+            "Attributes" | "Mode" => {
+                last.is_dir |= key == "Attributes" && value.starts_with('D');
+                last.is_link |= value
+                    .rsplit(' ')
+                    .next()
+                    .is_some_and(|m| m.starts_with("lrw"));
+            }
+            _ => {}
         }
     }
     members
@@ -182,6 +197,7 @@ pub(crate) fn parse_tar_listing(bytes: &[u8]) -> Vec<Member> {
         .map(|l| Member {
             path: bytes_to_path(l),
             is_dir: l.ends_with(b"/"),
+            is_link: false,
         })
         .collect()
 }
@@ -236,6 +252,15 @@ mod tests {
             .collect();
         let want = [("d", true), ("d/A = b", false), ("e", true), ("f", false)];
         assert_eq!(got, want.map(|(p, d)| (p.to_owned(), d)));
+    }
+
+    #[test]
+    fn reads_links_in_7z_listings() {
+        let text = "Path = tar\nMode = lrwxrwxrwx\n\nPath = zip\nAttributes = A lrwxrwxrwx\n\n\
+                    Path = rar\nSymbolic Link = x\n\nPath = f\nMode = -rw-r--r--\n\
+                    Symbolic Link = \nAttributes = A -rw-r--r--\n";
+        let got: Vec<_> = parse_7z_listing(text).iter().map(|m| m.is_link).collect();
+        assert_eq!(got, [true, true, true, false]);
     }
 
     #[test]

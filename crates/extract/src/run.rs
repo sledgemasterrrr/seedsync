@@ -316,18 +316,7 @@ impl Extractor {
                 .as_ref()
                 .ok_or(ExtractError::ToolMissing("7-Zip"))?;
             if ignores_case {
-                let mut list = Command::new(seven);
-                list.args(["l", "-slt", "-ba", "-p-", "-sccUTF-8", "-bse2", "--"])
-                    .arg(&job.archive);
-                let mut listing = Vec::new();
-                let (status, errors) =
-                    run_tool(list, &name, |b| listing.extend_from_slice(b), stop).await?;
-                // 1 = warnings only, as below.
-                if !matches!(status.code(), Some(0 | 1)) {
-                    return Err(classify(&name, &errors));
-                }
-                let members = names::parse_7z_listing(&String::from_utf8_lossy(&listing));
-                refuse_case_clash(&name, &members)?;
+                refuse_case_clash(&name, &list_with_7z(seven, job, stop).await?)?;
             }
             let mut c = Command::new(seven);
             // x: keep folders; -y: yes to all; -aos: never overwrite (the
@@ -375,12 +364,20 @@ impl Extractor {
             // First, because a clash can also be why tar failed.
             refuse_case_clash(&name, &names::parse_tar_listing(&tar_names))?;
         }
-        // 7-Zip: 0 = ok, 1 = warnings only (files still extracted).
-        let ok = status.success()
-            || (!is_tar && (status.code() == Some(1) || only_skipped_links(&stderr_text)));
+        let ok = if is_tar {
+            status.success()
+        } else {
+            seven_zip_ok(status.code(), &stderr_text)
+        };
         if ok {
-            remove_link_placeholders(staging, &stderr_text)
-                .map_err(|e| classify_io(&name, staging, &e))?;
+            if !is_tar
+                && stderr_text.contains(SKIPPED_LINK)
+                && let Some(seven) = &self.seven_zip
+            {
+                let members = list_with_7z(seven, job, stop).await?;
+                remove_link_placeholders(staging, &members, &stderr_text)
+                    .map_err(|e| classify_io(&name, staging, &e))?;
+            }
             let said = tidy(&stderr_text);
             if !stderr_text.trim().is_empty() {
                 tracing::warn!(archive = %name, %said, "the extractor left something out");
@@ -471,44 +468,80 @@ async fn run_tool(
     Ok((status.map_err(failed)?, stderr))
 }
 
-/// True if all 7-Zip complained about is links leading outside the folder,
-/// which it left out. Everything else was extracted.
-fn only_skipped_links(stderr: &str) -> bool {
-    let mut lines = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .peekable();
-    lines.peek().is_some()
-        && lines.all(|l| l.starts_with("ERROR: Dangerous ") && l.contains(" was ignored : "))
+/// Lists an archive's entries, for what 7-Zip unpacks.
+async fn list_with_7z(
+    seven: &Path,
+    job: &Job,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Vec<Member>, ExtractError> {
+    let name = archive_name(job);
+    let mut cmd = Command::new(seven);
+    cmd.args(["l", "-slt", "-ba", "-p-", "-sccUTF-8", "-bse2", "--"])
+        .arg(&job.archive);
+    let mut listing = Vec::new();
+    let (status, errors) = run_tool(cmd, &name, |b| listing.extend_from_slice(b), stop).await?;
+    // 1 = warnings only.
+    if !matches!(status.code(), Some(0 | 1)) {
+        return Err(classify(&name, &errors));
+    }
+    Ok(names::parse_7z_listing(&String::from_utf8_lossy(&listing)))
+}
+
+/// How 7-Zip starts the line for a link it left out because it leads
+/// outside. The link and its target follow, separated by " : ".
+const SKIPPED_LINK: &str = "ERROR: Dangerous link path was ignored : ";
+
+/// Whether 7-Zip extracted all it should: 0 = ok, 1 = warnings only (files
+/// still extracted), 2 = errors, fine if they are all about links it left
+/// out. No code means it was killed, whatever it said before that.
+fn seven_zip_ok(code: Option<i32>, stderr: &str) -> bool {
+    match code {
+        Some(0 | 1) => true,
+        Some(2) => {
+            let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+            let first = lines.next();
+            first
+                .into_iter()
+                .chain(lines)
+                .all(|l| l.starts_with(SKIPPED_LINK))
+                && first.is_some()
+        }
+        _ => false,
+    }
 }
 
 /// Newer versions of 7-Zip (26.00 does, 23.01 doesn't) leave an empty file
-/// where they skipped a link. It isn't in the archive, so it goes.
-fn remove_link_placeholders(staging: &Path, stderr: &str) -> std::io::Result<()> {
-    for line in stderr.lines() {
-        // "ERROR: Dangerous link path was ignored : <link> : <target>"
-        let Some((_, rest)) = line
-            .trim()
-            .strip_prefix("ERROR: Dangerous ")
-            .and_then(|l| l.split_once(" was ignored : "))
-        else {
+/// where they left out a link. It isn't in the archive, so it goes: only
+/// where the archive has a link, and nothing else, by exactly that name, and
+/// 7-Zip said it left that one out.
+fn remove_link_placeholders(
+    staging: &Path,
+    members: &[Member],
+    stderr: &str,
+) -> std::io::Result<()> {
+    let said: Vec<&str> = stderr
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(SKIPPED_LINK))
+        .collect();
+    let others: std::collections::HashSet<&Path> = members
+        .iter()
+        .filter(|m| !m.is_link)
+        .map(|m| m.path.as_path())
+        .collect();
+    for link in members.iter().filter(|m| m.is_link) {
+        let start = format!("{} : ", link.path.display());
+        let plain = link
+            .path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !plain || others.contains(link.path.as_path()) {
             continue;
-        };
-        // Either name can hold " : " itself, so try each place to split.
-        for (end, _) in rest.match_indices(" : ") {
-            let link = Path::new(&rest[..end]);
-            if !link
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
-                continue;
-            }
-            let path = staging.join(link);
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0) {
-                std::fs::remove_file(&path)?;
-                break;
-            }
+        }
+        let path = staging.join(&link.path);
+        if said.iter().any(|l| l.starts_with(&start))
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0)
+        {
+            std::fs::remove_file(&path)?;
         }
     }
     Ok(())
@@ -1164,13 +1197,78 @@ mod tests {
 
     #[test]
     fn only_skipped_links_are_forgiven() {
-        let link = "ERROR: Dangerous link path was ignored : esc : ../OUT\n";
-        assert!(only_skipped_links(link));
-        assert!(only_skipped_links(&format!("\n{link}{link}")));
-        assert!(!only_skipped_links(""));
-        assert!(!only_skipped_links(&format!(
-            "{link}ERROR: CRC Failed : Dangerous link path was ignored : x\n"
-        )));
+        let link = format!("{SKIPPED_LINK}esc : ../OUT\n");
+        assert!(seven_zip_ok(Some(2), &link));
+        assert!(seven_zip_ok(Some(2), &format!("\n{link}{link}")));
+        assert!(!seven_zip_ok(Some(2), ""));
+        let other = format!("{link}ERROR: CRC Failed : Dangerous link path was ignored : x\n");
+        assert!(!seven_zip_ok(Some(2), &other));
+        // Killed, or a crash, after saying it.
+        assert!(!seven_zip_ok(None, &link));
+        assert!(!seven_zip_ok(None, ""));
+        assert!(!seven_zip_ok(Some(255), &link));
+        assert!(seven_zip_ok(Some(0), "") && seven_zip_ok(Some(1), "WARNING: x"));
+    }
+
+    #[test]
+    fn empty_files_of_the_archive_are_never_taken_for_a_left_out_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = |path: &str, is_link| Member {
+            path: path.into(),
+            is_dir: false,
+            is_link,
+        };
+        // "a" is a real empty file; the link is called "a : b". "twice" is
+        // in the archive as a link and as a file.
+        let members = [
+            member("a", false),
+            member("a : b", true),
+            member("twice", true),
+            member("twice", false),
+            member("fine", true),
+        ];
+        for f in ["a", "a : b", "twice", "fine"] {
+            std::fs::write(dir.path().join(f), b"").unwrap();
+        }
+        let said = format!("{SKIPPED_LINK}a : b : ../x\n{SKIPPED_LINK}twice : ../x\n");
+        remove_link_placeholders(dir.path(), &members, &said).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["a", "fine", "twice"]);
+    }
+
+    /// The disk fills up between unpacking and moving: the list of replaced
+    /// files can't be written, and undoing needs no space.
+    #[test]
+    fn a_disk_full_while_moving_changes_nothing() {
+        let Some(small) = std::env::var_os("SEEDSYNC_TEST_SMALL_DISK") else {
+            eprintln!("skipping: SEEDSYNC_TEST_SMALL_DISK not set");
+            return;
+        };
+        let work = tempfile::tempdir_in(small).unwrap();
+        let out = work.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("old.txt"), b"old").unwrap();
+        let before = tree(&out);
+        let staged = [("one", "new.txt"), ("two", "old.txt")].map(|(name, file)| {
+            let staging = make_staging(&out).unwrap();
+            std::fs::write(staging.join(file), b"new").unwrap();
+            Staged {
+                staging,
+                out_dir: out.clone(),
+                name: name.to_owned(),
+                ignores_case: false,
+            }
+        });
+        let mut filler = std::fs::File::create(work.path().join("filler")).unwrap();
+        while std::io::Write::write_all(&mut filler, &[1; 4096]).is_ok() {}
+        let err = commit(&staged, true, &|| false).unwrap_err();
+        assert!(matches!(err, ExtractError::DiskFull(_)), "{err}");
+        assert_eq!(tree(&out), before);
     }
 
     #[test]

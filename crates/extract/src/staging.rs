@@ -75,9 +75,11 @@ fn remove_abandoned_after(out_dir: &Path, untouched: Duration) {
             );
             continue;
         }
-        let abandoned = match made_here(rest) {
-            Some((pid, started)) => process_start(pid) != Some(started),
-            None => untouched_for(&path, untouched),
+        let abandoned = match Owner::parse(rest) {
+            // Not a name SeedSync makes: someone else's folder.
+            None => continue,
+            Some(Owner::Here { pid, started }) => process_start(pid) != Some(started),
+            Some(Owner::Unknown) => untouched_for(&path, untouched),
         };
         if abandoned {
             tracing::info!(path = %path.display(), "removing an abandoned staging folder");
@@ -86,14 +88,48 @@ fn remove_abandoned_after(out_dir: &Path, untouched: Duration) {
     }
 }
 
-/// The process id and start time in a staging folder's name, if it was made
-/// where this process runs.
-fn made_here(rest: &str) -> Option<(u32, u64)> {
-    let mut parts = rest.split('-');
-    let pid = parts.next()?.parse().ok()?;
-    let started = parts.next()?.parse().ok()?;
-    // 0: the start time wasn't known, so whether it still runs isn't either.
-    (parts.next()? == place() && parts.next().is_some() && started != 0).then_some((pid, started))
+/// Who made a staging folder, from its name.
+#[derive(Debug, PartialEq, Eq)]
+enum Owner {
+    /// A process of this machine, boot and container.
+    Here { pid: u32, started: u64 },
+    /// SeedSync somewhere else, or a version from before names said where.
+    Unknown,
+}
+
+impl Owner {
+    /// `rest` is the name after the prefix. None unless it is exactly what
+    /// [`make_staging`] writes (`pid-started-place-n`), or what it wrote
+    /// before (`pid-n`).
+    fn parse(rest: &str) -> Option<Self> {
+        fn number<T: std::str::FromStr + ToString>(s: &str) -> Option<T> {
+            // Written back the same: no "+1" or "01".
+            s.parse().ok().filter(|n: &T| n.to_string() == s)
+        }
+        match rest.split('-').collect::<Vec<_>>()[..] {
+            [pid, n] => {
+                number::<u32>(pid)?;
+                number::<u64>(n)?;
+                Some(Self::Unknown)
+            }
+            [pid, started, at, n] => {
+                let (pid, started) = (number(pid)?, number(started)?);
+                number::<u64>(n)?;
+                let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+                if at.len() != 16 || !at.bytes().all(hex) {
+                    return None;
+                }
+                // 0: the start time wasn't known, so whether that process
+                // still runs isn't either.
+                Some(if at == place() && started != 0 {
+                    Self::Here { pid, started }
+                } else {
+                    Self::Unknown
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Identifies this machine, boot and container: the scope a process id
@@ -194,6 +230,19 @@ mod tests {
         let init = make_named(format!("1-{}-{}-0", process_start(1).unwrap(), place()));
         let elsewhere = make_named("4194399-5-0123456789abcdef-0".into());
         let old_style = make_named("4194399-0".into());
+        // Names SeedSync doesn't make.
+        let foreign = [
+            "notes",
+            "2024-photos",
+            "1-2-3",
+            "+7-0",
+            "007-0",
+            "7-0-",
+            "7-5-0123456789ABCDEF-0",
+            "7-5-0123-0",
+            "7-5-0123456789abcdef-0-1",
+        ]
+        .map(|n| make_named(n.into()));
 
         remove_abandoned(out.path());
         assert!(!dead.exists() && !reused.exists());
@@ -205,5 +254,8 @@ mod tests {
         remove_abandoned_after(out.path(), Duration::ZERO);
         assert!(!elsewhere.exists() && !old_style.exists());
         assert!(mine.exists() && init.exists() && backup.exists());
+        for p in foreign {
+            assert!(p.join("sub/file").exists(), "{} must stay", p.display());
+        }
     }
 }
