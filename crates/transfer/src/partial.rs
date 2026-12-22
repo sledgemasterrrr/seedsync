@@ -106,40 +106,93 @@ pub fn exists(local_dir: &Path, name: &str) -> bool {
         .any(|p| std::fs::symlink_metadata(p).is_ok())
 }
 
+/// How sure SeedSync is that what is at `local_dir/name` is its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ownership {
+    /// Not SeedSync's (or nothing says it is): left alone.
+    No,
+    /// Probably SeedSync's: its marker's file under other device and inode
+    /// numbers but with the same content proof, a download SeedSync took
+    /// up again without having named its file, or lftp's records from
+    /// before claims. It may be resumed, but never deleted or cut: if it
+    /// turns out wrong, it is left and the item downloaded beside it.
+    Adopted,
+    /// SeedSync's for certain: the very file its marker names (or nothing
+    /// is there yet).
+    Sure,
+}
+
+/// What [`Ownership`] `local_dir/name` has. See [`owns`].
+pub fn ownership(local_dir: &Path, name: &str, is_dir: bool) -> Ownership {
+    match read_marker(local_dir, name) {
+        Marker::Unreadable => Ownership::No,
+        Marker::Empty => {
+            if exists(local_dir, name) {
+                // Claimed, written, but never named (SeedSync stopped
+                // before it could): most likely its own, not certainly.
+                Ownership::Adopted
+            } else {
+                Ownership::Sure
+            }
+        }
+        Marker::Stamped { stamp, adopted } => {
+            let Some(now) = identity(local_dir, name) else {
+                return Ownership::Sure;
+            };
+            if now == stamp.id {
+                if adopted {
+                    Ownership::Adopted
+                } else {
+                    Ownership::Sure
+                }
+            } else if stamp
+                .proof
+                .is_some_and(|p| content_proof(local_dir, name) == Some(p))
+            {
+                Ownership::Adopted
+            } else {
+                Ownership::No
+            }
+        }
+        Marker::None => {
+            if is_dir {
+                return Ownership::No;
+            }
+            let target = local_dir.join(name);
+            let temp = with_suffix(&target, LFTP_TEMP_SUFFIX);
+            if status_path(&target).exists() || temp.exists() || status_path(&temp).exists() {
+                Ownership::Adopted
+            } else {
+                Ownership::No
+            }
+        }
+    }
+}
+
 /// True if what is at `local_dir/name` is SeedSync's own unfinished work:
 /// it has a job marker, or (for a single file) a download record or temp
-/// file of lftp's or SeedSync's. Only such data may be resumed, cut back or
-/// replaced; anything else was there before and is left alone.
+/// file of lftp's or SeedSync's. Only such data may be resumed; see
+/// [`owns_surely`] for what may be deleted. Anything else was there before
+/// and is left alone.
 ///
 /// A marker records which file it belongs to (see [`stamp`]): if what is
 /// there now is another file (the user deleted SeedSync's and put their
-/// own under that name), it isn't SeedSync's, whatever else is around.
+/// own under that name), it isn't SeedSync's, whatever else is around. A
+/// marker that can't be read means it isn't.
 ///
 /// On a network or FUSE share (an Unraid user share) the device and inode
 /// numbers can change with a remount, a restart or the mover, so a file
-/// whose numbers differ still counts as SeedSync's if it is unchanged since
-/// the stamp: same size, modification time and first and last bytes (for
-/// a folder, the same files with the same sizes and times).
+/// whose numbers differ still counts as SeedSync's (adopted) if it is
+/// unchanged since the stamp: same size, modification time and first and
+/// last bytes (for a folder, the same files with the same sizes and times).
 pub fn owns(local_dir: &Path, name: &str, is_dir: bool) -> bool {
-    match marker_stamp(local_dir, name) {
-        Some(Some(stamped)) => {
-            let Some(now) = identity(local_dir, name) else {
-                return true;
-            };
-            return now == stamped.id
-                || stamped
-                    .proof
-                    .is_some_and(|p| content_proof(local_dir, name) == Some(p));
-        }
-        Some(None) => return true,
-        None => {}
-    }
-    if is_dir {
-        return false;
-    }
-    let target = local_dir.join(name);
-    let temp = with_suffix(&target, LFTP_TEMP_SUFFIX);
-    status_path(&target).exists() || temp.exists() || status_path(&temp).exists()
+    ownership(local_dir, name, is_dir) != Ownership::No
+}
+
+/// True only if `local_dir/name` is certainly SeedSync's own, so parts of
+/// it may be deleted (a file that came out wrong).
+pub fn owns_surely(local_dir: &Path, name: &str, is_dir: bool) -> bool {
+    ownership(local_dir, name, is_dir) == Ownership::Sure
 }
 
 /// Which file is at `local_dir/name` (or its lftp temp file), if any:
@@ -182,14 +235,37 @@ struct Stamp {
     proof: Option<[u8; 32]>,
 }
 
-/// `None`: no marker. `Some(None)`: a marker that names no file yet (or
-/// can't be read). `Some(Some(stamp))`: the file it belongs to.
-fn marker_stamp(local_dir: &Path, name: &str) -> Option<Option<Stamp>> {
+/// A job marker as read from disk.
+enum Marker {
+    None,
+    /// There, but it can't be read or makes no sense: not SeedSync's.
+    Unreadable,
+    /// Claimed before anything was written; names no file yet.
+    Empty,
+    Stamped {
+        stamp: Stamp,
+        /// Taken up without certainty ([`Ownership::Adopted`]): stays so
+        /// for the rest of this download.
+        adopted: bool,
+    },
+}
+
+const ADOPTED: &str = "adopted";
+
+fn read_marker(local_dir: &Path, name: &str) -> Marker {
     let path = marker(local_dir, name);
-    if !path.is_file() {
-        return None;
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Marker::Unreadable,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Marker::None,
+        Err(_) => return Marker::Unreadable,
     }
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Marker::Unreadable;
+    };
+    if text.trim().is_empty() {
+        return Marker::Empty;
+    }
     let mut lines = text.lines();
     let mut parts = lines.next().unwrap_or_default().split_whitespace();
     let mut num = || parts.next().and_then(|p| p.parse::<u128>().ok());
@@ -200,13 +276,41 @@ fn marker_stamp(local_dir: &Path, name: &str) -> Option<Option<Stamp>> {
             .map(|(dev, ino)| (dev, ino, born)),
         _ => None,
     };
-    let proof = lines
-        .next()
-        .and_then(|l| l.strip_prefix("proof "))
-        .and_then(from_hex);
-    Some(id.map(|id| Stamp { id, proof }))
+    let Some(id) = id else {
+        return Marker::Unreadable;
+    };
+    let mut proof = None;
+    let mut adopted = false;
+    for line in lines {
+        if let Some(p) = line.strip_prefix("proof ") {
+            match from_hex(p) {
+                Some(p) => proof = Some(p),
+                None => return Marker::Unreadable,
+            }
+        } else if line == ADOPTED {
+            adopted = true;
+        } else if !line.is_empty() {
+            return Marker::Unreadable;
+        }
+    }
+    Marker::Stamped {
+        stamp: Stamp { id, proof },
+        adopted,
+    }
 }
 
+/// `None`: no marker. `Some(None)`: a marker that names no file yet (or
+/// can't be read). `Some(Some(stamp))`: the file it belongs to.
+#[cfg(test)]
+fn marker_stamp(local_dir: &Path, name: &str) -> Option<Option<Stamp>> {
+    match read_marker(local_dir, name) {
+        Marker::None => None,
+        Marker::Unreadable | Marker::Empty => Some(None),
+        Marker::Stamped { stamp, .. } => Some(Some(stamp)),
+    }
+}
+
+#[cfg(test)]
 fn marker_identity(local_dir: &Path, name: &str) -> Option<Option<FileId>> {
     marker_stamp(local_dir, name).map(|s| s.map(|s| s.id))
 }
@@ -308,9 +412,16 @@ fn content_proof(local_dir: &Path, name: &str) -> Option<[u8; 32]> {
 /// ends. On a share where the identity isn't stable, a mismatch only makes
 /// SeedSync fetch beside the file instead of resuming it.
 pub fn stamp(local_dir: &Path, name: &str) -> io::Result<()> {
-    if marker_identity(local_dir, name).is_none() {
-        return Ok(());
-    }
+    let adopted = match read_marker(local_dir, name) {
+        Marker::None | Marker::Unreadable => return Ok(()),
+        Marker::Empty => false,
+        Marker::Stamped { adopted, .. } => adopted,
+    };
+    write_stamp(local_dir, name, adopted)
+}
+
+/// Writes the marker of `local_dir/name` naming the file there now.
+fn write_stamp(local_dir: &Path, name: &str, adopted: bool) -> io::Result<()> {
     let Some((dev, ino, born)) = identity(local_dir, name) else {
         return Ok(());
     };
@@ -321,7 +432,15 @@ pub fn stamp(local_dir: &Path, name: &str) -> io::Result<()> {
     let tmp = with_suffix(&path, STAMP_TMP);
     {
         let mut f = File::create(&tmp)?;
-        io::Write::write_all(&mut f, format!("{dev} {ino} {born}\n{proof}").as_bytes())?;
+        let flag = if adopted {
+            format!("{ADOPTED}\n")
+        } else {
+            String::new()
+        };
+        io::Write::write_all(
+            &mut f,
+            format!("{dev} {ino} {born}\n{proof}{flag}").as_bytes(),
+        )?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
@@ -368,16 +487,22 @@ pub fn take(local_dir: &Path, name: &str, is_dir: bool) -> io::Result<Result<(),
         claim(local_dir, name)?;
         return Ok(Ok(()));
     }
-    if owns(local_dir, name, is_dir) {
-        // Adopt it (a download from before claims existed has none) and
-        // record which file it is.
-        if marker_identity(local_dir, name).is_none() {
-            claim(local_dir, name)?;
+    match ownership(local_dir, name, is_dir) {
+        Ownership::Sure => {
+            stamp(local_dir, name)?;
+            Ok(Ok(()))
         }
-        stamp(local_dir, name)?;
-        return Ok(Ok(()));
+        Ownership::Adopted => {
+            // Taken up again, but only as probably SeedSync's: recorded
+            // so, with which file it is now.
+            if matches!(read_marker(local_dir, name), Marker::None) {
+                claim(local_dir, name)?;
+            }
+            write_stamp(local_dir, name, true)?;
+            Ok(Ok(()))
+        }
+        Ownership::No => Ok(Err(NotOurs(name.to_owned()))),
     }
-    Ok(Err(NotOurs(name.to_owned())))
 }
 
 /// [`take`] for an engine about to start `job`.
@@ -767,6 +892,51 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"mine");
     }
 
+    /// dot's fourth review: a marker that can't be read, or makes no
+    /// sense, means "not ours"; one claimed and written but never named
+    /// (a crash) is resumed but never deleted; a fresh one is certain.
+    #[test]
+    fn only_a_named_file_is_surely_seedsyncs() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+        assert!(owns_surely(dir, "a", false), "nothing there yet");
+        std::fs::write(dir.join("a"), b"partial").unwrap();
+        assert_eq!(ownership(dir, "a", false), Ownership::Adopted);
+        stamp(dir, "a").unwrap();
+        assert_eq!(ownership(dir, "a", false), Ownership::Sure);
+
+        // A crash before the stamp, then taken up again: adopted for good.
+        assert_eq!(take(dir, "b", false).unwrap(), Ok(()));
+        std::fs::write(dir.join("b"), b"partial").unwrap();
+        assert_eq!(take(dir, "b", false).unwrap(), Ok(()));
+        stamp(dir, "b").unwrap();
+        assert_eq!(ownership(dir, "b", false), Ownership::Adopted);
+
+        // lftp's records from before claims: adopted, not certain.
+        std::fs::write(dir.join("c"), b"part").unwrap();
+        std::fs::write(status_path(&dir.join("c")), b"size=9\n").unwrap();
+        assert_eq!(take(dir, "c", false).unwrap(), Ok(()));
+        assert_eq!(ownership(dir, "c", false), Ownership::Adopted);
+
+        for bad in [
+            &b"garbage"[..],
+            b"1 2 3\nproof zz\n",
+            b"1 2\n",
+            b"1 2 3\nwhat\n",
+            &[0xff, 0xfe],
+        ] {
+            std::fs::write(marker(dir, "a"), bad).unwrap();
+            assert!(!owns(dir, "a", false), "{bad:?}");
+            assert!(take(dir, "a", false).unwrap().is_err());
+        }
+        assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"partial");
+        // A marker that is a folder can't be read either.
+        std::fs::remove_file(marker(dir, "a")).unwrap();
+        std::fs::create_dir(marker(dir, "a")).unwrap();
+        assert!(!owns(dir, "a", false));
+    }
+
     fn move_like_the_mover(from: &Path, to: &Path) {
         let t = std::fs::metadata(from).unwrap().modified().unwrap();
         let tmp = with_suffix(to, ".moving");
@@ -797,7 +967,13 @@ mod tests {
         move_like_the_mover(&dir.join("a"), &dir.join("a"));
         assert_ne!(identity(dir, "a").unwrap(), before, "new inode");
         assert!(owns(dir, "a", false));
+        // dot's fourth review: a proof is no certainty. It may be resumed,
+        // never deleted, also after it is restamped and run again.
+        assert_eq!(ownership(dir, "a", false), Ownership::Adopted);
         assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+        stamp(dir, "a").unwrap();
+        assert_eq!(ownership(dir, "a", false), Ownership::Adopted);
+        assert!(!owns_surely(dir, "a", false));
         // Restamped with the new numbers.
         assert_eq!(
             marker_identity(dir, "a"),

@@ -26,7 +26,12 @@ use tracing::{info, warn};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Checked {
     /// Every file matches the seedbox; `copy` is what the seedbox had.
-    Same { copy: CheckedCopy, files: usize },
+    Same {
+        copy: CheckedCopy,
+        files: usize,
+        /// Each local file that was compared, with its SHA-256.
+        sums: Vec<(PathBuf, [u8; 32])>,
+    },
     /// The sizes match but the contents could not be compared; the reason
     /// is shown to the user.
     Unchecked(String),
@@ -145,6 +150,7 @@ async fn compare<L: RemoteLister>(
     let mut differs = Vec::new();
     let mut changed: Option<String> = None;
     let mut no_tool = false;
+    let mut sums = Vec::new();
     let mut total = 0u64;
     let mut modified = None;
     for item in &items {
@@ -199,7 +205,9 @@ async fn compare<L: RemoteLister>(
             continue;
         };
         let local = local.map_err(|e| temporary(format!("can't read '{}': {e}", item.remote)))?;
-        if local != remote {
+        if local == remote {
+            sums.push((item.local.clone(), local));
+        } else {
             warn!(file = %item.remote, "finished file differs from the seedbox");
             differs.push(item.local.clone());
         }
@@ -224,6 +232,7 @@ async fn compare<L: RemoteLister>(
                 local_tree: 0,
             },
             files: items.len(),
+            sums,
         }
     })
 }

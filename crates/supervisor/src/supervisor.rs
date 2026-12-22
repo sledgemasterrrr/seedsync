@@ -1104,10 +1104,9 @@ impl<F: BackendFactory> Supervisor<F> {
                         self.model_file(&name).and_then(|f| f.remote_size)
                     }
                     Done::Kept(why) => {
-                        warn!(%name, %why, "unchecked download let go");
-                        self.notice(format!(
-                            "Couldn't check the new copy of '{name}' against the seedbox: {why}"
-                        ));
+                        warn!(%name, %why, "new copy not taken");
+                        self.forget_checked(&name);
+                        self.notice(format!("'{name}': {why}"));
                         None
                     }
                 };
@@ -2561,6 +2560,45 @@ fn remove_any(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// Runs blocking file work off the async threads; an error becomes a
+/// transfer error starting with `what`.
+async fn off_thread<T: Send + 'static>(
+    what: &'static str,
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, TransferError> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(TransferError::new(
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                TransferErrorKind::LocalPermission
+            } else {
+                TransferErrorKind::Temporary
+            },
+            format!("{what}: {e}"),
+        )),
+        Err(e) => Err(TransferError::new(
+            TransferErrorKind::Temporary,
+            format!("{what}: {e}"),
+        )),
+    }
+}
+
+/// What to say when files placed by a swap were changed by someone before
+/// the swap could confirm them: they are left, and what they replaced kept.
+fn changed_after_placing(changed: &[PathBuf]) -> String {
+    let first = changed
+        .first()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    format!(
+        "{} file(s) (first {first}) changed after they were moved into place, so they are left as \
+         they are and the files they replaced are kept in {}/{}",
+        changed.len(),
+        seedsync_core::FETCH_DIR,
+        ".seedsync-swaps"
+    )
+}
+
 /// Runs one download, compares it with the seedbox and, if it checks out,
 /// puts it in place. Nothing that wasn't SeedSync's is changed or deleted
 /// at any point.
@@ -2634,11 +2672,15 @@ async fn download<E: Engine, L: RemoteLister>(
             })
             .await;
         let (root, item) = (local_dir.to_owned(), job.name.clone());
-        blocking(
+        let changed = off_thread(
             "could not finish moving the checked download into place",
-            Box::new(move || fetch::resume_swap(&root, &item).map(|_| ())),
+            move || fetch::resume_swap(&root, &item),
         )
-        .await?;
+        .await?
+        .unwrap_or_default();
+        if !changed.is_empty() {
+            return Ok(Done::Kept(changed_after_placing(&changed)));
+        }
         let _ = tx
             .send(Event::Verifying {
                 name: job.name.clone(),
@@ -2725,35 +2767,41 @@ async fn download<E: Engine, L: RemoteLister>(
     let (dir, name, is_dir) = (placement.dir.clone(), job.name.clone(), job.is_dir);
     let staged = placement.staged;
     let local_dir = local_dir.to_owned();
-    // Only the files that were checked are moved.
-    let verified: Vec<PathBuf> = if is_dir {
-        job.files.iter().map(|(rel, _)| rel.clone()).collect()
-    } else {
-        vec![PathBuf::new()]
-    };
-    // Moves a finished copy into place (or, in place, ends SeedSync's claim).
-    let put_in_place = {
-        let (dir, name, local_dir) = (dir.clone(), name.clone(), local_dir.clone());
-        move || -> std::io::Result<()> {
-            if staged {
-                fetch::swap_in(&local_dir, &name, &verified)
-            } else {
-                fetch::finish(&dir, &name)
-            }
-        }
-    };
     match checked {
-        verify::Checked::Same { copy, .. } => {
+        verify::Checked::Same { copy, sums, .. } => {
             // The copy as it is now (in the fetch folder for a staged one;
             // moving it keeps every size and date).
             let here = scan_here(dir.clone()).await;
             let copy = verify::with_trees(copy, remote, here.as_ref());
             placing(Some(copy)).await;
-            blocking(
+            if !staged {
+                let (dir, name) = (dir.clone(), name.clone());
+                off_thread("could not finish the download", move || {
+                    fetch::finish(&dir, &name)
+                })
+                .await?;
+                return Ok(Done::Checked(copy));
+            }
+            // Only the files that were checked are moved, each with the
+            // checksum it was checked with.
+            let root = dir.join(&name);
+            let verified: Vec<(PathBuf, [u8; 32])> = sums
+                .into_iter()
+                .filter_map(|(path, sha)| {
+                    path.strip_prefix(&root)
+                        .ok()
+                        .map(|rel| (rel.to_owned(), sha))
+                })
+                .collect();
+            let (ld, item) = (local_dir.clone(), name.clone());
+            let changed = off_thread(
                 "could not move the checked download into place",
-                Box::new(put_in_place),
+                move || fetch::swap_in(&ld, &item, &verified),
             )
             .await?;
+            if !changed.is_empty() {
+                return Ok(Done::Kept(changed_after_placing(&changed)));
+            }
             Ok(Done::Checked(copy))
         }
         verify::Checked::Unchecked(why) if staged => {
@@ -2766,15 +2814,15 @@ async fn download<E: Engine, L: RemoteLister>(
             )
             .await?;
             Ok(Done::Kept(format!(
-                "{why}; the copy that was already here was kept"
+                "couldn't check the new copy against the seedbox ({why}), so the copy that was already here was kept"
             )))
         }
         verify::Checked::Unchecked(why) => {
             placing(None).await;
-            blocking(
-                "could not move the download into place",
-                Box::new(put_in_place),
-            )
+            let (dir, name) = (dir.clone(), name.clone());
+            off_thread("could not finish the download", move || {
+                fetch::finish(&dir, &name)
+            })
             .await?;
             Ok(Done::Unchecked(why))
         }
@@ -2792,14 +2840,18 @@ async fn download<E: Engine, L: RemoteLister>(
             // Only SeedSync's own download is touched: the files that came
             // out wrong are fetched again.
             let shown = job.name.clone();
-            blocking(
-                "could not remove a download that didn't match",
-                Box::new(move || fetch::discard(&dir, &shown, is_dir, &files)),
-            )
+            let removed = off_thread("could not remove a download that didn't match", move || {
+                fetch::discard(&dir, &shown, is_dir, &files)
+            })
             .await?;
             Err(TransferError::new(
                 TransferErrorKind::Mismatch,
-                if not_here > 0 {
+                if !removed {
+                    format!(
+                        "'{first}' did not match the seedbox; the copy here may not be SeedSync's \
+                         own, so it is left as it is and the next try downloads beside it"
+                    )
+                } else if not_here > 0 {
                     format!(
                         "{not_here} of the seedbox's files (first '{first}') weren't downloaded; \
                          links inside a folder on the seedbox are not downloaded"
@@ -2824,14 +2876,20 @@ async fn download<E: Engine, L: RemoteLister>(
             } else {
                 vec![dir.join(&name)]
             };
-            blocking(
-                "could not remove an outdated download",
-                Box::new(move || fetch::discard(&dir, &name, is_dir, &files)),
-            )
+            let removed = off_thread("could not remove an outdated download", move || {
+                fetch::discard(&dir, &name, is_dir, &files)
+            })
             .await?;
             Err(TransferError::new(
                 TransferErrorKind::RemoteChanged,
-                format!("{why}; downloading it again"),
+                if removed {
+                    format!("{why}; downloading it again")
+                } else {
+                    format!(
+                        "{why}; the copy here may not be SeedSync's own, so it is left as it is \
+                         and the next try downloads beside it"
+                    )
+                },
             ))
         }
     }

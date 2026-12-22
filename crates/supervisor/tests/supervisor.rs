@@ -1961,9 +1961,10 @@ async fn an_unchecked_download_never_replaces_whats_here() {
     // Already here and the wrong size: downloaded beside it.
     h.command("a.mkv", Command::Queue).await.ok();
     let snap = wait_for(&h, "ended", |s| {
-        s.notices
-            .iter()
-            .any(|n| n.text.contains("Couldn't check the new copy of 'a.mkv'"))
+        s.notices.iter().any(|n| {
+            n.text
+                .contains("'a.mkv': couldn't check the new copy against the seedbox")
+        })
     })
     .await;
     assert!(
@@ -1983,6 +1984,35 @@ async fn an_unchecked_download_never_replaces_whats_here() {
     assert_ne!(state(&snap, "a.mkv"), Some(FileState::Downloaded));
     assert_ne!(state(&snap, "a.mkv"), Some(FileState::Unchecked));
     assert!(!env.local.join(seedsync_core::FETCH_DIR).exists());
+    h.shutdown().await;
+}
+
+/// dot's fourth review: a download SeedSync only probably owns (claimed but
+/// never named: a crash) is resumed, but when it comes out wrong nothing of
+/// it is deleted: it is left, and the next try downloads beside it.
+#[tokio::test]
+async fn a_copy_only_probably_seedsyncs_is_never_deleted() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a.mkv", 10)]);
+    env.fake.with(|w| {
+        w.bad_sums.insert("a.mkv".into(), 1);
+    });
+    seedsync_transfer::partial::claim(&env.local, "a.mkv").unwrap();
+    std::fs::write(env.local.join("a.mkv"), b"part").unwrap();
+    let h = env.start();
+    h.command("a.mkv", Command::Queue).await.ok();
+    let snap = wait_for(&h, "downloaded beside it", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.contains("may not be SeedSync's own")),
+        "{:?}",
+        snap.notices
+    );
+    assert_eq!(env.fake.started("a.mkv"), 2);
     h.shutdown().await;
 }
 
@@ -2007,7 +2037,13 @@ async fn a_swap_stopped_half_way_is_finished_on_the_next_start() {
     let ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
     std::fs::write(
         swap.join("list"),
-        format!("seedsync-swap 1\n- 4 {ns}\nend\n"),
+        format!(
+            "seedsync-swap 2\n- {} 4 {ns}\nend\n",
+            Sha256::digest([0u8; 10])
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ),
     )
     .unwrap();
     let h = env.start();

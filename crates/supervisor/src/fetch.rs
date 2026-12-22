@@ -107,14 +107,15 @@ const LIST: &str = "list";
 const PLACED: &str = "placed";
 /// A list given up because the user deleted the item meanwhile.
 const DROPPED: &str = "dropped";
-const HEADER: &str = "seedsync-swap 1";
+const HEADER: &str = "seedsync-swap 2";
 
 // How a checked copy is swapped in, for whoever changes this:
 //
 // 1. Before the first move, the swap gets its own folder
 //    (`.seedsync-fetch/.seedsync-swaps/<name>.<n>`) with a list of every
-//    file to move and the size and date of each file it replaces, written
-//    and synced to disk. If that can't be made, nothing moves.
+//    file to move with its SHA-256 from the check, and the size and date of
+//    each file it replaces, written and synced to disk. If that can't be
+//    made, nothing moves.
 // 2. Only the files that were checked are moved. Each file it replaces is
 //    first moved into the swap's folder as `old/<i>`, then the new one is
 //    moved into place. Nothing is ever renamed over something else.
@@ -123,8 +124,12 @@ const HEADER: &str = "seedsync-swap 1";
 //    goes on from the list. A step that was done is seen as done, so going
 //    over the list again never moves a file twice.
 // 4. Once every file is in place, the list becomes `placed` (synced), and
-//    only then are replaced files let go, and only those that are still
+//    only then are replaced files let go, each only once the new file in
+//    its place was read again and has the listed SHA-256 (in this try,
+//    whatever happened before), and only if the replaced file is still
 //    exactly as listed. Anything else stays in the swap's folder.
+// 5. A move cut off between its two steps (link, then unlink) leaves two
+//    names of one file; the next try sees that and finishes it.
 
 /// A swap's step, for tests to fail or stop at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +140,9 @@ enum Step {
     Save,
     /// Moving a checked file into place.
     Place,
+    /// Between the two steps of a move by link (link made, old name not
+    /// yet removed).
+    Link,
     /// Marking the list as placed.
     Placed,
     /// Letting go of a replaced file.
@@ -150,6 +158,8 @@ type Fault<'a> = &'a dyn Fn(Step) -> io::Result<()>;
 struct Entry {
     /// Path inside the item (empty for a single file).
     rel: PathBuf,
+    /// The new file's SHA-256, from the check.
+    sha: [u8; 32],
     /// Size and date (ns) of the file it replaces, if one was there.
     old: Option<(u64, i128)>,
 }
@@ -167,19 +177,27 @@ const RENAMER: Renamer = Renamer {
     links: true,
 };
 
-/// Moves the checked files `verified` (paths inside `name`; one empty path
-/// for a single file) of `name` from the fetch folder into `local_dir`,
+/// Moves the checked files `verified` (paths inside `name`, one empty path
+/// for a single file, each with its SHA-256 from the check) of `name` from
+/// the fetch folder into `local_dir`,
 /// replacing files of the same name and keeping anything else there. On a
 /// clash (a file where the seedbox has a folder, or the other way round)
 /// nothing moves. A swap left unfinished by an earlier try is finished
 /// first, instead. Blocking.
-pub(crate) fn swap_in(local_dir: &Path, name: &str, verified: &[PathBuf]) -> io::Result<()> {
+/// Returns the files that turned out different from the check after they
+/// were placed (changed by someone since); they are left as they are and
+/// the files they replaced kept.
+pub(crate) fn swap_in(
+    local_dir: &Path,
+    name: &str,
+    verified: &[(PathBuf, [u8; 32])],
+) -> io::Result<Vec<PathBuf>> {
     swap_with(local_dir, name, verified, &|_| Ok(()), RENAMER)
 }
 
-/// Finishes a swap of `name` an earlier try left unfinished, if any. True
-/// if there was one. Blocking.
-pub(crate) fn resume_swap(local_dir: &Path, name: &str) -> io::Result<bool> {
+/// Finishes a swap of `name` an earlier try left unfinished, if any, and
+/// says what [`swap_in`] says (`None` if there was none). Blocking.
+pub(crate) fn resume_swap(local_dir: &Path, name: &str) -> io::Result<Option<Vec<PathBuf>>> {
     resume_with(local_dir, name, &|_| Ok(()), RENAMER)
 }
 
@@ -225,20 +243,20 @@ fn pending(local_dir: &Path, name: &str) -> Option<PathBuf> {
 fn swap_with(
     local_dir: &Path,
     name: &str,
-    verified: &[PathBuf],
+    verified: &[(PathBuf, [u8; 32])],
     fault: Fault<'_>,
     how: Renamer,
-) -> io::Result<()> {
-    if resume_with(local_dir, name, fault, how)? {
-        return Ok(());
+) -> io::Result<Vec<PathBuf>> {
+    if let Some(changed) = resume_with(local_dir, name, fault, how)? {
+        return Ok(changed);
     }
     let fetch = fetch_dir(local_dir);
     let (src, dst) = (fetch.join(name), local_dir.join(name));
     let mut entries = Vec::new();
-    let mut rels: Vec<&PathBuf> = verified.iter().collect();
+    let mut rels: Vec<&(PathBuf, [u8; 32])> = verified.iter().collect();
     rels.sort();
-    rels.dedup();
-    for rel in rels {
+    rels.dedup_by(|a, b| a.0 == b.0);
+    for (rel, sha) in rels {
         if rel.is_absolute()
             || rel
                 .components()
@@ -277,6 +295,7 @@ fn swap_with(
         };
         entries.push(Entry {
             rel: rel.clone(),
+            sha: *sha,
             old,
         });
     }
@@ -353,8 +372,9 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// One line per file: `<path in hex or -> <old size> <old date ns>` or
-/// `<path> new`, then `end`, so a cut-off list is never trusted.
+/// One line per file: `<path in hex, or -> <sha256> <old size> <old date
+/// ns>`, or `<path> <sha256> new`, then `end`, so a cut-off list is never
+/// trusted.
 fn encode(entries: &[Entry]) -> String {
     use std::os::unix::ffi::OsStrExt;
     let mut s = format!("{HEADER}\n");
@@ -364,9 +384,10 @@ fn encode(entries: &[Entry]) -> String {
         } else {
             hex(e.rel.as_os_str().as_bytes())
         };
+        let sha = hex(&e.sha);
         match e.old {
-            Some((size, ns)) => s.push_str(&format!("{rel} {size} {ns}\n")),
-            None => s.push_str(&format!("{rel} new\n")),
+            Some((size, ns)) => s.push_str(&format!("{rel} {sha} {size} {ns}\n")),
+            None => s.push_str(&format!("{rel} {sha} new\n")),
         }
     }
     s.push_str("end\n");
@@ -389,19 +410,25 @@ fn decode(text: &str) -> Option<Vec<Entry>> {
             "-" => PathBuf::new(),
             h => PathBuf::from(std::ffi::OsStr::from_bytes(&unhex(h)?)),
         };
-        let old = match (f.next()?, f.next()) {
-            ("new", None) => None,
-            (size, Some(ns)) => Some((size.parse().ok()?, ns.parse().ok()?)),
+        let sha: [u8; 32] = unhex(f.next()?)?.try_into().ok()?;
+        let old = match (f.next()?, f.next(), f.next()) {
+            ("new", None, None) => None,
+            (size, Some(ns), None) => Some((size.parse().ok()?, ns.parse().ok()?)),
             _ => return None,
         };
-        out.push(Entry { rel, old });
+        out.push(Entry { rel, sha, old });
     }
     None
 }
 
-fn resume_with(local_dir: &Path, name: &str, fault: Fault<'_>, how: Renamer) -> io::Result<bool> {
+fn resume_with(
+    local_dir: &Path,
+    name: &str,
+    fault: Fault<'_>,
+    how: Renamer,
+) -> io::Result<Option<Vec<PathBuf>>> {
     let Some(folder) = pending(local_dir, name) else {
-        return Ok(false);
+        return Ok(None);
     };
     let file = if kind_at(&folder.join(PLACED)).is_some() {
         PLACED
@@ -417,8 +444,7 @@ fn resume_with(local_dir: &Path, name: &str, fault: Fault<'_>, how: Renamer) -> 
         ))
     })?;
     tracing::info!(%name, folder = %folder.display(), "finishing a swap an earlier try left");
-    run(local_dir, name, &folder, &entries, fault, how)?;
-    Ok(true)
+    run(local_dir, name, &folder, &entries, fault, how).map(Some)
 }
 
 /// Goes through the list: moves what is left, then cleans up.
@@ -429,7 +455,7 @@ fn run(
     entries: &[Entry],
     fault: Fault<'_>,
     how: Renamer,
-) -> io::Result<()> {
+) -> io::Result<Vec<PathBuf>> {
     let fetch = fetch_dir(local_dir);
     let (src, dst) = (fetch.join(name), local_dir.join(name));
     let stopped = |e: io::Error| {
@@ -483,13 +509,20 @@ fn run(
             .and_then(|f| f.sync_all())
             .map_err(stopped)?;
     }
-    // Let go of the replaced files that are exactly as they were listed.
+    // Let go of a replaced file only once the new file in its place reads
+    // as checked (now, in this try) and the replaced one is as listed.
     let mut kept = 0;
+    let mut changed = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         let Some(listed) = e.old else { continue };
         let aside = folder.join("old").join(i.to_string());
+        let to = under(&dst, &e.rel);
+        let new_ok = sha_of(&to).is_ok_and(|sha| sha == e.sha);
+        if !new_ok {
+            changed.push(to.clone());
+        }
         match std::fs::symlink_metadata(&aside) {
-            Ok(m) if !m.is_dir() && stamp_of(&m) == listed => {
+            Ok(m) if new_ok && !m.is_dir() && stamp_of(&m) == listed => {
                 fault(Step::Drop)?;
                 std::fs::remove_file(&aside)?;
             }
@@ -497,9 +530,9 @@ fn run(
                 kept += 1;
                 tracing::warn!(
                     %name,
-                    file = %under(&dst, &e.rel).display(),
+                    file = %to.display(),
                     kept = %aside.display(),
-                    "the file it replaced changed meanwhile; it is kept"
+                    "the file there or the one it replaced changed meanwhile; the replaced one is kept"
                 );
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -520,12 +553,36 @@ fn run(
     if let Err(e) = drop_staged(local_dir, name) {
         tracing::warn!(%name, error = %e, "the checked copy is in place; what is left of it in the fetch folder stays");
     }
-    Ok(())
+    Ok(changed)
+}
+
+/// SHA-256 of a plain file (never through a link).
+fn sha_of(path: &Path) -> io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("not a plain file"));
+    }
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            return Ok(h.finalize().into());
+        }
+        h.update(&buf[..n]);
+    }
 }
 
 /// Moves the file at `to` aside, unless that was done already.
 fn save(to: &Path, aside: &Path, fault: Fault<'_>, how: Renamer) -> io::Result<()> {
     if kind_at(aside).is_some() {
+        if same_file(to, aside) {
+            // A move by link cut off between its two steps: finish it.
+            fault(Step::Save)?;
+            std::fs::remove_file(to)?;
+        }
         return Ok(());
     }
     if kind_at(to).is_none() {
@@ -533,7 +590,7 @@ fn save(to: &Path, aside: &Path, fault: Fault<'_>, how: Renamer) -> io::Result<(
         return Ok(());
     }
     fault(Step::Save)?;
-    rename_new(to, aside, how)?;
+    rename_new(to, aside, fault, how)?;
     if let Some(p) = aside.parent() {
         std::fs::File::open(p)?.sync_all()?;
     }
@@ -547,9 +604,8 @@ fn place_one(from: &Path, to: &Path, fault: Fault<'_>, how: Renamer) -> io::Resu
         std::fs::symlink_metadata(to),
     ) {
         (Err(e), Ok(_)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        (Ok(f), Ok(t)) => {
-            use std::os::unix::fs::MetadataExt;
-            if (f.dev(), f.ino()) == (t.dev(), t.ino()) {
+        (Ok(_), Ok(_)) => {
+            if same_file(from, to) {
                 // A move by link cut off between its two steps.
                 fault(Step::Place)?;
                 return std::fs::remove_file(from);
@@ -564,7 +620,7 @@ fn place_one(from: &Path, to: &Path, fault: Fault<'_>, how: Renamer) -> io::Resu
                 std::fs::create_dir_all(parent)?;
             }
             fault(Step::Place)?;
-            rename_new(from, to, how)
+            rename_new(from, to, fault, how)
         }
         (Err(e), Err(_)) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -574,8 +630,17 @@ fn place_one(from: &Path, to: &Path, fault: Fault<'_>, how: Renamer) -> io::Resu
     }
 }
 
+/// True if both paths are names of one file (not through links).
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => !a.is_dir() && (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
 /// Renames `from` to `to`, never replacing anything at `to`.
-fn rename_new(from: &Path, to: &Path, how: Renamer) -> io::Result<()> {
+fn rename_new(from: &Path, to: &Path, fault: Fault<'_>, how: Renamer) -> io::Result<()> {
     if how.no_replace_flag {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         use rustix::io::Errno;
@@ -589,7 +654,10 @@ fn rename_new(from: &Path, to: &Path, how: Renamer) -> io::Result<()> {
         // Making a link refuses to replace, too. A crash between the two
         // steps leaves two names of one file, which the next try sees.
         match std::fs::hard_link(from, to) {
-            Ok(()) => return std::fs::remove_file(from),
+            Ok(()) => {
+                fault(Step::Link)?;
+                return std::fs::remove_file(from);
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
             Err(_) => {}
         }
@@ -663,13 +731,26 @@ pub(crate) fn finish(dir: &Path, name: &str) -> io::Result<()> {
 
 /// Removes files of a download that turned out wrong, with their resume
 /// records, so the next try fetches them again. Only ever within a
-/// download SeedSync owns (refused otherwise). Blocking.
-pub(crate) fn discard(dir: &Path, name: &str, is_dir: bool, files: &[PathBuf]) -> io::Result<()> {
-    if !partial::owns(dir, name, is_dir) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("'{name}' isn't SeedSync's own download, so nothing of it is deleted"),
-        ));
+/// download that is certainly SeedSync's (in the download folder: the very
+/// file its claim names; the fetch folder is SeedSync's alone). One that is
+/// only probably SeedSync's is left as it is and the claim on it ended, so
+/// the next try downloads beside it: false. Refused for anything else.
+/// Blocking.
+pub(crate) fn discard(dir: &Path, name: &str, is_dir: bool, files: &[PathBuf]) -> io::Result<bool> {
+    let in_fetch = dir.file_name().is_some_and(|n| n == FETCH_DIR);
+    match partial::ownership(dir, name, is_dir) {
+        partial::Ownership::No => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("'{name}' isn't SeedSync's own download, so nothing of it is deleted"),
+            ));
+        }
+        partial::Ownership::Adopted if !in_fetch => {
+            tracing::warn!(%name, "may not be SeedSync's own download; left, and fetched beside it");
+            partial::release(dir, name)?;
+            return Ok(false);
+        }
+        _ => {}
     }
     for f in files {
         for p in [f.clone(), partial::status_path(f)] {
@@ -680,7 +761,7 @@ pub(crate) fn discard(dir: &Path, name: &str, is_dir: bool, files: &[PathBuf]) -
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Makes the finished download `dir/name` durable: every file's data, then
@@ -791,7 +872,7 @@ mod tests {
         swap_in(
             local,
             "Show",
-            &[PathBuf::from("e1"), PathBuf::from("Sub/Deeper/e2")],
+            &sums(local, "Show", &["e1", "Sub/Deeper/e2"]),
         )
         .unwrap();
         assert_eq!(read(&local.join("Show/e1")), "new");
@@ -804,7 +885,7 @@ mod tests {
         fs::create_dir_all(&fetch).unwrap();
         partial::claim(&fetch, "x").unwrap();
         fs::write(fetch.join("x"), "new").unwrap();
-        swap_in(local, "x", &[PathBuf::new()]).unwrap();
+        swap_in(local, "x", &sums(local, "x", &[""])).unwrap();
         assert_eq!(read(&local.join("x")), "new");
         assert!(!fetch.exists());
     }
@@ -821,12 +902,7 @@ mod tests {
         fs::create_dir_all(fetch.join("Show/Sub")).unwrap();
         fs::write(fetch.join("Show/e1"), "new").unwrap();
         fs::write(fetch.join("Show/Sub/e2"), "two").unwrap();
-        let err = swap_in(
-            local,
-            "Show",
-            &[PathBuf::from("e1"), PathBuf::from("Sub/e2")],
-        )
-        .unwrap_err();
+        let err = swap_in(local, "Show", &sums(local, "Show", &["e1", "Sub/e2"])).unwrap_err();
         assert!(
             err.to_string().contains("'Show/Sub' is a file here"),
             "{err}"
@@ -838,7 +914,7 @@ mod tests {
         // A folder where the seedbox has a file.
         fs::create_dir(local.join("y")).unwrap();
         fs::write(fetch.join("y"), "new").unwrap();
-        let err = swap_in(local, "y", &[PathBuf::new()]).unwrap_err();
+        let err = swap_in(local, "y", &sums(local, "y", &[""])).unwrap_err();
         assert!(err.to_string().contains("'y' is a folder here"), "{err}");
         assert!(local.join("y").is_dir());
         assert!(!swap_pending(local, "Show") && !swap_pending(local, "y"));
@@ -856,7 +932,7 @@ mod tests {
         fs::write(fetch.join("Show/e1"), "new").unwrap();
         // Never checked: let go with the rest of the copy, never moved in.
         fs::write(fetch.join("Show/stray"), "unchecked").unwrap();
-        swap_in(local, "Show", &[PathBuf::from("e1")]).unwrap();
+        swap_in(local, "Show", &sums(local, "Show", &["e1"])).unwrap();
         assert_eq!(read(&local.join("Show/e1")), "new");
         assert!(!local.join("Show/stray").exists());
         assert!(!fetch.exists());
@@ -893,13 +969,37 @@ mod tests {
         fs::write(fetch.join("Show/x"), "unchecked").unwrap();
     }
 
-    fn checked() -> Vec<PathBuf> {
-        ["a", "sub/b", "new/c"].map(PathBuf::from).to_vec()
+    /// The staged files `rels` of `name`, with their checksums.
+    fn sums(local: &Path, name: &str, rels: &[&str]) -> Vec<(PathBuf, [u8; 32])> {
+        let root = fetch_dir(local).join(name);
+        rels.iter()
+            .map(|r| {
+                (
+                    PathBuf::from(r),
+                    sha_of(&under(&root, Path::new(r))).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn sha(text: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text.as_bytes()).into()
+    }
+
+    fn checked() -> Vec<(PathBuf, [u8; 32])> {
+        [("a", "new-a"), ("sub/b", "new-b"), ("new/c", "new-c")]
+            .map(|(p, t)| (PathBuf::from(p), sha(t)))
+            .to_vec()
     }
 
     /// Runs one swap try that stops at step `stop` (counted from 0), if it
     /// gets that far. True if it stopped there.
-    fn try_swap(local: &Path, how: Renamer, stop: Option<usize>) -> (io::Result<()>, bool) {
+    fn try_swap(
+        local: &Path,
+        how: Renamer,
+        stop: Option<usize>,
+    ) -> (io::Result<Vec<PathBuf>>, bool) {
         let count = std::cell::Cell::new(0);
         let fault = |_: Step| {
             let n = count.get();
@@ -915,23 +1015,28 @@ mod tests {
         (r, stopped)
     }
 
-    /// Every one of `need` is somewhere; once a try went through, the
-    /// unchanged originals it replaced are let go and need not be.
-    fn assert_kept(local: &Path, need: &[&str], done: bool, when: &str) {
+    /// After any try: every one of `need` is somewhere, except an original
+    /// the swap let go, and that only while the new file in its place is
+    /// the checked one (dot's fourth review: an old copy goes only once the
+    /// new file was confirmed, after the last stop; nobody writes during a
+    /// try, so what is there now is what was confirmed).
+    fn assert_kept(local: &Path, need: &[&str], when: &str) {
         let all = contents(local);
-        // Originals are let go only once every new file is in place, and
-        // that is on disk ("placed").
-        let placed = pending(local, "Show").is_some_and(|f| f.join(PLACED).exists());
-        let done = done || placed;
-        if done {
-            let show = local.join("Show");
-            let a = read(&show.join("a"));
-            assert!(a == "new-a" || a == "edited!", "{a} {when}");
-            assert_eq!(read(&show.join("sub/b")), "new-b", "{when}");
-            assert_eq!(read(&show.join("new/c")), "new-c", "{when}");
-        }
-        for n in need.iter().filter(|n| !(done && n.starts_with("old-"))) {
-            assert!(all.iter().any(|c| c == n), "'{n}' lost {when}");
+        let show = local.join("Show");
+        for n in need {
+            if all.iter().any(|c| c == n) {
+                continue;
+            }
+            let (path, new) = match *n {
+                "old-a" | "old-edited" => ("a", "new-a"),
+                "old-b" => ("sub/b", "new-b"),
+                _ => panic!("'{n}' lost {when}"),
+            };
+            let there = fs::read_to_string(show.join(path)).unwrap_or_default();
+            assert_eq!(
+                there, new,
+                "'{n}' let go without its new file confirmed {when}"
+            );
         }
     }
 
@@ -950,8 +1055,11 @@ mod tests {
             return false;
         }
         assert!(r.is_err());
-        assert_kept(local, &need, false, &when);
+        assert_kept(local, &need, &when);
         let mut conflict = false;
+        // Whether the original was still kept when the user wrote over
+        // the new file (then it must stay).
+        let mut old_a_kept_at_edit = false;
         if edit {
             // The user writes the file while the swap is half done.
             let a = local.join("Show/a");
@@ -961,7 +1069,17 @@ mod tests {
             let text = if listed { "edited!" } else { "old-edited" };
             match fs::read_to_string(&a) {
                 // The user writes over it: what it said is theirs to lose.
-                Ok(was) => need.retain(|n| *n != was),
+                Ok(was) => {
+                    if was == "new-a" {
+                        old_a_kept_at_edit = contents(local).iter().any(|c| c == "old-a");
+                        if !old_a_kept_at_edit {
+                            // Let go before, while the new file was there
+                            // and confirmed (checked above).
+                            need.retain(|n| *n != "old-a");
+                        }
+                    }
+                    need.retain(|n| *n != was);
+                }
                 // Moved aside, the new one not in yet: a new file there now
                 // must stop the swap for good, with everything kept.
                 Err(_) => conflict = true,
@@ -973,10 +1091,10 @@ mod tests {
         if second.is_some() && !stopped {
             return false;
         }
-        assert_kept(local, &need, r.is_ok(), &when);
+        assert_kept(local, &need, &when);
         let r = if stopped {
             let (r, _) = try_swap(local, how, None);
-            assert_kept(local, &need, r.is_ok(), &when);
+            assert_kept(local, &need, &when);
             r
         } else {
             r
@@ -991,7 +1109,7 @@ mod tests {
             assert!(swap_pending(local, "Show"));
             return true;
         }
-        r.unwrap_or_else(|e| panic!("{e} {when}"));
+        let changed = r.unwrap_or_else(|e| panic!("{e} {when}"));
         assert!(!swap_pending(local, "Show"), "{when}");
         let a = read(&show.join("a"));
         assert!(a == "new-a" || a == "edited!", "{a} {when}");
@@ -1000,10 +1118,18 @@ mod tests {
         assert_eq!(read(&show.join("mine")), "mine");
         assert!(!show.join("x").exists(), "{when}");
         assert!(!fetch_dir(local).join("Show").exists(), "{when}");
-        // Unchanged originals are let go; one the user edited is kept.
+        // Unchanged originals are let go once their new file is confirmed;
+        // one whose new file the user wrote over first is kept, and said.
         let all = contents(local);
         assert!(!all.iter().any(|c| c == "old-b"), "{when}");
-        assert!(!all.iter().any(|c| c == "old-a"), "{when}");
+        assert_eq!(
+            all.iter().any(|c| c == "old-a"),
+            a == "edited!" && old_a_kept_at_edit,
+            "{when}"
+        );
+        if a == "edited!" && old_a_kept_at_edit {
+            assert_eq!(changed, [show.join("a")], "{when}");
+        }
         assert_eq!(
             all.iter().filter(|c| *c == "edited!").count(),
             usize::from(need.contains(&"edited!")),
@@ -1095,6 +1221,41 @@ mod tests {
         }
     }
 
+    /// dot's fourth review, his repro: stopped once every file is placed,
+    /// the visible file is edited, then the swap resumes. The original is
+    /// kept (the new file no longer has the checked SHA-256), and the swap
+    /// says which file changed.
+    #[test]
+    fn an_edit_after_placing_keeps_the_original() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        set_up(local);
+        let placed_at = {
+            let count = std::cell::Cell::new(0);
+            let at = std::cell::Cell::new(None);
+            let fault = |step: Step| {
+                if step == Step::Placed && at.get().is_none() {
+                    at.set(Some(count.get()));
+                }
+                count.set(count.get() + 1);
+                Ok(())
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            set_up(tmp.path());
+            swap_with(tmp.path(), "Show", &checked(), &fault, RENAMER).unwrap();
+            at.get().unwrap()
+        };
+        let (r, stopped) = try_swap(local, RENAMER, Some(placed_at));
+        assert!(stopped && r.is_err());
+        fs::write(local.join("Show/a"), "edited!").unwrap();
+        let changed = resume_swap(local, "Show").unwrap().unwrap();
+        assert_eq!(changed, [local.join("Show/a")]);
+        let all = contents(local);
+        assert!(all.iter().any(|c| c == "old-a"), "kept");
+        assert!(!all.iter().any(|c| c == "old-b"), "b's new file checks out");
+        assert_eq!(read(&local.join("Show/a")), "edited!");
+    }
+
     /// dot's edge from PR 15: what a swap keeps never goes with the item.
     /// Deleting the item gives up a half-done swap, and its folder, with
     /// the original in it, stays; so does one that kept an edited file.
@@ -1135,7 +1296,15 @@ mod tests {
         fs::write(&bad, "wrong").unwrap();
         fs::write(partial::status_path(&bad), "size=5\n").unwrap();
         fs::write(local.join("Show/e2"), "right").unwrap();
-        discard(local, "Show", true, std::slice::from_ref(&bad)).unwrap();
+        // Claimed and written, but never named (a crash): only probably
+        // SeedSync's, so left, and the claim ended to download beside it.
+        assert!(!discard(local, "Show", true, std::slice::from_ref(&bad)).unwrap());
+        assert!(bad.exists());
+        assert!(!partial::owns(local, "Show", true));
+        partial::claim(local, "Show").unwrap();
+        // Named by its claim (as after every engine run): certain.
+        partial::stamp(local, "Show").unwrap();
+        assert!(discard(local, "Show", true, std::slice::from_ref(&bad)).unwrap());
         assert!(!bad.exists());
         assert!(!partial::status_path(&bad).exists());
         assert_eq!(read(&local.join("Show/e2")), "right");
