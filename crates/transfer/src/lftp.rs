@@ -728,7 +728,15 @@ fn connect_program(config: &LftpConfig) -> String {
 
 /// The whole lftp script for one job.
 fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -> String {
-    let n = job.connections_per_file.max(1);
+    let mut files = if job.is_dir {
+        job.parallel_files.max(1)
+    } else {
+        1
+    };
+    let mut n = job.connections_per_file.max(1);
+    if start == partial::Start::ContinueParts {
+        (files, n) = at_least_two_connections(files, n, job.connection_limit);
+    }
     let mut s: Vec<String> = vec![
         // Stop at the first failing command and exit non-zero.
         "set cmd:fail-exit yes".into(),
@@ -778,8 +786,7 @@ fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -
     let local = lftp_quote(&job.local_path().to_string_lossy());
     if job.is_dir {
         s.push(format!(
-            "mirror -c --no-perms --parallel={} --use-pget-n={n} {remote} {local}",
-            job.parallel_files.max(1)
+            "mirror -c --no-perms --parallel={files} --use-pget-n={n} {remote} {local}"
         ));
     } else {
         match start {
@@ -792,12 +799,27 @@ fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -
                 s.push("set pget:save-status 1s".into());
                 s.push(format!("pget -n {n} {remote} -o {local}"));
             }
-            partial::Start::Continue => {
+            partial::Start::Continue | partial::Start::ContinueParts => {
                 s.push(format!("pget -c -n {n} {remote} -o {local}"));
             }
         }
     }
     s.join("; ")
+}
+
+/// Files at the same time and connections per file for a download with files
+/// fetched in parts: never one connection per file, whatever chose it,
+/// because lftp then leaves gaps (see [`partial`]). Fewer files at once
+/// make room for it under `limit` (0: none). Under a limit of 1 there is no
+/// room to make, and whole files matter more than the limit.
+fn at_least_two_connections(files: u32, per_file: u32, limit: u32) -> (u32, u32) {
+    if per_file >= 2 {
+        return (files, per_file);
+    }
+    match limit {
+        0 => (files, 2),
+        _ => (files.min((limit / 2).max(1)), 2),
+    }
 }
 
 /// IPv6 literals need brackets in a URL.
@@ -897,6 +919,39 @@ mod tests {
             partial::Start::Fresh,
         );
         assert!(fresh.ends_with(r#"pget -n 4 "/home/seed/done/new.mkv" -o "/downloads/new.mkv""#));
+    }
+
+    #[test]
+    fn a_download_begun_in_parts_never_gets_one_connection() {
+        let script = |files, per_file, limit, start| {
+            let mut j = job("Show S01", true);
+            j.parallel_files = files;
+            j.connections_per_file = per_file;
+            j.connection_limit = limit;
+            build_script(&config(LftpAuth::Key(None)), &j, start)
+        };
+        for (files, per_file, limit, want) in [
+            (4, 1, 0, "--parallel=4 --use-pget-n=2 "),
+            (4, 1, 8, "--parallel=4 --use-pget-n=2 "),
+            (4, 1, 5, "--parallel=2 --use-pget-n=2 "),
+            (4, 1, 2, "--parallel=1 --use-pget-n=2 "),
+            (4, 1, 1, "--parallel=1 --use-pget-n=2 "),
+            (3, 4, 0, "--parallel=3 --use-pget-n=4 "),
+        ] {
+            let s = script(files, per_file, limit, partial::Start::ContinueParts);
+            assert!(s.contains(want), "{want}: {s}");
+        }
+        let mut j = job("a.mkv", false);
+        j.connections_per_file = 1;
+        let s = build_script(
+            &config(LftpAuth::Key(None)),
+            &j,
+            partial::Start::ContinueParts,
+        );
+        assert!(s.contains("; pget -c -n 2 "), "{s}");
+        // Nothing begun in parts: one connection stays one.
+        let s = script(4, 1, 0, partial::Start::Continue);
+        assert!(s.contains("--parallel=4 --use-pget-n=1 "), "{s}");
     }
 
     #[test]

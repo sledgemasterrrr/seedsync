@@ -20,6 +20,14 @@
 //!   the end of the file", which is what lftp assumes anyway. Until lftp
 //!   saves its own status that one stays, claiming no more than is done.
 //!
+//! Going down to one connection has one more trap. `pget -n 1` and `mirror`
+//! over one connection copy plainly: they ignore a status file and carry on
+//! at the file's end, so a file begun over several connections keeps its
+//! gaps. The status file stays behind, and with temporary names the file
+//! even gets its final name. So where there is a status file, [`prepare`]
+//! says [`Start::ContinueParts`], and lftp must then use at least two
+//! connections per file, which makes it read the status and remove it.
+//!
 //! Nothing here changes, cuts or replaces a file: it may be the user's own.
 //! That also means gaps an older version already left can't be repaired here.
 
@@ -33,13 +41,16 @@ use std::path::{Path, PathBuf};
 /// `pget_minchunk * 2`).
 const MIRROR_PGET_MIN: u64 = 128 * 1024;
 
-/// What [`prepare`] found for a single-file job.
+/// What [`prepare`] found on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
     /// No data on disk yet: start without `-c`.
     Fresh,
     /// Something to continue (or check): start with `-c`.
     Continue,
+    /// The same, with a file fetched in parts: lftp has to use at least two
+    /// connections per file, or it leaves gaps.
+    ContinueParts,
 }
 
 /// The status file lftp keeps next to `path`.
@@ -58,8 +69,9 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// `target` is the local file or folder. For a folder, `files` lists the
 /// seedbox size of every file in it by path relative to the folder; it isn't
 /// used for a single file. `temp` is whether lftp downloads to `name.lftp`,
-/// `connections` how many it uses per file. Over one, it fetches plainly from
-/// start to end: that needs no status file, and lftp would leave one behind.
+/// `connections` how many it is meant to use per file. Over one, it fetches
+/// plainly from start to end: that needs no status file, and lftp would leave
+/// one behind.
 pub fn prepare(
     target: &Path,
     is_dir: bool,
@@ -78,18 +90,24 @@ pub fn prepare(
     if !is_dir {
         let path = working(target.to_owned());
         return Ok(match file_len(&path)? {
-            // An old status file without data would make `-c` skip what it
-            // claims; without `-c`, lftp removes it.
-            Some(0) | None => Start::Fresh,
-            Some(len) => {
-                if connections > 1 {
-                    ensure_status(&path, len)?;
+            Some(0) | None => {
+                // A status file without its data: `-c` would skip what it
+                // claims, and one connection would leave it behind.
+                match std::fs::remove_file(status_path(&path)) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => Start::Fresh,
                 }
-                Start::Continue
+            }
+            Some(_) if connections < 2 && !status_path(&path).exists() => Start::Continue,
+            Some(len) => {
+                ensure_status(&path, len)?;
+                Start::ContinueParts
             }
         });
     }
-    if connections < 2 {
+    let mut parts = has_status(target);
+    if connections < 2 && !parts {
+        // One plain copy after another: nothing is ever spread over a file.
         return Ok(Start::Continue);
     }
     for (rel, size) in files {
@@ -103,9 +121,35 @@ pub fn prepare(
             && len < *size
         {
             ensure_status(&path, len)?;
+            parts = true;
         }
     }
-    Ok(Start::Continue)
+    Ok(if parts {
+        Start::ContinueParts
+    } else {
+        Start::Continue
+    })
+}
+
+/// True if there is a status file anywhere in the folder `dir`, or if part
+/// of it can't be read, so there might be.
+fn has_status(dir: &Path) -> bool {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() != io::ErrorKind::NotFound,
+    };
+    entries.into_iter().any(|entry| {
+        let Ok(entry) = entry else { return true };
+        // Not following links, so a link loop can't trap this.
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => has_status(&entry.path()),
+            Ok(_) => entry
+                .file_name()
+                .as_encoded_bytes()
+                .ends_with(LFTP_STATUS_SUFFIX.as_bytes()),
+            Err(_) => true,
+        }
+    })
 }
 
 /// The length of the file at `path`, `None` if there is no regular file.
@@ -183,7 +227,7 @@ mod tests {
         std::fs::write(&p, vec![5u8; 700_000]).unwrap();
         assert_eq!(
             prepare(&p, false, &one(10 * MIB), false, 4).unwrap(),
-            Start::Continue
+            Start::ContinueParts
         );
         assert_eq!(
             std::fs::read_to_string(status_path(&p)).unwrap(),
@@ -196,10 +240,19 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("seq.bin");
         std::fs::write(&p, vec![5u8; 700_000]).unwrap();
-        prepare(&p, false, &one(10 * MIB), false, 1).unwrap();
+        assert_eq!(
+            prepare(&p, false, &one(10 * MIB), false, 1).unwrap(),
+            Start::Continue
+        );
         let files = [(PathBuf::from("seq.bin"), 10 * MIB)];
         prepare(d.path(), true, &files, false, 1).unwrap();
         assert!(!status_path(&p).exists());
+        // Unless it was begun over several.
+        std::fs::write(status_path(&p), "size=9\n").unwrap();
+        assert_eq!(
+            prepare(&p, false, &one(10 * MIB), false, 1).unwrap(),
+            Start::ContinueParts
+        );
     }
 
     #[test]
@@ -211,7 +264,7 @@ mod tests {
         std::fs::write(status_path(&p), status).unwrap();
         assert_eq!(
             prepare(&p, false, &one(1000), false, 4).unwrap(),
-            Start::Continue
+            Start::ContinueParts
         );
         assert_eq!(std::fs::read_to_string(status_path(&p)).unwrap(), status);
     }
@@ -229,7 +282,7 @@ mod tests {
         std::fs::write(&temp, b"part").unwrap();
         assert_eq!(
             prepare(&p, false, &one(MIB), true, 4).unwrap(),
-            Start::Continue
+            Start::ContinueParts
         );
         assert!(status_path(&temp).exists());
         assert!(!status_path(&p).exists());
@@ -258,6 +311,32 @@ mod tests {
             assert!(!status_path(&dir.join(name)).exists(), "{name}");
         }
         assert!(!dir.join("not-yet.mkv").exists());
+    }
+
+    #[test]
+    fn a_folder_with_a_status_file_needs_two_connections() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("Show");
+        // Not there yet, then there with nothing begun in parts.
+        assert_eq!(prepare(&dir, true, &[], false, 1).unwrap(), Start::Continue);
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        std::fs::write(dir.join("a.mkv"), vec![1u8; 300_000]).unwrap();
+        let files = [(PathBuf::from("a.mkv"), 20 * MIB)];
+        assert_eq!(
+            prepare(&dir, true, &files, false, 1).unwrap(),
+            Start::Continue
+        );
+        // Over one connection lftp would never remove it.
+        assert!(!status_path(&dir.join("a.mkv")).exists());
+
+        std::fs::write(dir.join("Sub/b.mkv.lftp"), vec![1u8; 10]).unwrap();
+        std::fs::write(dir.join("Sub/b.mkv.lftp.lftp-pget-status"), "size=9\n").unwrap();
+        assert_eq!(
+            prepare(&dir, true, &files, false, 1).unwrap(),
+            Start::ContinueParts
+        );
+        // Now the other file is fetched in parts too.
+        assert!(status_path(&dir.join("a.mkv")).exists());
     }
 
     /// A file of the user's that happens to have a seedbox name, holes and
