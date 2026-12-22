@@ -68,6 +68,21 @@ pub enum ExtractError {
         /// " (and N more)" when there are more.
         more: String,
     },
+    /// Two archives of one request would write different things at the
+    /// same place. Replacing files can't honour both, so nothing is
+    /// extracted, whatever the setting.
+    #[error(
+        "{name} wasn't extracted because two of its archives would both write {path}{more}. \
+         Extract them one at a time into different folders"
+    )]
+    ArchivesClash {
+        /// Archive (or folder) name.
+        name: String,
+        /// The first path both would write.
+        path: String,
+        /// " (and N more)" when there are more.
+        more: String,
+    },
     /// Anything else the extractor reported.
     #[error("Extracting {name} failed: {detail}")]
     Failed {
@@ -448,12 +463,37 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
         }
     }
     // The archives must not clash with each other either, wherever their
-    // output folders are (the same one, or one inside another): a later
-    // one would replace an earlier one's file after it was published.
-    if let Err(e) = batch_clashes(staged, &mut conflicts) {
+    // output folders are (the same one, or one inside another). Unlike a
+    // clash with an existing file, replacing can't settle it (one would
+    // undo the other, or remove the folder another is staged in), so it is
+    // refused even when replacing is on, before anything moves.
+    let mut clashes = Vec::new();
+    if let Err(e) = batch_clashes(staged, &mut clashes) {
         discard(staged);
         let first = &staged[0];
         return Err(classify_io(&first.name, &first.out_dir, &e));
+    }
+    if !clashes.is_empty() {
+        discard(staged);
+        clashes.sort();
+        clashes.dedup();
+        let more = match clashes.len() {
+            1 => String::new(),
+            n => format!(" (and {} more)", n - 1),
+        };
+        // Shown relative to the outermost output folder.
+        let base = staged
+            .iter()
+            .map(|s| s.out_dir.as_path())
+            .min_by_key(|p| p.components().count());
+        let path = base
+            .and_then(|b| clashes[0].strip_prefix(b).ok())
+            .unwrap_or(&clashes[0]);
+        return Err(ExtractError::ArchivesClash {
+            name: staged.first().map(|s| s.name.clone()).unwrap_or_default(),
+            path: path.display().to_string(),
+            more,
+        });
     }
     conflicts.sort();
     conflicts.dedup();
@@ -511,6 +551,14 @@ fn batch_clashes(staged: &[Staged], out: &mut Vec<PathBuf>) -> std::io::Result<(
         Ok(())
     }
     let mut seen = std::collections::HashMap::new();
+    // Every output folder (and the folders above it) must stay a folder:
+    // a file from another archive there would replace the folder this
+    // archive is staged in.
+    for s in staged {
+        for dir in s.out_dir.ancestors() {
+            seen.insert(dir.to_path_buf(), (s.staging.clone(), true));
+        }
+    }
     for s in staged {
         walk(&s.staging, &s.out_dir, &mut seen, out)?;
     }
