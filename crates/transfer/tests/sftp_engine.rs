@@ -1035,3 +1035,56 @@ async fn unreadable_remote_file_is_a_permission_error() {
     assert_eq!(err.kind, K::RemotePermission, "{err}");
     assert!(err.kind.is_retryable());
 }
+
+/// Not run by default: how each engine scales with connections. Run with
+/// `--ignored --nocapture connection_scaling`. By default the link caps
+/// every connection (as many seedboxes do); SEEDSYNC_SCALING_DIRECT=1 uses
+/// the server directly (add delay with `tc qdisc add dev lo root netem
+/// delay 20ms` for a far-away seedbox). SEEDSYNC_SCALING_MB sets the file
+/// size (default 200).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn connection_scaling() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let mb: u64 = std::env::var("SEEDSYNC_SCALING_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    let mut c = SshClient::new(s.target());
+    let q = seedsync_remote::ssh::shell_quote(&f.remote_root);
+    sh(
+        &mut c,
+        &format!("cd {q} && head -c {} /dev/urandom > huge.bin", mb << 20),
+    )
+    .await;
+    let out = c
+        .exec(&format!("cd {q} && sha256sum < huge.bin"), T)
+        .await
+        .unwrap();
+    let want = String::from_utf8_lossy(&out.stdout)[..64].to_owned();
+    c.close().await;
+    let direct = std::env::var_os("SEEDSYNC_SCALING_DIRECT").is_some();
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    match std::env::var("SEEDSYNC_SCALING_DELAY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        Some(ms) => proxy.set_delay(ms),
+        None => proxy.set_latency(4),
+    }
+    let port = (!direct).then_some(proxy.port);
+    for n in [1u32, 4, 8, 16] {
+        for eng in [Eng::Lftp, Eng::Native] {
+            f.clear("huge.bin");
+            let mut job = f.job("huge.bin", false);
+            job.expected_size = Some(mb << 20);
+            job.connections_per_file = n;
+            let started = Instant::now();
+            f.run(&s, eng, port, &job).await.unwrap();
+            let mbs = mb as f64 / started.elapsed().as_secs_f64();
+            eprintln!("{n:>2} connections  {eng:?}  {mbs:.1} MB/s");
+            assert_eq!(sha256(&f.downloads().join("huge.bin")), want);
+        }
+    }
+}
