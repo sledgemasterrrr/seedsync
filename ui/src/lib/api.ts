@@ -14,9 +14,9 @@ export class ApiError extends Error {
 }
 
 const TIMEOUT_MS = 20_000;
-/** Testing the connection may take the server up to 20 s to connect and 60 s
- *  to list the folder. It gives up by itself before this. */
-const TEST_TIMEOUT_MS = 120_000;
+/** The server answers a connection test within 60 s (TEST_LIMIT in
+ *  crates/web/src/api.rs). Keep this longer; a test checks it. */
+const TEST_TIMEOUT_MS = 75_000;
 
 /** Called when the server says this browser isn't logged in (any more). */
 let loginNeeded: () => void = () => {};

@@ -502,9 +502,6 @@ async fn test_connection(
             Json(json!({ "ok": false, "step": "settings", "message": message })).into_response(),
         );
     }
-    // The same patience as a real scan (20 s to connect and log in), so the
-    // test and the sync agree on whether a slow seedbox works. With the 60 s
-    // for the listing this stays under the web page's own limit.
     let mut target = seedsync_remote::SshTarget::from_settings(&settings);
     // Same server as the saved settings: check it against the pinned key,
     // exactly like the scanner does. A new address has no pin yet.
@@ -516,34 +513,54 @@ async fn test_connection(
             .map_err(ApiError::bad)?
             .fingerprint;
     }
-    let mut scanner = seedsync_remote::RemoteScanner::new(
-        seedsync_remote::SshClient::new(target),
-        settings.lftp.remote_path.clone(),
-    )
-    .with_timeout(Duration::from_secs(60));
-    let result = scanner.scan().await;
-    let fingerprint = scanner.client().host_key_fingerprint();
-    scanner.client().close().await;
-    let body = match result {
-        Ok(scan) => json!({
+    Ok(Json(try_seedbox(target, settings.lftp.remote_path, TEST_LIMIT).await).into_response())
+}
+
+/// How long Test connection may take in all: connecting (20 s at most, like
+/// a real scan), finding out how to list, and listing. The page waits a
+/// little longer (`TEST_TIMEOUT_MS` in `ui/src/lib/api.ts`), so it always
+/// gets the answer.
+const TEST_LIMIT: Duration = Duration::from_secs(60);
+
+/// Logs in and lists `path`, within `limit` for everything together.
+async fn try_seedbox(
+    target: seedsync_remote::SshTarget,
+    path: String,
+    limit: Duration,
+) -> serde_json::Value {
+    let mut scanner =
+        seedsync_remote::RemoteScanner::new(seedsync_remote::SshClient::new(target), path);
+    let result = tokio::time::timeout(limit, scanner.scan()).await;
+    let client = scanner.client();
+    let logged_in = client.is_connected();
+    let fingerprint = client.host_key_fingerprint();
+    // Saying goodbye must not hold up the answer when the link hangs.
+    let _ = tokio::time::timeout(Duration::from_secs(2), client.close()).await;
+    match result {
+        Ok(Ok(scan)) => json!({
             "ok": true,
             "message": format!("Connected. The seedbox folder has {} items.", scan.files.len()),
             "host_key": fingerprint,
         }),
-        Err(e) => {
-            let message = match &e {
-                // Its own text names the shell command, which helps nobody here.
-                seedsync_remote::RemoteError::CommandTimeout { after, .. } => format!(
-                    "Logged in, but the seedbox didn't finish listing the folder within {} seconds. \
-                     Try again, or pick a smaller seedbox folder.",
-                    after.as_secs()
-                ),
-                e => e.to_string(),
+        Ok(Err(e)) => json!({
+            "ok": false,
+            "step": format!("{:?}", e.class()).to_lowercase(),
+            "message": e.to_string(),
+        }),
+        Err(_) => {
+            let secs = limit.as_secs();
+            let message = if logged_in {
+                format!(
+                    "The login works, but the seedbox didn't finish listing the folder within \
+                     {secs} seconds. That can happen with a very big folder or a busy seedbox. \
+                     A normal scan waits longer, so you can save and see if the files show up."
+                )
+            } else {
+                format!("The seedbox didn't finish the login within {secs} seconds.")
             };
-            json!({ "ok": false, "step": format!("{:?}", e.class()).to_lowercase(), "message": message })
+            json!({ "ok": false, "step": "temporary", "message": message })
         }
-    };
-    Ok(Json(body).into_response())
+    }
 }
 
 /// True when `settings` point at the same seedbox (address and port) as
@@ -658,4 +675,46 @@ async fn remove_pattern(State(s): State<AppState>, Path(pattern): Path<String>) 
         .await
         .map_err(ApiError::bad)?;
     ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[tokio::test]
+    async fn the_connection_test_keeps_to_its_limit() {
+        // Accepts the connection and then says nothing.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut settings = Settings::default();
+        let port = silent.local_addr().unwrap().port().to_string();
+        for (k, v) in [
+            ("remote_address", "127.0.0.1"),
+            ("remote_port", &port),
+            ("remote_username", "u"),
+            ("remote_password", "p"),
+        ] {
+            settings.set("Lftp", k, v).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let target = seedsync_remote::SshTarget::from_settings(&settings);
+        let body = try_seedbox(target, "/x".into(), Duration::from_secs(1)).await;
+        assert!(started.elapsed() < Duration::from_secs(5), "{body}");
+        assert_eq!(body["ok"], false);
+        assert_eq!(
+            body["message"],
+            "The seedbox didn't finish the login within 1 seconds."
+        );
+    }
+
+    /// The page must not give up before the server answers.
+    #[test]
+    fn the_page_waits_longer_than_the_connection_test() {
+        let source = include_str!("../../../ui/src/lib/api.ts");
+        let (_, rest) = source.split_once("const TEST_TIMEOUT_MS = ").unwrap();
+        let (value, _) = rest.split_once(';').unwrap();
+        let page: u64 = value.replace('_', "").parse().unwrap();
+        // Room for the goodbye (2 s) and a slow answer.
+        assert!(Duration::from_millis(page) >= TEST_LIMIT + Duration::from_secs(10));
+    }
 }

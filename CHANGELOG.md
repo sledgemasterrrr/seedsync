@@ -44,8 +44,8 @@ Fixes from a security and reliability review of 1.0.0.
   longer covered by messages on phones, and pressing Enter without a change
   no longer says "Settings saved".
 - **Test connection** only checks the seedbox boxes, names what is missing
-  the way the page does, and waits as long as a real scan for the seedbox to
-  answer (20 seconds) and up to a minute more for a big folder.
+  the way the page does, and gives slow seedboxes up to a minute instead of
+  15 seconds. It says so when only the folder listing was too slow.
 - **Detailed logs** switch on and off without a restart.
 - **Switching "Download to a temporary name first" during a download** no
   longer loses its progress display, and a retry goes on with the partial
