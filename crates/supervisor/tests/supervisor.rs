@@ -84,6 +84,9 @@ struct World {
     /// Files whose seedbox copy changes while it is checked, each used
     /// once.
     changing: HashMap<String, usize>,
+    /// Paths (under the download folder) the fake engine leaves out, as
+    /// the real engines leave out links inside a folder.
+    not_written: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -301,7 +304,12 @@ impl Transfer for FakeTransfer {
                     .world
                     .with(|w| w.remote.iter().find(|f| f.name == self.job.name).cloned());
                 match remote {
-                    Some(tree) => write_tree(&self.job.local_dir, &tree),
+                    Some(tree) => {
+                        write_tree(&self.job.local_dir, &tree);
+                        for p in self.world.with(|w| w.not_written.clone()) {
+                            let _ = std::fs::remove_file(self.job.local_dir.join(p));
+                        }
+                    }
                     None => std::fs::write(
                         self.job.local_dir.join(&self.job.name),
                         vec![0u8; size as usize],
@@ -1788,6 +1796,38 @@ async fn downloads_that_keep_differing_stop_and_leave_the_users_file() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(env.fake.started("a.mkv"), 3);
     assert_eq!(std::fs::read(env.local.join("a.mkv")).unwrap(), b"mine");
+    h.shutdown().await;
+}
+
+/// A file the seedbox scan lists but the engine never brings (a link
+/// inside a folder) is a difference with a cap, not an endless retry.
+#[tokio::test]
+async fn a_file_the_engine_never_brings_stops_after_the_cap() {
+    let env = Env::new();
+    env.fake.set_remote(vec![ScannedFile::dir(
+        "Show",
+        Some(1),
+        vec![file("e1", 4), file("link", 4)],
+    )]);
+    env.fake.with(|w| w.not_written.push("Show/link".into()));
+    let h = env.start();
+    let snap = wait_for(&h, "gave up", |s| {
+        s.problems.iter().any(|p| {
+            p.title
+                .contains("didn't match the seedbox after 3 downloads")
+        })
+    })
+    .await;
+    let p = snap
+        .problems
+        .iter()
+        .find(|p| p.title.contains("after 3 downloads"))
+        .unwrap();
+    assert!(format!("{p:?}").contains("links inside a folder"), "{p:?}");
+    assert!(snap.queue.is_empty());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.fake.started("Show"), 3);
+    assert_ne!(state(&snap, "Show"), Some(FileState::Downloaded));
     h.shutdown().await;
 }
 
