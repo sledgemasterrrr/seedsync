@@ -4,7 +4,7 @@ use crate::links::remove_outward_links;
 use crate::moves::{self, Failure, Move};
 use crate::names::{self, CaseRules, Member};
 use crate::plan::Job;
-use crate::staging::{make_staging, remove_abandoned, remove_tree};
+use crate::staging::{kept_files_in, make_staging, remove_abandoned, remove_tree};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use tokio::io::AsyncReadExt;
@@ -677,6 +677,13 @@ fn commit(
     for (i, s) in staged.iter().enumerate() {
         if let Err(e) = plan.add(&s.staging, &s.out_dir, i, &s.out_dir, false) {
             discard(staged);
+            if e.kind() == std::io::ErrorKind::Other {
+                // Not from the disk: a folder that must not be replaced.
+                return Err(ExtractError::Failed {
+                    name: s.name.clone(),
+                    detail: e.to_string(),
+                });
+            }
             return Err(classify_io(&s.name, &s.out_dir, &e));
         }
     }
@@ -696,24 +703,35 @@ fn commit(
         Ok(()) => Ok(()),
         Err(Failure::Undone(i, e)) => Err(explain(i, &e)),
         Err(Failure::Halfway(i, e, second, folders)) => {
-            let mut detail = format!(
+            let what = format!(
                 "{}. Putting everything back stopped halfway ({second}), so some extracted files \
-                 are in the extract folder",
+                 may be in the extract folder",
                 explain(i, &e)
             );
-            for f in &folders {
-                detail += &format!(
-                    ". Files that were set aside are kept in {}; original-names.txt in it says \
-                     where they belong",
-                    f.display()
-                );
-            }
-            tracing::error!(%detail, "an extraction could not be undone");
-            Err(ExtractError::Failed {
-                name: staged[plan.archives[i]].name.clone(),
-                detail,
-            })
+            Err(kept_failure(&staged[plan.archives[i]].name, what, &folders))
         }
+        Err(Failure::Unsaved(e, folders)) => {
+            let what = format!(
+                "the files are extracted, but it isn't sure that they are safely on the disk ({e})"
+            );
+            Err(kept_failure(&staged[0].name, what, &folders))
+        }
+    }
+}
+
+/// An error that says which protected folders are left.
+fn kept_failure(name: &str, mut detail: String, folders: &[PathBuf]) -> ExtractError {
+    for f in folders {
+        detail += &format!(
+            ". Files that were set aside are kept in {}; original-names.txt in it says where they \
+             belong",
+            f.display()
+        );
+    }
+    tracing::error!(%detail, "an extraction left files in a protected folder");
+    ExtractError::Failed {
+        name: name.to_owned(),
+        detail,
     }
 }
 
@@ -904,7 +922,15 @@ impl Plan {
                 // Moved in by an earlier archive, once its turn comes.
                 _ if earlier => continue,
                 None => false,
-                Some(_) if self.overwrite => true,
+                Some(m) if self.overwrite => {
+                    // The folder goes, and all in it.
+                    if m.is_dir()
+                        && let Some(kept) = kept_files_in(&to)?
+                    {
+                        return Err(moves::kept_error(&kept));
+                    }
+                    true
+                }
                 // Appeared after the check: never replace it unasked.
                 Some(_) => {
                     return Err(std::io::Error::new(
@@ -1183,6 +1209,37 @@ mod tests {
         }
     }
 
+    /// A folder that holds the only copy of something isn't replaced.
+    #[test]
+    fn a_folder_with_kept_files_is_not_replaced() {
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("out");
+        let inner = out.join("Show/Season");
+        let kept = crate::staging::make_backup(&inner).unwrap();
+        std::fs::create_dir(kept.join("old")).unwrap();
+        std::fs::write(kept.join("old/0"), "only copy").unwrap();
+        let extract = || {
+            let staging = make_staging(&out).unwrap();
+            std::fs::write(staging.join("Show"), "new").unwrap();
+            std::fs::write(staging.join("another"), "new").unwrap();
+            let staged = [Staged {
+                staging,
+                out_dir: out.clone(),
+                name: "a.zip".to_owned(),
+                ignores_case: false,
+            }];
+            commit(&staged, true, &|| false)
+        };
+        let before = tree(&out);
+        let e = extract().unwrap_err().to_string();
+        assert!(e.contains(kept.to_str().unwrap()), "{e}");
+        assert_eq!(tree(&out), before);
+        // Once the files are taken out, the empty folder is no obstacle.
+        std::fs::remove_file(kept.join("old/0")).unwrap();
+        extract().unwrap();
+        assert_eq!(std::fs::read(out.join("Show")).unwrap(), b"new");
+    }
+
     #[cfg(unix)]
     fn stop_at_every_move(root: &Path) {
         for steps in 0.. {
@@ -1242,8 +1299,10 @@ mod tests {
                     assert_eq!(out.join("was-a-link").is_symlink(), has_link);
                 }
                 Ok(()) => {
-                    // All but the identical file.
-                    assert_eq!(steps, 7, "every move must have been tried");
+                    // Asked before writing each of the 10 new files, folders
+                    // and links to disk, and before each of the 7 moves (all
+                    // but the identical file).
+                    assert_eq!(steps, 17, "every step must have been tried");
                     let read = |f: &str| std::fs::read_to_string(out.join(f)).unwrap();
                     for f in [
                         "old.txt",

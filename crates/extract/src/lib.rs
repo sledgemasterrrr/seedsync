@@ -23,3 +23,4 @@ mod staging;
 
 pub use plan::{Job, is_archive_path, plan};
 pub use run::{ExtractError, Extractor};
+pub use staging::kept_files_in;

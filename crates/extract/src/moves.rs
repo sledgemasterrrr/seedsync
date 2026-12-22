@@ -8,7 +8,10 @@
 //!    can't be made, nothing moves.
 //! 2. Nothing is ever renamed over something else, and nothing that was in the
 //!    output folder goes anywhere but the protected folder.
-//! 3. If a move fails, the ones before it are taken back in reverse order. If
+//! 3. A protected folder with something in it is only removed once what
+//!    replaced it is on disk: the new files are synced before the first move,
+//!    the folders they went to after the last. If that fails, it stays.
+//! 4. If a move fails, the ones before it are taken back in reverse order. If
 //!    anything goes wrong during that, it stops there: nothing more is
 //!    touched, and the error says where the files are.
 //!
@@ -17,7 +20,8 @@
 //! so no name in an archive can get in its way.
 
 use crate::marks::{Marks, mark, note_move, ours};
-use crate::staging::{self, remove_tree};
+use crate::staging::{self, kept_files_in, remove_tree};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
@@ -45,17 +49,25 @@ pub(crate) enum Failure {
     /// in these protected folders (none if everything is in the output
     /// folder).
     Halfway(usize, Error, Error, Vec<PathBuf>),
+    /// Everything was moved, but it isn't sure to survive a power cut. What
+    /// was replaced is still in these protected folders.
+    Unsaved(Error, Vec<PathBuf>),
 }
 
 /// A step about to be taken, for tests to make it fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Point {
+    /// Writing a new file to disk, before anything moves.
+    SyncNew,
     /// Making the protected folders.
     Prepare,
     /// Setting aside what is replaced.
     Save,
     /// Moving into place.
     Place,
+    /// Writing the folders things were moved to to disk, before what was
+    /// replaced is removed. After an undo too.
+    SyncFolders,
     /// Undo: taking back what was placed.
     TakeBack,
     /// Undo: checking what was taken back.
@@ -81,6 +93,14 @@ fn run_with(
     if moves.is_empty() {
         return Ok(());
     }
+    let replaces = moves.iter().any(|m| m.replace);
+    if replaces {
+        for (i, m) in moves.iter().enumerate() {
+            (fault)(Point::SyncNew, &m.from)
+                .and_then(|()| sync_tree(&m.from, stopped))
+                .map_err(|e| Failure::Undone(i, e))?;
+        }
+    }
     let folders = protected_folders(moves, fault).map_err(|e| Failure::Undone(0, e))?;
     let mut run = Run {
         moves,
@@ -95,7 +115,7 @@ fn run_with(
             run.make(i)
         };
         if let Err(e) = result {
-            return Err(match run.undo() {
+            return Err(match run.undo().and_then(|()| run.sync_folders()) {
                 Ok(()) => {
                     run.remove_folders();
                     Failure::Undone(i, e)
@@ -104,8 +124,13 @@ fn run_with(
             });
         }
     }
-    run.remove_folders();
-    Ok(())
+    match run.sync_folders() {
+        Ok(()) => {
+            run.remove_folders();
+            Ok(())
+        }
+        Err(e) => Err(Failure::Unsaved(e, run.folders_in_use())),
+    }
 }
 
 /// Something that was done and may have to be undone.
@@ -196,6 +221,26 @@ impl Run<'_> {
         Err(still_ours.err().unwrap_or_else(changed))
     }
 
+    /// Makes sure the moves survive a power cut. Nothing to do if nothing was
+    /// to be replaced: the archive still has the rest.
+    fn sync_folders(&self) -> Result<()> {
+        if !self.moves.iter().any(|m| m.replace) {
+            return Ok(());
+        }
+        let folders: BTreeSet<_> = self.moves.iter().filter_map(|m| m.to.parent()).collect();
+        for folder in folders {
+            (self.fault)(Point::SyncFolders, folder)?;
+            sync_folder(folder)?;
+        }
+        // Someone else's interrupted extraction, set aside with its folder.
+        for (_, folder) in &self.folders {
+            if let Some(kept) = kept_files_in(&folder.join("old"))? {
+                return Err(kept_error(&kept));
+            }
+        }
+        Ok(())
+    }
+
     /// When all is done or undone: what is in the protected folders was
     /// replaced as asked, or is surely ours.
     fn remove_folders(&self) {
@@ -270,13 +315,92 @@ fn prepare(folder: &Path, out_dir: &Path, moves: &[Move], fault: Fault<'_>) -> R
     std::fs::File::create_new(&probe)?;
     rename_new(&probe, &old.join("probe"))?;
     std::fs::remove_file(old.join("probe"))?;
-    // So the folder itself survives a power cut. Not every network share can.
+    // So the folder itself survives a power cut.
     for dir in [&old, &new, folder, out_dir] {
-        if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
-            tracing::debug!(path = %dir.display(), error = %e, "could not sync a folder");
-        }
+        sync_folder(dir)?;
     }
     Ok(())
+}
+
+/// Writes a new file, or a folder with everything in it, to disk.
+fn sync_tree(path: &Path, stopped: &dyn Fn() -> bool) -> Result<()> {
+    if stopped() {
+        return Err(Error::other("stopped"));
+    }
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            sync_tree(&entry?.path(), stopped)?;
+        }
+        sync_folder(path)
+    } else if kind.is_file() {
+        // The SMB client only passes a sync on for files open for writing.
+        // A read-only file can't be opened that way.
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .or_else(|_| std::fs::File::open(path))?
+            .sync_all()
+    } else {
+        // A link is part of its folder.
+        Ok(())
+    }
+}
+
+/// Writes a folder's list of names to disk. Some network shares can't do
+/// that for a folder at all; there it is up to the server.
+fn sync_folder(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        let result = std::fs::File::open(dir)?.sync_all();
+        let unknown = |e: &Error| {
+            matches!(
+                Errno::from_io_error(e),
+                Some(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)
+            )
+        };
+        match result {
+            Err(e) if unknown(&e) => {
+                tracing::debug!(path = %dir.display(), error = %e, "this disk can't sync folders");
+            }
+            other => return other,
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Why a folder with `kept` in it is not removed.
+pub(crate) fn kept_error(kept: &Path) -> Error {
+    Error::other(format!(
+        "{} still has files kept from an interrupted extraction. Move them out or delete that \
+         folder first; original-names.txt in it says where they belong",
+        kept.display()
+    ))
+}
+
+/// True if a protected folder has anything in it but its list.
+pub(crate) fn in_use(folder: &Path) -> Result<bool> {
+    let entries = match std::fs::read_dir(folder) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_dir = entry.file_type()?.is_dir();
+        let unused = if is_dir && (name == "old" || name == "new") {
+            std::fs::read_dir(entry.path())?.next().is_none()
+        } else {
+            !is_dir && name == LIST
+        };
+        if !unused {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Removes a protected folder if nothing is set aside in it. False if it is
@@ -462,7 +586,7 @@ mod tests {
     /// its place or listed in a protected folder, also after a clean-up.
     #[test]
     fn any_two_failures_together_lose_nothing() {
-        let (mut undone, mut halfway) = (0, 0);
+        let (mut undone, mut halfway, mut unsaved) = (0, 0, 0);
         let mut points = std::collections::HashSet::new();
         for edit in [false, true] {
             for first in 0.. {
@@ -532,6 +656,11 @@ mod tests {
                             halfway += 1;
                             assert_eq!(folders.is_empty(), aside.is_empty(), "{what}");
                         }
+                        Err(Failure::Unsaved(_, folders)) => {
+                            unsaved += 1;
+                            assert_eq!(folders.len(), 2, "{what}");
+                            assert_eq!(after[Path::new("file")], "new", "{what}");
+                        }
                     }
                     if failed.len() < 2 {
                         break; // No later step to fail at.
@@ -542,9 +671,11 @@ mod tests {
                 }
             }
         }
-        eprintln!("{undone} undone, {halfway} stopped halfway, failed at {points:?}");
-        assert_eq!(points.len(), 7, "every kind of step must have failed");
-        assert!(undone > 10 && halfway > 50);
+        eprintln!(
+            "{undone} undone, {halfway} stopped halfway, {unsaved} unsaved, failed at {points:?}"
+        );
+        assert_eq!(points.len(), 9, "every kind of step must have failed");
+        assert!(undone > 10 && halfway > 50 && unsaved > 0);
     }
 
     /// Someone puts another file in the place of one being taken back that

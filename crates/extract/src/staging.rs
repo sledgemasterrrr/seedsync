@@ -93,6 +93,42 @@ fn remove_abandoned_after(out_dir: &Path, untouched: Duration) {
     }
 }
 
+/// The first protected folder in `dir` (or `dir` itself) that still holds
+/// files of an interrupted extraction. They can be the only copy, and scans
+/// hide them, so a folder with one inside must not be deleted. Links are not
+/// followed.
+///
+/// # Errors
+/// When a folder can't be read, and so may hold one.
+pub fn kept_files_in(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let protected = folder
+            .file_name()
+            .and_then(|n| {
+                n.to_str()?
+                    .strip_prefix(STAGING_PREFIX)?
+                    .strip_prefix(BACKUP)
+            })
+            .is_some_and(|rest| Owner::parse(rest).is_some());
+        if protected && crate::moves::in_use(&folder)? {
+            return Ok(Some(folder));
+        }
+        let entries = match std::fs::read_dir(&folder) {
+            // Removed since.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                folders.push(entry.path());
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Who made a staging folder, from its name.
 #[derive(Debug, PartialEq, Eq)]
 enum Owner {
@@ -242,6 +278,7 @@ mod tests {
             p
         };
         let unused = protected(1, None);
+        assert_eq!(kept_files_in(out.path()).unwrap(), None);
         let in_use = [protected(2, Some("old/0")), protected(3, Some("new/0"))];
         // A process id above the kernel's largest, and this one's id used
         // by an earlier process (as after a container restart).
@@ -265,6 +302,10 @@ mod tests {
         .map(|n| make_named(n.into()));
 
         remove_abandoned(out.path());
+        for p in &in_use {
+            assert_eq!(kept_files_in(p).unwrap().as_ref(), Some(p));
+        }
+        assert!(kept_files_in(out.path()).unwrap().is_some());
         assert!(!dead.exists() && !reused.exists() && !unused.exists());
         for p in [&mine, &backup, &init, &elsewhere, &old_style] {
             assert!(p.exists(), "{} must stay", p.display());
