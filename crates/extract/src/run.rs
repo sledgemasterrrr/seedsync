@@ -1126,12 +1126,21 @@ mod tests {
     }
 
     /// Stopped before each move in turn, with files, folders and a link
-    /// being replaced: the output folder is as it was every time.
+    /// being replaced: the output folder is as it was every time. On a
+    /// normal disk, and on those in `SEEDSYNC_TEST_CASELESS_DIRS` (SMB in CI).
     #[cfg(unix)]
     #[test]
     fn a_stop_at_any_point_of_the_move_changes_nothing() {
+        stop_at_every_move(&std::env::temp_dir());
+        if let Some(roots) = std::env::var_os("SEEDSYNC_TEST_CASELESS_DIRS") {
+            std::env::split_paths(&roots).for_each(|r| stop_at_every_move(&r));
+        }
+    }
+
+    #[cfg(unix)]
+    fn stop_at_every_move(root: &Path) {
         for steps in 0.. {
-            let work = tempfile::tempdir().unwrap();
+            let work = tempfile::tempdir_in(root).unwrap();
             let out = work.path().join("out");
             let write = |p: PathBuf, text: &str| {
                 std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1146,7 +1155,8 @@ mod tests {
             ] {
                 write(out.join(file), text);
             }
-            std::os::unix::fs::symlink("same", out.join("was-a-link")).unwrap();
+            // Some network shares have no links.
+            let has_link = std::os::unix::fs::symlink("same", out.join("was-a-link")).is_ok();
             let before = tree(&out);
             let staged = [
                 ("one", vec!["same", "old.txt", "was-a-folder", "Show/new"]),
@@ -1173,7 +1183,7 @@ mod tests {
                 Err(e) => {
                     assert!(matches!(e, ExtractError::Stopped), "{e}");
                     assert_eq!(tree(&out), before, "stopped after {steps} steps");
-                    assert!(out.join("was-a-link").is_symlink());
+                    assert_eq!(out.join("was-a-link").is_symlink(), has_link);
                 }
                 Ok(()) => {
                     assert!(steps > 6, "every move must have been tried");
