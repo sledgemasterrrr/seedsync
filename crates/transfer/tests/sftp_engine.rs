@@ -1145,9 +1145,12 @@ async fn something_already_here_is_never_touched_by_either_engine() {
 }
 
 /// The coordinator's question: on an Unraid user share (FUSE) the device
-/// and inode numbers can change with a remount. A download stopped half way
-/// is still SeedSync's afterwards and is resumed, not fetched again beside
-/// it. Needs root and bindfs: set SEEDSYNC_TEST_FUSE=1.
+/// and inode numbers can change with a remount or the mover. A download
+/// stopped half way is still SeedSync's afterwards and is resumed, not
+/// fetched again beside it; and a finished copy's check record (its files'
+/// sizes and dates) still fits after another remount and a move, so it
+/// doesn't turn "Not checked". Needs bindfs and root or passwordless sudo:
+/// set SEEDSYNC_TEST_FUSE=1 (CI does).
 #[tokio::test]
 async fn a_download_on_a_remounted_fuse_share_is_resumed() {
     if std::env::var_os("SEEDSYNC_TEST_FUSE").is_none() {
@@ -1157,11 +1160,16 @@ async fn a_download_on_a_remounted_fuse_share_is_resumed() {
     let f = fixture(&s).await;
     let under = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
+    let root = rustix::process::getuid().is_root();
     let run = |cmd: &[&str]| {
-        let st = std::process::Command::new(cmd[0])
-            .args(&cmd[1..])
-            .status()
-            .unwrap();
+        let mut c = if root {
+            std::process::Command::new(cmd[0])
+        } else {
+            let mut c = std::process::Command::new("sudo");
+            c.arg("-n").arg(cmd[0]);
+            c
+        };
+        let st = c.args(&cmd[1..]).status().unwrap();
         assert!(st.success(), "{cmd:?}");
     };
     let dl = f.downloads();
@@ -1170,7 +1178,30 @@ async fn a_download_on_a_remounted_fuse_share_is_resumed() {
         dl.to_str().unwrap().to_owned(),
         scratch.path().to_str().unwrap().to_owned(),
     );
-    run(&["bindfs", &u, &d]);
+    let mount = || run(&["bindfs", "-o", "allow_other", &u, &d]);
+    // Remounted after another mount appeared: a new device number.
+    let remount = || {
+        run(&["umount", &d]);
+        run(&["mount", "-t", "tmpfs", "none", &sc]);
+        mount();
+    };
+    let unmount_all = || {
+        let _ = std::process::Command::new(if root { "umount" } else { "sudo" })
+            .args(if root {
+                vec![d.as_str()]
+            } else {
+                vec!["-n", "umount", d.as_str()]
+            })
+            .status();
+        let _ = std::process::Command::new(if root { "umount" } else { "sudo" })
+            .args(if root {
+                vec![sc.as_str()]
+            } else {
+                vec!["-n", "umount", sc.as_str()]
+            })
+            .status();
+    };
+    mount();
     let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
     proxy.set_latency(30);
     let job = f.real_job("big.bin");
@@ -1190,20 +1221,45 @@ async fn a_download_on_a_remounted_fuse_share_is_resumed() {
         std::fs::metadata(p).unwrap().dev()
     };
     let before = dev(&dl.join("big.bin"));
-    // Remounted after another mount appeared: a new device number.
-    run(&["umount", &d]);
-    run(&["mount", "-t", "tmpfs", "none", &sc]);
-    run(&["bindfs", &u, &d]);
+    remount();
     let after = dev(&dl.join("big.bin"));
     let done = match SftpEngine::new(f.config(&s)).start(&job).await {
         Ok(t) => t.wait().await,
         Err(e) => Err(e),
     };
-    if done.is_ok() {
+    let records = done.is_ok().then(|| {
         f.assert_matches("big.bin");
-    }
-    let _ = std::process::Command::new("umount").arg(&d).status();
-    let _ = std::process::Command::new("umount").arg(&sc).status();
+        // The check record's view of the local copy, before and after
+        // another remount and a move like the mover's (a copy keeping the
+        // date, then the old file removed).
+        let remote = seedsync_core::ScannedFile::file("big.bin", BIG_MB * 1024 * 1024, Some(1));
+        let fp = || {
+            let l = seedsync_remote::LocalScanner::new(&dl, false)
+                .scan_single("big.bin")
+                .unwrap();
+            seedsync_core::model::local_fingerprint(&remote, l.as_ref())
+        };
+        let first = fp();
+        // The mover works on the disks under the share, not through it.
+        run(&["umount", &d]);
+        let target = under.path().join("big.bin");
+        let moved = under.path().join("big.bin.moving");
+        let t = std::fs::metadata(&target).unwrap().modified().unwrap();
+        std::fs::copy(&target, &moved).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&moved)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        std::fs::rename(&moved, &target).unwrap();
+        run(&["mount", "-t", "tmpfs", "none", &sc]);
+        mount();
+        (first, fp())
+    });
+    unmount_all();
     assert_ne!(before, after, "the remount should change the device number");
     done.expect("the half download is SeedSync's after the remount");
+    let (first, again) = records.unwrap();
+    assert_eq!(first, again, "the check record no longer fits");
 }
