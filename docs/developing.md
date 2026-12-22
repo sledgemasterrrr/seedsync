@@ -47,6 +47,16 @@ sudo apt install 7zip 7zip-rar rar   # rar and 7zip-rar are in multiverse / non-
 SEEDSYNC_REQUIRE_EXTRACT_TESTS=1 cargo test -p seedsync-extract
 ```
 
+The tests for folders that ignore upper and lower case need such a folder.
+`tests/e2e/caseless-disk.sh` makes one, as a local SMB share (`samba`,
+`cifs-utils`) or an NTFS image (`ntfs-3g`); CI runs both:
+
+```sh
+export SEEDSYNC_TEST_CASELESS_DIRS="$(tests/e2e/caseless-disk.sh start smb)"
+cargo test -p seedsync-extract
+tests/e2e/caseless-disk.sh stop
+```
+
 ## Web UI
 
 The UI in `ui/` is Svelte 5 + TypeScript, built with Vite into `ui/dist`,
@@ -98,7 +108,7 @@ Docker). Use `--config-dir` or `SEEDSYNC_CONFIG_DIR` for another folder.
 | Web UI | TypeScript and Svelte errors or warnings, UI build |
 | Release build | Optimised build with the UI embedded; starts and serves it |
 | Minimum Rust version | Builds on Rust 1.89 |
-| Docker image (amd64, arm64) | Builds natively on each CPU type and runs `packaging/docker/test-image.sh`: v0.8.6 import, PUID/PGID, `--user`, key login, web UI login (printed password and `SEEDSYNC_WEB_PASSWORD`), benchmark, health check, lftp and 7-Zip versions |
+| Docker image (amd64, arm64) | Builds natively on each CPU type and runs `packaging/docker/test-image.sh`: v0.8.6 import, PUID/PGID, `--user`, key login, web UI login (printed password and `SEEDSYNC_WEB_PASSWORD`), benchmark, health check, lftp and 7-Zip versions. Then `packaging/docker/test-upgrade.py`: the published 1.0.0 image is upgraded halfway through a 200 MB download (settings, server key, queue and history are kept, the download carries on and matches), and the new version is killed outright during another one |
 | Debian package (amd64, arm64) | Builds the `.deb` and runs `packaging/debian/test-deb.sh` on Ubuntu 26.04 and Debian testing |
 | Version | `Cargo.toml` version has a CHANGELOG section and matches the tag on a release |
 | Fuzz | Each fuzz target for a minute (15 minutes each, nightly, with the corpus kept) |

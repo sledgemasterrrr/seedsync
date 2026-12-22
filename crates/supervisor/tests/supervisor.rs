@@ -1625,6 +1625,48 @@ async fn deleting_a_local_folder_removes_all_of_it() {
     h.shutdown().await;
 }
 
+/// An extraction that was interrupted can leave the only copy of a file in a
+/// hidden folder.
+#[tokio::test]
+async fn a_folder_with_kept_files_is_not_deleted() {
+    let env = Env::new();
+    env.fake
+        .set_remote(vec![ScannedFile::dir("Show", Some(1), vec![file("e1", 4)])]);
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "Show") == Some(FileState::Downloaded)
+    })
+    .await;
+    let kept = env
+        .local
+        .join("Show/.seedsync-extract-backup-4194399-5-0123456789abcdef-0");
+    std::fs::create_dir_all(kept.join("old")).unwrap();
+    std::fs::write(kept.join("old/0"), b"only copy").unwrap();
+
+    h.command("Show", Command::DeleteLocal).await.unwrap();
+    let snap = wait_for(&h, "refused", |s| {
+        s.deleting.is_empty() && s.notices.iter().any(|n| n.text.contains("interrupted"))
+    })
+    .await;
+    let kept_name = kept.to_str().unwrap();
+    assert!(
+        snap.notices.iter().any(|n| n.text.contains(kept_name)),
+        "{:?}",
+        snap.notices
+    );
+    assert_eq!(std::fs::read(kept.join("old/0")).unwrap(), b"only copy");
+    assert!(env.local.join("Show/e1").exists());
+
+    std::fs::remove_file(kept.join("old/0")).unwrap();
+    h.command("Show", Command::DeleteLocal).await.unwrap();
+    wait_for(&h, "deleted", |s| {
+        state(s, "Show") == Some(FileState::Deleted)
+    })
+    .await;
+    assert!(!env.local.join("Show").exists());
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn deleting_on_the_seedbox() {
     let env = Env::new();

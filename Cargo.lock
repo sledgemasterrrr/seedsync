@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "seedsync"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "seedsync-core",
  "seedsync-store",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "seedsync-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "proptest",
  "serde",
@@ -1999,9 +1999,10 @@ dependencies = [
 
 [[package]]
 name = "seedsync-extract"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "proptest",
+ "rustix",
  "seedsync-core",
  "tempfile",
  "thiserror",
@@ -2011,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "seedsync-remote"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "proptest",
  "rand",
@@ -2026,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "seedsync-store"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "proptest",
  "rusqlite",
@@ -2039,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "seedsync-supervisor"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rand",
  "rustix",
@@ -2059,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "seedsync-test-support"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "seedsync-core",
  "seedsync-remote",
@@ -2068,7 +2069,7 @@ dependencies = [
 
 [[package]]
 name = "seedsync-transfer"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "futures-util",
  "proptest",
@@ -2086,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "seedsync-web"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "argon2",
  "axum",

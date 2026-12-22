@@ -434,30 +434,62 @@ async fn archives_that_clash_with_each_other_are_refused() {
     assert!(err.to_string().contains("same.txt"), "{err}");
 }
 
-/// Staging left by a process that died is cleaned up; staging of a
-/// process that is still running is not touched.
+/// Told to stop when everything is unpacked but nothing is moved yet (99%).
 #[tokio::test]
-async fn only_abandoned_staging_is_removed() {
+async fn a_stop_just_before_the_move_publishes_nothing() {
     let Some(e) = extractor() else { return };
     let work = tempfile::tempdir().unwrap();
     let w = work.path();
     source(w);
-    let local = w.join("local");
-    std::fs::create_dir(&local).unwrap();
+    std::fs::create_dir(w.join("local")).unwrap();
     seven(w, &["a", "-tzip", "local/pack.zip", "src"]);
     let out = w.join("out");
-    // Above the kernel's largest process id: never alive.
-    let dead = out.join(".seedsync-extract-4194399-0");
-    // Process 1 always runs.
-    let live = out.join(".seedsync-extract-1-0");
-    for d in [&dead, &live] {
-        std::fs::create_dir_all(d).unwrap();
-        std::fs::write(d.join("work"), b"x").unwrap();
+    let jobs = plan(&w.join("local"), "pack.zip", &out).unwrap();
+    let (tx, mut rx) = stop();
+    let on_progress = move |p| {
+        if p == 99 {
+            let _ = tx.send(true);
+        }
+    };
+    let err = e
+        .extract_all(&jobs, on_progress, &mut rx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::Stopped), "{err}");
+    assert_eq!(entries(&out), Vec::<String>::new());
+}
+
+/// The second archive can't be moved in (no permission): the first one's
+/// files are taken back out.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failure_while_moving_takes_everything_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let local = w.join("local");
+    std::fs::create_dir_all(local.join("Pack")).unwrap();
+    pack(
+        &local.join("Pack/a.zip"),
+        &[("first.txt", "new"), ("old.txt", "new")],
+    );
+    pack(&local.join("Pack/b.zip"), &[("locked/x.txt", "new")]);
+    let out = w.join("out");
+    let locked = out.join("Pack/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(out.join("Pack/old.txt"), b"old").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(locked.join("probe"), b"").is_ok() {
+        eprintln!("skipping: root ignores permissions");
+        return;
     }
-    extract(&e, &local, "pack.zip", &out).await.unwrap();
-    same_tree(&w.join("src"), &out.join("src"));
-    assert!(!dead.exists(), "abandoned staging must go");
-    assert!(live.join("work").exists(), "live staging must stay");
+    let before = snapshot(&out);
+    let err = extract(&e.overwrite(true), &local, "Pack", &out)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::Permission(_)), "{err}");
+    assert_eq!(snapshot(&out), before);
 }
 
 /// dot's review: archives whose output folders nest (Pack and Pack/sub)
@@ -661,4 +693,295 @@ async fn random_layouts_land_fully_or_change_nothing() {
     }
     eprintln!("random layouts: {landed} landed in full, {refused} refused cleanly");
     assert!(landed > 3 && refused > 3, "both outcomes must be exercised");
+}
+
+/// Everything under `dir` that is a symbolic link, sorted.
+#[cfg(unix)]
+fn links(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let kind = e.file_type().unwrap();
+            if kind.is_dir() {
+                walk(root, &e.path(), out);
+            } else if kind.is_symlink() {
+                let p = e.path();
+                out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// Links that lead outside the output folder are left out, whatever the
+/// format; the rest of the archive, inside links included, still lands.
+#[cfg(unix)]
+#[tokio::test]
+async fn links_that_lead_outside_are_left_out() {
+    use std::os::unix::fs::symlink;
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let src = w.join("src");
+    std::fs::create_dir_all(src.join("lib")).unwrap();
+    std::fs::create_dir(w.join("local")).unwrap();
+    std::fs::write(w.join("secret"), b"secret").unwrap();
+    std::fs::write(src.join("lib/real.so.1"), b"library").unwrap();
+    symlink("real.so.1", src.join("lib/real.so")).unwrap();
+    symlink("../secret", src.join("relative")).unwrap();
+    symlink("../../secret", src.join("lib/nested : one")).unwrap();
+    symlink("/etc/hostname", src.join("absolute")).unwrap();
+    let all = ["absolute", "lib", "relative"];
+    let with = |first: &[&'static str]| [first, &all].concat();
+    run(&src, "tar", &with(&["-czf", "../local/a.tar.gz"]));
+    run(&src, "tar", &with(&["-cf", "../local/b.tar"]));
+    seven(&src, &with(&["a", "-tzip", "-snl", "../local/c.zip"]));
+    let mut names = vec!["a.tar.gz", "b.tar", "c.zip"];
+    if has("rar") {
+        run(&src, "rar", &with(&["a", "-ol", "-idq", "../local/d.rar"]));
+        names.push("d.rar");
+    }
+    for name in names {
+        let out = w.join("outs").join(name);
+        extract(&e, &w.join("local"), name, &out)
+            .await
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(links(&out), ["lib/real.so"], "{name}");
+        // Nor an empty file in a link's place.
+        assert_eq!(entries(&out), ["lib"], "{name}");
+        assert_eq!(
+            entries(&out.join("lib")),
+            ["real.so", "real.so.1"],
+            "{name}"
+        );
+        assert_eq!(
+            std::fs::read(out.join("lib/real.so")).unwrap(),
+            b"library",
+            "{name}"
+        );
+        // Again: an identical link isn't a file in the way.
+        extract(&e, &w.join("local"), name, &out)
+            .await
+            .unwrap_or_else(|err| panic!("{name} again: {err}"));
+    }
+
+    // Nothing but such links: not a success.
+    run(&src, "tar", &["-czf", "../local/only.tgz", "absolute"]);
+    let out = w.join("outs/only");
+    let err = extract(&e, &w.join("local"), "only.tgz", &out)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("point outside"), "{err}");
+    assert_eq!(entries(&out), Vec::<String>::new());
+    // The same when 7-Zip is the one leaving it out.
+    run(&src, "tar", &["-cf", "../local/only.tar", "relative"]);
+    let err = extract(&e, &w.join("local"), "only.tar", &out)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::Failed { .. }), "{err}");
+    assert_eq!(entries(&out), Vec::<String>::new());
+}
+
+/// RAR archives made to break out: `../` in names, and a link followed by a
+/// file "inside" it. Nothing may be written outside the output folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn malicious_rars_cannot_escape() {
+    use std::os::unix::fs::symlink;
+    let Some(e) = extractor() else { return };
+    if !has("rar") {
+        assert!(
+            std::env::var_os("SEEDSYNC_REQUIRE_EXTRACT_TESTS").is_none(),
+            "rar is required"
+        );
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    std::fs::create_dir_all(w.join("local")).unwrap();
+    std::fs::create_dir_all(w.join("deep/OUTSIDE")).unwrap();
+    std::fs::write(w.join("evil.txt"), b"evil").unwrap();
+    std::fs::write(w.join("ok.txt"), b"ok").unwrap();
+    symlink("../OUTSIDE", w.join("esc")).unwrap();
+    // -ap sets the folder stored in the archive.
+    run(w, "rar", &["a", "-idq", "local/up.rar", "ok.txt"]);
+    run(
+        w,
+        "rar",
+        &["a", "-idq", "-ap../../up", "local/up.rar", "evil.txt"],
+    );
+    run(
+        w,
+        "rar",
+        &["a", "-idq", "-ol", "local/through.rar", "esc", "ok.txt"],
+    );
+    run(
+        w,
+        "rar",
+        &["a", "-idq", "-apesc", "local/through.rar", "evil.txt"],
+    );
+    let listed = Command::new("rar")
+        .current_dir(w)
+        .args(["lb", "local/up.rar"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("../../up/evil.txt"),
+        "the archive must hold the bad name"
+    );
+    let before = |dir: &Path| {
+        let mut all = snapshot(dir);
+        all.retain(|k, _| !k.starts_with("deep/out"));
+        all
+    };
+    std::fs::remove_file(w.join("esc")).unwrap();
+    let untouched = before(w);
+    for name in ["up.rar", "through.rar"] {
+        let out = w.join(format!("deep/out-{name}"));
+        let result = extract(&e, &w.join("local"), name, &out).await;
+        eprintln!("{name}: {result:?}");
+        assert_eq!(before(w), untouched, "{name} wrote outside its folder");
+        assert_eq!(links(&out), Vec::<String>::new(), "{name}");
+        match result {
+            Ok(_) => assert_eq!(std::fs::read(out.join("ok.txt")).unwrap(), b"ok"),
+            Err(_) => assert_eq!(entries(&out), Vec::<String>::new()),
+        }
+    }
+}
+
+/// Fresh folders on disks that ignore case (`SEEDSYNC_TEST_CASELESS_DIRS`,
+/// separated by colons; see tests/e2e/caseless-disk.sh).
+fn caseless_dirs() -> Vec<tempfile::TempDir> {
+    let Some(roots) = std::env::var_os("SEEDSYNC_TEST_CASELESS_DIRS") else {
+        eprintln!("skipping: SEEDSYNC_TEST_CASELESS_DIRS not set");
+        return Vec::new();
+    };
+    std::env::split_paths(&roots)
+        .map(|root| {
+            let dir = tempfile::tempdir_in(&root).unwrap();
+            let probe = dir.path().join("Probe");
+            std::fs::write(&probe, b"").unwrap();
+            assert!(
+                dir.path().join("pROBE").exists(),
+                "{} must ignore case",
+                root.display()
+            );
+            std::fs::remove_file(probe).unwrap();
+            dir
+        })
+        .collect()
+}
+
+/// Writes an archive with these members, in order.
+fn pack(archive: &Path, members: &[(&str, &str)]) {
+    let py = "import sys,io,zipfile,tarfile\n\
+              p=sys.argv[1]; m=list(zip(sys.argv[2::2],sys.argv[3::2]))\n\
+              if p.endswith('.zip'):\n\
+              \x20 z=zipfile.ZipFile(p,'w')\n\
+              \x20 for n,d in m: z.writestr(n,d)\n\
+              \x20 z.close()\n\
+              else:\n\
+              \x20 t=tarfile.open(p,'w:gz')\n\
+              \x20 for n,d in m:\n\
+              \x20\x20 i=tarfile.TarInfo(n); i.size=len(d); t.addfile(i,io.BytesIO(d.encode()))\n\
+              \x20 t.close()\n";
+    let mut args = vec!["-c", py, archive.to_str().unwrap()];
+    for (n, d) in members {
+        args.extend([*n, *d]);
+    }
+    run(Path::new("/"), "python3", &args);
+}
+
+/// Reads `rel` in `dir` whatever the case of its parts, from the folder
+/// listings: the Linux SMB client remembers for a second that a spelling
+/// wasn't there, so opening it straight after an extraction can fail.
+fn read_any_case(dir: &Path, rel: &str) -> String {
+    let path = rel.split('/').fold(dir.to_path_buf(), |at, part| {
+        let found: Vec<String> = entries(&at)
+            .into_iter()
+            .filter(|n| n.eq_ignore_ascii_case(part))
+            .collect();
+        assert_eq!(found.len(), 1, "{part} in {}: {found:?}", at.display());
+        at.join(&found[0])
+    });
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// Names that differ only by case: both land on a normal disk. Where case is
+/// ignored one would vanish, so nothing is extracted and the error names
+/// both, for one archive and for two that share an output folder.
+#[tokio::test]
+async fn names_differing_only_by_case() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let local = w.join("local");
+    std::fs::create_dir_all(local.join("Pack")).unwrap();
+    std::fs::create_dir_all(local.join("Merge")).unwrap();
+    let both = [("d/README", "one"), ("d/readme", "two")];
+    pack(&local.join("one.zip"), &both);
+    pack(&local.join("one.tar.gz"), &both);
+    pack(&local.join("Pack/a.zip"), &[("Info.txt", "one")]);
+    pack(&local.join("Pack/b.zip"), &[("info.txt", "two")]);
+    // Folders that differ by case merge; identical files are no loss.
+    let left = [("Show/a", "a"), ("Same", "same")];
+    pack(&local.join("Merge/a.zip"), &left);
+    let right = [("show/b", "b"), ("same", "same")];
+    pack(&local.join("Merge/b.tar.gz"), &right);
+
+    // A normal disk (this test's temp folder) keeps every one of them.
+    if !w.join("LOCAL").exists() {
+        let out = w.join("out");
+        let read = |p: &str| std::fs::read_to_string(out.join(p)).unwrap();
+        for name in ["one.zip", "one.tar.gz", "Pack", "Merge"] {
+            // The second finds the same files already there.
+            extract(&e, &local, name, &out).await.unwrap();
+            assert_eq!(
+                (read("d/README"), read("d/readme")),
+                ("one".into(), "two".into())
+            );
+        }
+        assert_eq!(read("Pack/Info.txt"), "one");
+        assert_eq!(read("Pack/info.txt"), "two");
+        assert_eq!(read("Merge/Show/a"), "a");
+        assert_eq!(read("Merge/show/b"), "b");
+        assert_eq!(read("Merge/same"), "same");
+    }
+
+    for caseless in caseless_dirs() {
+        for overwrite in [false, true] {
+            let e = e.clone().overwrite(overwrite);
+            let out = caseless.path().join(format!("refused-{overwrite}"));
+            for name in ["one.zip", "one.tar.gz"] {
+                let err = extract(&e, &local, name, &out).await.unwrap_err();
+                assert!(
+                    matches!(err, ExtractError::SameNameIgnoringCase { .. }),
+                    "{name}: {err}"
+                );
+                let text = err.to_string();
+                assert!(text.contains("d/README and d/readme"), "{text}");
+                assert_eq!(entries(&out), Vec::<String>::new(), "{name}");
+            }
+            let err = extract(&e, &local, "Pack", &out).await.unwrap_err();
+            assert!(matches!(err, ExtractError::ArchivesClash { .. }), "{err}");
+            assert!(err.to_string().to_lowercase().contains("info.txt"), "{err}");
+            assert_eq!(entries(&out.join("Pack")), Vec::<String>::new());
+        }
+        let out = caseless.path().join("merged");
+        extract(&e, &local, "Merge", &out).await.unwrap();
+        let read = |p: &str| read_any_case(&out.join("Merge"), p);
+        assert_eq!((read("show/a"), read("Show/b")), ("a".into(), "b".into()));
+        assert_eq!(read("SAME"), "same");
+        assert_eq!(entries(&out.join("Merge")).len(), 2);
+
+        // A file already there under another case is still not replaced unasked.
+        std::fs::write(out.join("INFO.TXT"), b"mine").unwrap();
+        let err = extract(&e, &local.join("Pack"), "a.zip", &out)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExtractError::WouldOverwrite { .. }), "{err}");
+        assert_eq!(std::fs::read(out.join("INFO.TXT")).unwrap(), b"mine");
+    }
 }
