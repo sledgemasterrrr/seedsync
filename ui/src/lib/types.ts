@@ -25,6 +25,8 @@ export interface ModelFile {
   local_modified: number | null;
   remote_created: number | null;
   remote_modified: number | null;
+  // What a download does after its last byte; absent otherwise.
+  phase?: "checking" | "finishing";
   children: ModelFile[];
 }
 

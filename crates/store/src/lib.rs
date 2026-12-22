@@ -93,6 +93,10 @@ pub struct QueueEntry {
     pub is_dir: bool,
     /// Failed attempts so far.
     pub attempts: u32,
+    /// Downloads that didn't match the seedbox, or went out of date while
+    /// they were fetched, so far. Capped, so a copy that never checks out
+    /// isn't downloaded over and over, also across restarts.
+    pub mismatches: u32,
 }
 
 /// The SeedSync database.
@@ -319,12 +323,23 @@ impl Store {
     pub fn record_checked(&self, name: &str, copy: CheckedCopy) -> Result<(), StoreError> {
         let size = i64::try_from(copy.size).unwrap_or(i64::MAX);
         self.conn.execute(
-            "INSERT INTO checked_files (name, remote_size, remote_modified, recorded_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO checked_files
+                 (name, remote_size, remote_modified, remote_tree, local_tree, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(name) DO UPDATE SET remote_size = excluded.remote_size,
                                              remote_modified = excluded.remote_modified,
+                                             remote_tree = excluded.remote_tree,
+                                             local_tree = excluded.local_tree,
                                              recorded_at = excluded.recorded_at",
-            params![name, size, copy.modified, now()],
+            params![
+                name,
+                size,
+                copy.modified,
+                // Stored bit for bit: SQLite integers are signed.
+                copy.remote_tree.cast_signed(),
+                copy.local_tree.cast_signed(),
+                now()
+            ],
         )?;
         Ok(())
     }
@@ -338,9 +353,9 @@ impl Store {
 
     /// Every checked name with what the seedbox's copy was then.
     pub fn checked(&self) -> Result<BTreeMap<String, CheckedCopy>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name, remote_size, remote_modified FROM checked_files")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT name, remote_size, remote_modified, remote_tree, local_tree FROM checked_files",
+        )?;
         let rows = stmt.query_map([], |r| {
             let size: i64 = r.get(1)?;
             Ok((
@@ -348,6 +363,8 @@ impl Store {
                 CheckedCopy {
                     size: u64::try_from(size).unwrap_or(0),
                     modified: r.get(2)?,
+                    remote_tree: r.get::<_, i64>(3)?.cast_unsigned(),
+                    local_tree: r.get::<_, i64>(4)?.cast_unsigned(),
                 },
             ))
         })?;
@@ -388,14 +405,16 @@ impl Store {
         tx.execute("DELETE FROM queue", [])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO queue (name, is_dir, position, attempts) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO queue (name, is_dir, position, attempts, mismatches)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for (pos, item) in items.iter().enumerate() {
                 stmt.execute(params![
                     item.name,
                     item.is_dir,
                     i64::try_from(pos).unwrap_or(i64::MAX),
-                    i64::from(item.attempts)
+                    i64::from(item.attempts),
+                    i64::from(item.mismatches)
                 ])?;
             }
         }
@@ -407,13 +426,15 @@ impl Store {
     pub fn queue(&self) -> Result<Vec<QueueEntry>, StoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, is_dir, attempts FROM queue ORDER BY position")?;
+            .prepare("SELECT name, is_dir, attempts, mismatches FROM queue ORDER BY position")?;
         let rows = stmt.query_map([], |r| {
             let attempts: i64 = r.get(2)?;
+            let mismatches: i64 = r.get(3)?;
             Ok(QueueEntry {
                 name: r.get(0)?,
                 is_dir: r.get(1)?,
                 attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+                mismatches: u32::try_from(mismatches).unwrap_or(u32::MAX),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -738,16 +759,22 @@ mod tests {
         let a = CheckedCopy {
             size: 10,
             modified: Some(5),
+            remote_tree: 1,
+            local_tree: u64::MAX,
         };
         let b = CheckedCopy {
             size: u64::MAX,
             modified: None,
+            remote_tree: 0,
+            local_tree: 7,
         };
         store.record_checked("a", a).unwrap();
         store.record_checked("b", b).unwrap();
         let newer = CheckedCopy {
             size: 11,
             modified: Some(6),
+            remote_tree: u64::MAX - 1,
+            local_tree: 3,
         };
         store.record_checked("a", newer).unwrap();
         let all = store.checked().unwrap();
@@ -785,11 +812,13 @@ mod tests {
                 name: "b".into(),
                 is_dir: true,
                 attempts: 2,
+                mismatches: 1,
             },
             QueueEntry {
                 name: "a".into(),
                 is_dir: false,
                 attempts: 0,
+                mismatches: 0,
             },
         ];
         {

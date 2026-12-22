@@ -13,7 +13,7 @@
 //! still being written) is told apart from a download that went wrong.
 
 use crate::backend::RemoteLister;
-use seedsync_core::CheckedCopy;
+use seedsync_core::{CheckedCopy, ScannedFile};
 use seedsync_remote::{ErrorClass, RemoteError};
 use seedsync_transfer::{TransferError, TransferErrorKind, TransferJob};
 use sha2::{Digest, Sha256};
@@ -216,11 +216,33 @@ async fn compare<L: RemoteLister>(
         )
     } else {
         Checked::Same {
+            // The caller adds what both copies are (`with_trees`).
             copy: CheckedCopy {
                 size: total,
                 modified,
+                remote_tree: 0,
+                local_tree: 0,
             },
             files: items.len(),
         }
     })
+}
+
+/// `copy` with the fingerprints of the seedbox's copy (`remote`, as the scan
+/// listed it) and the local copy (`local`, scanned after the check), so the
+/// record stops counting once either changes. Without `remote` it never
+/// counts.
+pub(crate) fn with_trees(
+    mut copy: CheckedCopy,
+    remote: Option<&ScannedFile>,
+    local: Option<&ScannedFile>,
+) -> CheckedCopy {
+    if let Some(r) = remote {
+        copy.remote_tree = seedsync_core::model::remote_fingerprint(r);
+        copy.local_tree = seedsync_core::model::local_fingerprint(r, local);
+    } else {
+        copy.remote_tree = 0;
+        copy.local_tree = 0;
+    }
+    copy
 }

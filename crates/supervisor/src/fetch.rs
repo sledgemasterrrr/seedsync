@@ -98,14 +98,36 @@ fn kind_at(path: &Path) -> Option<bool> {
     std::fs::symlink_metadata(path).ok().map(|m| m.is_dir())
 }
 
+/// Where the files a swap replaces are kept until the whole swap has
+/// landed: inside the fetch folder, so the scans never show them.
+const OLD_DIR: &str = ".seedsync-old";
+
 /// Moves the checked copy of `name` from the fetch folder into
-/// `local_dir`, replacing files of the same name (each one at once) and
-/// keeping anything else that is there. Everything in the way is checked
-/// first, so on a clash nothing is moved. Blocking.
+/// `local_dir`, replacing files of the same name and keeping anything else
+/// that is there. Everything in the way is checked first, so on a clash
+/// nothing is moved. Every file it replaces is kept until all files have
+/// landed; if a move fails, the ones already made are taken back and the
+/// originals are where they were. After a crash half-way, the kept
+/// originals stay until the next swap of `name` lands. Blocking.
 pub(crate) fn swap_in(local_dir: &Path, name: &str) -> io::Result<()> {
+    swap_in_failing_at(local_dir, name, None)
+}
+
+/// One file placed by a swap: where it came from, where it went, which
+/// file it is (so an undo never touches a file someone put there since),
+/// and the kept original, if it replaced one.
+struct Placed {
+    from: PathBuf,
+    to: PathBuf,
+    id: FileId,
+    kept: Option<PathBuf>,
+}
+
+fn swap_in_failing_at(local_dir: &Path, name: &str, fail_at: Option<usize>) -> io::Result<()> {
     let fetch = fetch_dir(local_dir);
     let src = fetch.join(name);
     let dst = local_dir.join(name);
+    let old = fetch.join(OLD_DIR).join(name);
     let entries = walk(&src)?;
     for (rel, is_dir) in &entries {
         if let Some(here_dir) = kind_at(&under(&dst, rel))
@@ -114,23 +136,164 @@ pub(crate) fn swap_in(local_dir: &Path, name: &str) -> io::Result<()> {
             return Err(clash(name, rel, here_dir));
         }
     }
-    for (rel, is_dir) in &entries {
-        let (from, to) = (under(&src, rel), under(&dst, rel));
-        if *is_dir {
-            if kind_at(&to).is_none() {
-                std::fs::create_dir(&to)?;
+    let mut made_dirs = Vec::new();
+    let mut placed: Vec<Placed> = Vec::new();
+    let mut files = 0;
+    let result = (|| -> io::Result<()> {
+        for (rel, is_dir) in &entries {
+            let (from, to) = (under(&src, rel), under(&dst, rel));
+            if *is_dir {
+                if kind_at(&to).is_none() {
+                    std::fs::create_dir(&to)?;
+                    made_dirs.push(to);
+                }
+                continue;
             }
-        } else {
+            if fail_at == Some(files) {
+                return Err(io::Error::other("injected failure"));
+            }
+            files += 1;
+            let kept = if kind_at(&to).is_some() {
+                Some(keep_original(&to, &under(&old, rel))?)
+            } else {
+                None
+            };
+            let id = file_id(&from)?;
             std::fs::rename(&from, &to)?;
+            placed.push(Placed { from, to, id, kept });
         }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let undone = undo(&placed, &made_dirs);
+        tracing::warn!(%name, error = %e, undone, "moving the checked download into place failed");
+        return Err(if undone {
+            e
+        } else {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "{e}; some files could not be put back, and the originals are kept in {}",
+                    old.display()
+                ),
+            )
+        });
     }
+    sync_dir(local_dir);
+    // Everything landed: the originals can go.
+    match kind_at(&old) {
+        Some(true) => {
+            let _ = std::fs::remove_dir_all(&old);
+        }
+        Some(false) => {
+            let _ = std::fs::remove_file(&old);
+        }
+        None => {}
+    }
+    let _ = std::fs::remove_dir(fetch.join(OLD_DIR));
     if kind_at(&src) == Some(true) {
         // Only empty folders are left.
         std::fs::remove_dir_all(&src)?;
     }
-    sync_dir(local_dir);
     finish(&fetch, name)?;
     Ok(())
+}
+
+/// Keeps the file at `to` as `kept` before it is replaced: a second name
+/// for it where the file system allows (it then stays in place until the
+/// new file replaces it in one step), else moved aside. An original kept
+/// by an earlier, interrupted swap is never replaced.
+fn keep_original(to: &Path, kept: &Path) -> io::Result<PathBuf> {
+    if kind_at(kept).is_some() {
+        return Ok(kept.to_owned());
+    }
+    if let Some(parent) = kept.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::hard_link(to, kept).is_err() {
+        std::fs::rename(to, kept)?;
+    }
+    if let Ok(f) = std::fs::File::open(kept.parent().unwrap_or(kept)) {
+        let _ = f.sync_all();
+    }
+    Ok(kept.to_owned())
+}
+
+/// Device, inode and creation time: which file this is, even if a
+/// deleted file's inode number is reused.
+type FileId = (u64, u64, Option<std::time::SystemTime>);
+
+fn file_id(p: &Path) -> io::Result<FileId> {
+    let m = std::fs::symlink_metadata(p)?;
+    let born = m.created().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((m.dev(), m.ino(), born))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((0, 0, born))
+    }
+}
+
+/// Takes a failed swap back, newest move first: each placed file returns
+/// to the fetch folder and its original to its place. A file that isn't
+/// the one placed any more (someone changed it since) is left alone, and
+/// so is its kept original. False if anything stayed.
+fn undo(placed: &[Placed], made_dirs: &[PathBuf]) -> bool {
+    let mut complete = true;
+    for p in placed.iter().rev() {
+        if file_id(&p.to).ok() != Some(p.id) {
+            tracing::warn!(path = %p.to.display(), "changed since it was moved in; left as it is");
+            complete = false;
+            continue;
+        }
+        let back = std::fs::rename(&p.to, &p.from);
+        let restored = match (&back, &p.kept) {
+            (Ok(()), Some(kept)) => std::fs::rename(kept, &p.to),
+            (r, _) => r
+                .as_ref()
+                .map(|_| ())
+                .map_err(|e| io::Error::new(e.kind(), e.to_string())),
+        };
+        if let Err(e) = restored {
+            tracing::error!(path = %p.to.display(), error = %e, "could not take a move back");
+            complete = false;
+        }
+    }
+    for d in made_dirs.iter().rev() {
+        let _ = std::fs::remove_dir(d);
+    }
+    complete
+}
+
+/// Lets go of SeedSync's copy of `name` in the fetch folder (one that
+/// mustn't replace what is in `local_dir`), with its resume records, and
+/// ends the claim. Only SeedSync's own copy is ever removed. Blocking.
+pub(crate) fn drop_staged(local_dir: &Path, name: &str) -> io::Result<()> {
+    let fetch = fetch_dir(local_dir);
+    let staged = fetch.join(name);
+    let is_dir = kind_at(&staged) == Some(true);
+    if kind_at(&staged).is_some() && !partial::owns(&fetch, name, is_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("'{name}' in {FETCH_DIR} isn't SeedSync's own download, so it is left"),
+        ));
+    }
+    match kind_at(&staged) {
+        Some(true) => std::fs::remove_dir_all(&staged)?,
+        Some(false) => std::fs::remove_file(&staged)?,
+        None => {}
+    }
+    for p in [partial::status_path(&staged)] {
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    finish(&fetch, name)
 }
 
 /// Ends SeedSync's claim on `dir/name` once the download is checked (or
@@ -307,6 +470,84 @@ mod tests {
         assert_eq!(read(&local.join("Show/e1")), "new1");
         assert_eq!(read(&local.join("Show/Sub/e2")), "new2");
         assert!(!fetch.exists());
+    }
+
+    /// dot's review: a failure half-way through a swap must not cost the
+    /// user their old files. The moves made are taken back, the originals
+    /// are where they were, and the checked copy stays in the fetch folder.
+    #[test]
+    fn a_swap_that_fails_half_way_is_taken_back() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        fs::create_dir_all(local.join("Show")).unwrap();
+        fs::write(local.join("Show/e1"), "old1").unwrap();
+        fs::write(local.join("Show/e2"), "old2").unwrap();
+        let fetch = fetch_dir(local);
+        partial::claim(&fetch, "Show").unwrap();
+        fs::create_dir_all(fetch.join("Show/New")).unwrap();
+        fs::write(fetch.join("Show/e1"), "new1").unwrap();
+        fs::write(fetch.join("Show/e2"), "new2").unwrap();
+        fs::write(fetch.join("Show/New/e3"), "new3").unwrap();
+        // Fails on the third file, after two have moved.
+        assert!(swap_in_failing_at(local, "Show", Some(2)).is_err());
+        assert_eq!(read(&local.join("Show/e1")), "old1");
+        assert_eq!(read(&local.join("Show/e2")), "old2");
+        assert!(!local.join("Show/New").exists(), "folders it made are gone");
+        assert_eq!(read(&fetch.join("Show/e1")), "new1");
+        assert_eq!(read(&fetch.join("Show/New/e3")), "new3");
+        assert!(
+            partial::owns(&fetch, "Show", true),
+            "still SeedSync's to retry"
+        );
+        // The next try lands, and only then are the originals let go.
+        swap_in(local, "Show").unwrap();
+        assert_eq!(read(&local.join("Show/e1")), "new1");
+        assert_eq!(read(&local.join("Show/New/e3")), "new3");
+        assert!(!fetch.exists());
+    }
+
+    /// An undo never throws away a file someone changed since it was
+    /// moved in; that file and the kept original both stay.
+    #[test]
+    fn an_undo_leaves_a_file_changed_since() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        fs::create_dir_all(local.join("Show")).unwrap();
+        fs::write(local.join("Show/e1"), "old1").unwrap();
+        let fetch = fetch_dir(local);
+        fs::create_dir_all(fetch.join("Show")).unwrap();
+        fs::write(fetch.join("Show/e1"), "new1").unwrap();
+        fs::write(fetch.join("Show/e2"), "new2").unwrap();
+        let placed = vec![Placed {
+            from: fetch.join("Show/e1"),
+            to: local.join("Show/e1"),
+            id: file_id(&fetch.join("Show/e1")).unwrap(),
+            kept: Some(
+                keep_original(&local.join("Show/e1"), &fetch.join(".seedsync-old/Show/e1"))
+                    .unwrap(),
+            ),
+        }];
+        fs::rename(fetch.join("Show/e1"), local.join("Show/e1")).unwrap();
+        // Someone replaces it before the undo.
+        fs::remove_file(local.join("Show/e1")).unwrap();
+        fs::write(local.join("Show/e1"), "theirs").unwrap();
+        assert!(!undo(&placed, &[]));
+        assert_eq!(read(&local.join("Show/e1")), "theirs");
+        assert_eq!(read(&fetch.join(".seedsync-old/Show/e1")), "old1");
+    }
+
+    /// After a crash half-way, the kept original isn't overwritten by the
+    /// next swap's copy of the (already new) file there.
+    #[test]
+    fn a_kept_original_survives_a_second_swap() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        fs::write(local.join("x"), "new").unwrap();
+        let kept = d.path().join("k/x");
+        fs::create_dir_all(d.path().join("k")).unwrap();
+        fs::write(&kept, "old").unwrap();
+        keep_original(&local.join("x"), &kept).unwrap();
+        assert_eq!(read(&kept), "old");
     }
 
     #[test]

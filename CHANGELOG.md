@@ -87,8 +87,15 @@ Fixes from a security and reliability review of 1.0.0.
   The seedbox can use `sha256sum`, `shasum`, `openssl`, `python3` or
   `perl`. The size and date are read before and after, so a file that
   changed on the seedbox in the meantime is fetched again rather than
-  called different. A copy that doesn't match is fetched again; after
-  three tries SeedSync stops, shows a problem, and leaves the files alone.
+  called different. A copy that doesn't match, or that the seedbox changed
+  while it was fetched, is fetched again; after three tries SeedSync stops,
+  shows a problem, and leaves the files alone. The count is kept across
+  restarts. While a download is checked the list says **Checking** (Stop
+  ends it), then **Finishing** while it is moved into place.
+- **A check covers both copies as they were.** If a file changes here or
+  on the seedbox afterwards (a new date, even at the same size, or one
+  file inside a folder), the copy is Not checked again. Files extracted
+  next to it don't count. A new download forgets the old check.
 - **New "Not checked" state.** A copy that was already in the download
   folder, or that the seedbox had no tool to check, is shown as Not
   checked. You can use it, and it is never downloaded again on its own.
@@ -99,7 +106,11 @@ Fixes from a security and reliability review of 1.0.0.
   claims its target first, in a hidden `.seedsync-jobs` folder. If
   something else is already there, the new copy is downloaded into a
   hidden `.seedsync-fetch` folder. It replaces the old one only once it
-  has been checked.
+  has been checked; one that couldn't be checked never replaces it. The
+  old files are kept until every new one is in place, and put back if
+  moving fails part way. A claim remembers which file it is, so a file you
+  put there yourself later is never taken for SeedSync's, and claims
+  whose download is gone are forgotten.
 - **Finished downloads are saved to disk before they count.** Downloaded
   files are flushed to disk before the check. The built-in SFTP
   downloader also flushes its data before each progress save, so a power
@@ -113,7 +124,8 @@ Fixes from a security and reliability review of 1.0.0.
 - **Downloaded means the exact size.** A local copy bigger than the seedbox
   copy is no longer shown as Downloaded.
 - **Deleting on the seedbox needs a checked copy here.** Without one, the
-  UI asks you to confirm with "Delete it anyway".
+  UI asks you to confirm with "Delete it anyway". With one, both copies are
+  compared again first, and nothing is deleted if they no longer match.
 - **Seedbox permission errors are retried** instead of being dropped.
 - **SSH key login works with lftp** using the same key files as the scan,
   including when the container runs as root (`PUID=0`).

@@ -14,7 +14,7 @@ pub mod settings;
 
 pub use autoqueue::{Decision, DownloadHistory};
 pub use backoff::Backoff;
-pub use file::{Command, CommandError, FileState, ModelError, ModelFile};
+pub use file::{Command, CommandError, FileState, ModelError, ModelFile, Phase};
 pub use model::{ActiveTransfer, CheckedCopy, ModelInputs, build_model, is_archive_name};
 pub use pattern::{AutoQueuePattern, PatternError};
 pub use scan::{FlatEntry, ScannedFile, build_tree};

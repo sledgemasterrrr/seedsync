@@ -13,6 +13,8 @@ export const onLocal = (f: ModelFile) => f.local_size != null;
 export function stateLabel(f: ModelFile, remoteKnown = true): { text: string; tone: string } {
   switch (f.state) {
     case "downloading":
+      if (f.phase === "checking") return { text: "Checking", tone: "accent" };
+      if (f.phase === "finishing") return { text: "Finishing", tone: "accent" };
       return { text: "Downloading", tone: "accent" };
     case "queued":
       return { text: "Queued", tone: "info" };

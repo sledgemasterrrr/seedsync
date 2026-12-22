@@ -43,13 +43,17 @@ pub(crate) const MIGRATIONS: &[&str] = &[
          position INTEGER NOT NULL,
          attempts INTEGER NOT NULL DEFAULT 0
      ) STRICT;",
-    // 3: downloads compared with the seedbox and found identical
+    // 3: downloads compared with the seedbox and found identical, and how
+    // often a queued download failed that comparison
     "CREATE TABLE checked_files (
          name            TEXT PRIMARY KEY NOT NULL,
          remote_size     INTEGER NOT NULL,
          remote_modified INTEGER,
+         remote_tree     INTEGER NOT NULL,
+         local_tree      INTEGER NOT NULL,
          recorded_at     INTEGER NOT NULL
-     ) STRICT;",
+     ) STRICT;
+     ALTER TABLE queue ADD COLUMN mismatches INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version this build writes.
