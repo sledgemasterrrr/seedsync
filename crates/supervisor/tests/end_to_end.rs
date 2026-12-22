@@ -149,9 +149,10 @@ async fn syncs_restarts_mid_download_and_protects_moved_files() {
     let Some(s) = server() else { return };
     let e = env(&s).await;
 
-    // A slow link so the restart lands mid-download.
+    // A slow link (each 64 KiB waits 30 ms) so the restart lands
+    // mid-download however fast the machine is.
     let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
-    proxy.set_latency(5);
+    proxy.set_latency(30);
     let slow = e.settings(&s, "127.0.0.1", proxy.port);
     let h = e.start(&slow);
     wait_for(&h, "downloading with bytes on disk", 60, |snap| {
@@ -164,7 +165,11 @@ async fn syncs_restarts_mid_download_and_protects_moved_files() {
     })
     .await;
     h.shutdown().await;
-    let partial = std::fs::metadata(e.local.join("big.bin")).unwrap().len();
+    // lftp reserves the whole file up front, so what is done is in its
+    // status file, not the file's length.
+    let status = std::fs::read_to_string(e.local.join("big.bin.lftp-pget-status"))
+        .expect("a stopped lftp download keeps its status file");
+    let partial = seedsync_remote::local_scan::pget_status_size(&status);
     assert!(partial < BIG, "restart must land mid-download");
 
     // Restart on a direct link: the saved queue resumes and finishes.
@@ -286,4 +291,92 @@ async fn native_engine_syncs_through_the_whole_app() {
             .unwrap()
             .is_some()
     );
+}
+
+/// Roughly how many bytes of `path` were written, 0 if it isn't there. lftp
+/// reserves the whole file up front, so neither its length nor the space it
+/// takes says anything; the test data is random, so zeros are gaps.
+fn written(path: &Path) -> u64 {
+    const STEP: usize = 64 * 1024;
+    std::fs::read(path).map_or(0, |data| {
+        data.chunks(STEP)
+            .filter(|c| c.iter().take(16).any(|b| *b != 0))
+            .map(|c| c.len() as u64)
+            .sum()
+    })
+}
+
+/// Stops SeedSync with 4 connections per file, starts it again with 1.
+/// `mirror` over one connection ignored lftp's status file, carried on at
+/// the file's end and left zeros in the gaps.
+async fn resumes_whole_with_one_connection(use_temp_file: bool) {
+    let Some(s) = server() else { return };
+    let e = env(&s).await;
+    let mut c = SshClient::new(s.target());
+    let q = seedsync_remote::ssh::shell_quote(&e.remote_root);
+    // An old date, or lftp's mirror starts the file over instead.
+    sh(
+        &mut c,
+        &format!(
+            "cd {q} && rm -r 'Show S01' && mkdir Pack && cp big.bin Pack/a.bin && \
+             touch -d 2020-01-01 big.bin Pack/a.bin"
+        ),
+    )
+    .await;
+    c.close().await;
+
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(50);
+    let mut slow = e.settings(&s, "127.0.0.1", proxy.port);
+    slow.lftp.use_temp_file = use_temp_file;
+    let h = e.start(&slow);
+    let working = |name: &str| {
+        e.local.join(if use_temp_file {
+            format!("{name}.lftp")
+        } else {
+            name.to_owned()
+        })
+    };
+    let begun = [working("big.bin"), working("Pack/a.bin")];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while begun.iter().any(|p| written(p) < 1024 * 1024) {
+        assert!(tokio::time::Instant::now() < deadline, "never started");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    h.shutdown().await;
+    for p in &begun {
+        let have = written(p);
+        assert!(
+            have > 0 && have < BIG,
+            "bad moment: {} has {have}",
+            p.display()
+        );
+    }
+
+    let mut one = e.settings(&s, &s.host, s.port);
+    one.lftp.use_temp_file = use_temp_file;
+    one.lftp.num_max_connections_per_dir_file = NonZeroU32::MIN;
+    one.lftp.num_max_connections_per_root_file = NonZeroU32::MIN;
+    let h = e.start(&one);
+    wait_for(&h, "both downloaded", 30, |snap| {
+        ["big.bin", "Pack"]
+            .iter()
+            .all(|n| state(snap, n) == Some(FileState::Downloaded))
+    })
+    .await;
+    h.shutdown().await;
+    e.assert_same(&s, "big.bin").await;
+    e.assert_same(&s, "Pack").await;
+    let left = std::fs::read_dir(e.local.join("Pack")).unwrap().count();
+    assert_eq!(left, 1, "files left behind");
+}
+
+#[tokio::test]
+async fn resumes_whole_with_one_connection_final_names() {
+    resumes_whole_with_one_connection(false).await;
+}
+
+#[tokio::test]
+async fn resumes_whole_with_one_connection_temp_names() {
+    resumes_whole_with_one_connection(true).await;
 }
