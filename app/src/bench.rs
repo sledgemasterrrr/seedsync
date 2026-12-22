@@ -809,18 +809,21 @@ async fn one_run(
     Ok((sample, cpu_time().saturating_sub(cpu_before)))
 }
 
-/// Waits until every file under `path` is on the disk.
-fn flush_tree(path: &Path) -> std::io::Result<()> {
+/// Waits until every file under `path` is on the disk. Gives how many files
+/// that were.
+fn flush_tree(path: &Path) -> std::io::Result<usize> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.is_dir() {
+        let mut files = 0;
         for entry in std::fs::read_dir(path)? {
-            flush_tree(&entry?.path())?;
+            files += flush_tree(&entry?.path())?;
         }
-        Ok(())
+        Ok(files)
     } else if meta.is_file() {
-        std::fs::File::open(path)?.sync_all()
+        std::fs::File::open(path)?.sync_all()?;
+        Ok(1)
     } else {
-        Ok(())
+        Ok(0)
     }
 }
 
@@ -1307,6 +1310,17 @@ mod tests {
         assert!(make_dir(Path::new("/")).unwrap().is_none());
         made.delete_if_empty().unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn copies_are_flushed_through_the_open_folder() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = OwnFolder::create_random(parent.path(), "run-").unwrap();
+        std::fs::create_dir(dir.path().join("Show")).unwrap();
+        std::fs::write(dir.path().join("Show/a"), b"x").unwrap();
+        std::fs::write(dir.path().join("b"), b"x").unwrap();
+        // The two copies and the folder's marker.
+        assert_eq!(flush_tree(&dir.inside()).unwrap(), 3);
     }
 
     #[test]

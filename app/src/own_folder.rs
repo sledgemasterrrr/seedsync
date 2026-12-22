@@ -66,8 +66,10 @@ impl OwnFolder {
     }
 
     /// The folder itself, wherever it is now. Only works in this process.
+    /// Ends in `/.` because `/proc/self/fd/N` alone is a link, which code
+    /// that doesn't follow links would skip.
     pub fn inside(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.open.as_raw_fd()))
+        PathBuf::from(format!("/proc/self/fd/{}/.", self.open.as_raw_fd()))
     }
 
     /// Fails unless [`OwnFolder::path`] still leads to this folder.
@@ -203,6 +205,7 @@ mod tests {
         // A link is deleted, not what it leads to.
         std::os::unix::fs::symlink(parent.path(), f.path().join("link")).unwrap();
         assert!(f.path().join(&f.marker).is_file());
+        assert!(fs::symlink_metadata(f.inside()).unwrap().is_dir());
         f.check().unwrap();
         f.delete().await.unwrap();
         assert!(!f.path().exists());
