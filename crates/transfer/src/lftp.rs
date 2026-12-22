@@ -625,7 +625,8 @@ async fn prepare_resume(job: &TransferJob) -> Result<partial::Start, TransferErr
         vec![(PathBuf::new(), u64::MAX)]
     };
     let shown = target.display().to_string();
-    match tokio::task::spawn_blocking(move || partial::prepare(&target, is_dir, &files)).await {
+    let n = job.connections_per_file.max(1);
+    match tokio::task::spawn_blocking(move || partial::prepare(&target, is_dir, &files, n)).await {
         Ok(Ok(start)) => Ok(start),
         Ok(Err(e)) => Err(TransferError::new(
             if e.kind() == std::io::ErrorKind::PermissionDenied {
@@ -761,9 +762,6 @@ fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -
         format!("set net:connection-limit {}", job.connection_limit),
         "set net:limit-rate 0".into(),
         "set pget:min-chunk-size 1M".into(),
-        // Progress is read from the status file, and a fresher one means
-        // less to fetch again after a stop (lftp's default is 10 s).
-        "set pget:save-status 1s".into(),
         format!(
             "set xfer:use-temp-file {}",
             if job.use_temp_file { "yes" } else { "no" }
@@ -795,6 +793,13 @@ fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -
     ));
     let remote = lftp_quote(&job.remote_path());
     let local = lftp_quote(&job.local_path().to_string_lossy());
+    // A new file's status is saved every second: progress is read from it,
+    // and less is fetched again after a stop. Not on a resume: lftp 4.9
+    // saves while still connecting, before it has read the old status, and
+    // would forget the parts already done (lftp's default is 10 s).
+    if !job.is_dir && start == partial::Start::Fresh {
+        s.push("set pget:save-status 1s".into());
+    }
     if job.is_dir {
         s.push(format!(
             "mirror -c --no-perms --no-symlinks --parallel={} --use-pget-n={n} {remote} {local}",

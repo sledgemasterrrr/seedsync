@@ -26,6 +26,7 @@
 
 use seedsync_remote::local_scan::LFTP_TEMP_SUFFIX;
 use seedsync_remote::remote_scan::LFTP_STATUS_SUFFIX;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -305,14 +306,30 @@ pub enum Start {
 /// `target` is the local file or folder. `files` lists the seedbox sizes:
 /// for a file, one entry with an empty path; for a folder, every file in it
 /// by path relative to the folder.
-pub fn prepare(target: &Path, is_dir: bool, files: &[(PathBuf, u64)]) -> io::Result<Start> {
+///
+/// `pget_n` is the connections per file. In a folder, lftp's mirror fetches
+/// a file with `pget` (which honours a status file) only with more than one
+/// connection and from 128 KiB up (lftp 4.9 MirrorJob: `pget_n>1`, and
+/// `size >= 2 * 0x10000`); otherwise with a plain `get -c`, which ignores
+/// any status file and carries on from the file's end.
+pub fn prepare(
+    target: &Path,
+    is_dir: bool,
+    files: &[(PathBuf, u64)],
+    pget_n: u32,
+) -> io::Result<Start> {
     if !is_dir {
         let size = files.first().map(|(_, s)| *s);
         let candidates = [target.to_owned(), with_suffix(target, LFTP_TEMP_SUFFIX)];
-        let anything = candidates
-            .iter()
-            .any(|p| std::fs::symlink_metadata(p).is_ok() || status_path(p).exists());
-        if !anything {
+        // A status file whose data is gone (or empty) would have lftp start
+        // writing in the middle of a new file: start over instead.
+        let data = candidates.iter().any(|p| {
+            std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_file() || m.len() > 0)
+        });
+        if !data {
+            for p in &candidates {
+                remove_if_there(&status_path(p))?;
+            }
             return Ok(Start::Fresh);
         }
         for p in &candidates {
@@ -322,10 +339,119 @@ pub fn prepare(target: &Path, is_dir: bool, files: &[(PathBuf, u64)]) -> io::Res
     }
     for (rel, size) in files {
         let p = target.join(rel);
-        make_safe(&p, Some(*size))?;
-        make_safe(&with_suffix(&p, LFTP_TEMP_SUFFIX), Some(*size))?;
+        let plain = pget_n <= 1 || *size < MIRROR_PGET_FROM;
+        for p in [p.clone(), with_suffix(&p, LFTP_TEMP_SUFFIX)] {
+            if plain {
+                make_plain(&p, *size)?;
+            } else {
+                make_safe(&p, Some(*size))?;
+            }
+        }
     }
     Ok(Start::Continue)
+}
+
+/// The size from which lftp's mirror uses `pget` for a file (see
+/// [`prepare`]).
+const MIRROR_PGET_FROM: u64 = 2 * 0x10000;
+
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// For a file lftp continues with a plain `get -c` (from the file's end):
+/// cut it back to the bytes that are really there from the start, by its
+/// status file if it has one (then removed) and by its holes, so nothing is
+/// skipped.
+fn make_plain(path: &Path, remote: u64) -> io::Result<()> {
+    let status = status_path(path);
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return remove_if_there(&status),
+        Err(e) => return Err(e),
+    };
+    let len = meta.len();
+    let recorded = match std::fs::read_to_string(&status) {
+        // Unreadable or unknown format: trust nothing.
+        Ok(text) => Some(done_prefix(&text).unwrap_or(0)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let solid = solid_prefix(&file, len)?;
+    let keep = solid.min(recorded.unwrap_or(u64::MAX));
+    if recorded.is_none() && len <= remote && keep == len {
+        // Whole as far as it goes: lftp carries on from its end.
+        return Ok(());
+    }
+    if keep < len {
+        warn!(
+            file = %path.display(),
+            from = len,
+            to = keep,
+            "partial download is continued without a status file; cut back to the part done from the start"
+        );
+        file.set_len(keep)?;
+        file.sync_all()?;
+    }
+    remove_if_there(&status)
+}
+
+/// The bytes done from the start, by an lftp status file: up to the first
+/// range still missing. `None` if it isn't in lftp's format.
+fn done_prefix(text: &str) -> Option<u64> {
+    let (size, missing) = status_ranges(text)?;
+    Some(missing.first().map_or(size, |m| m.0))
+}
+
+/// Where the last byte an lftp status file calls done ends: a file shorter
+/// than that lost data the status file still counts.
+fn done_end(text: &str) -> Option<u64> {
+    let (size, missing) = status_ranges(text)?;
+    Some(match missing.last() {
+        Some(&(pos, limit)) if limit >= size => pos,
+        _ => size,
+    })
+}
+
+/// An lftp status file's size and the ranges still missing, in order.
+fn status_ranges(text: &str) -> Option<(u64, Vec<(u64, u64)>)> {
+    let mut size = None;
+    let mut pos: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut limit: BTreeMap<usize, u64> = BTreeMap::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (key, value) = line.split_once('=')?;
+        let value: u64 = value.parse().ok()?;
+        if key == "size" {
+            size = Some(value);
+            continue;
+        }
+        let (i, what) = key.split_once('.')?;
+        let i: usize = i.parse().ok()?;
+        match what {
+            "pos" => pos.insert(i, value),
+            "limit" => limit.insert(i, value),
+            _ => return None,
+        };
+    }
+    let size = size?;
+    // A lone 0.pos means lftp fetched in one piece, to the end.
+    let mut missing: Vec<(u64, u64)> = pos
+        .iter()
+        .map(|(i, p)| {
+            (
+                (*p).min(size),
+                limit.get(i).copied().unwrap_or(size).min(size),
+            )
+        })
+        .filter(|(p, l)| p < l)
+        .collect();
+    missing.sort_unstable();
+    Some((size, missing))
 }
 
 /// Leaves `path` so that `pget -c` can only resume from bytes that are
@@ -334,15 +460,26 @@ fn make_safe(path: &Path, remote: Option<u64>) -> io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => m,
         Ok(_) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // A status file without its data would have lftp write into the
+        // middle of a new, empty file.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return remove_if_there(&status_path(path));
+        }
         Err(e) => return Err(e),
     };
     let status = status_path(path);
-    if status.exists() {
-        // lftp's own record (or ours): never ahead of the data.
-        return Ok(());
-    }
     let len = meta.len();
+    match std::fs::read_to_string(&status) {
+        // lftp's own record (or ours), as long as the file still holds
+        // everything it calls done.
+        Ok(text) if done_end(&text).is_some_and(|end| len > 0 && len >= end) => return Ok(()),
+        Ok(_) => {
+            warn!(file = %path.display(), "lftp status file doesn't fit the file; not trusted");
+            remove_if_there(&status)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
     let solid = solid_prefix(&file, len)?;
     match remote {
@@ -401,6 +538,109 @@ mod tests {
         assert!(!owns(dir, "a", false));
         assert!(take(dir, "a", false).unwrap().is_err());
         assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn status_files_are_read_as_lftp_writes_them() {
+        let two = "size=100\n0.pos=30\n0.limit=50\n1.pos=80\n1.limit=100\n";
+        assert_eq!(done_prefix(two), Some(30));
+        assert_eq!(done_end(two), Some(80));
+        // Chunk 0 done; one still running.
+        assert_eq!(
+            done_prefix("size=100\n0.pos=50\n0.limit=50\n1.pos=70\n1.limit=80\n"),
+            Some(70)
+        );
+        assert_eq!(
+            done_end("size=100\n0.pos=50\n0.limit=50\n1.pos=70\n1.limit=80\n"),
+            Some(100)
+        );
+        // Fetched in one piece.
+        assert_eq!(done_prefix("size=100\n0.pos=40\n"), Some(40));
+        assert_eq!(done_prefix("size=100\n0.pos=100\n"), Some(100));
+        assert_eq!(done_prefix("garbage"), None);
+        assert_eq!(done_prefix("size=1\n0.when=2\n"), None);
+    }
+
+    /// From the gap thread's review: a status file whose data file is gone
+    /// or empty would have lftp write into the middle of a new file.
+    #[test]
+    fn a_status_file_without_its_data_starts_over() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.bin");
+        let status = status_path(&p);
+        std::fs::write(&status, "size=100\n0.pos=60\n0.limit=100\n").unwrap();
+        assert_eq!(
+            prepare(&p, false, &[(PathBuf::new(), 100)], 4).unwrap(),
+            Start::Fresh
+        );
+        assert!(!status.exists());
+        std::fs::write(&p, b"").unwrap();
+        std::fs::write(&status, "size=100\n0.pos=60\n0.limit=100\n").unwrap();
+        assert_eq!(
+            prepare(&p, false, &[(PathBuf::new(), 100)], 4).unwrap(),
+            Start::Fresh
+        );
+        assert!(!status.exists());
+        // In a folder too.
+        let dir = d.path().join("Show");
+        std::fs::create_dir(&dir).unwrap();
+        let s2 = status_path(&dir.join("e1"));
+        std::fs::write(&s2, "size=300000\n0.pos=200000\n0.limit=300000\n").unwrap();
+        prepare(&dir, true, &[(PathBuf::from("e1"), 300_000)], 4).unwrap();
+        assert!(!s2.exists());
+    }
+
+    /// A status file that counts bytes the (shorter) file no longer has is
+    /// not trusted; the file is cut back to what it really holds.
+    #[test]
+    fn a_status_file_ahead_of_its_data_is_not_trusted() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.bin");
+        std::fs::write(&p, vec![1u8; 50]).unwrap();
+        std::fs::write(status_path(&p), "size=100\n0.pos=90\n0.limit=100\n").unwrap();
+        prepare(&p, false, &[(PathBuf::new(), 100)], 4).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(status_path(&p)).unwrap(),
+            "size=50\n0.pos=50\n0.limit=50\n"
+        );
+    }
+
+    /// From the gap thread's review: a folder file lftp continues with a
+    /// plain get (one connection, or under 128 KiB) is cut back to the part
+    /// done from the start, by its status file, which is then removed.
+    #[test]
+    fn a_plain_get_continues_only_from_the_done_part() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("Show");
+        std::fs::create_dir(&dir).unwrap();
+        let big = dir.join("big");
+        std::fs::write(&big, vec![7u8; 1_600_000]).unwrap();
+        std::fs::write(
+            status_path(&big),
+            "size=2000000\n0.pos=600000\n0.limit=1000000\n1.pos=1600000\n1.limit=2000000\n",
+        )
+        .unwrap();
+        let small = dir.join("small");
+        std::fs::write(&small, vec![7u8; 1000]).unwrap();
+        std::fs::write(status_path(&small), "size=100000\n0.pos=400\n").unwrap();
+        let whole = dir.join("whole");
+        std::fs::write(&whole, vec![7u8; 1000]).unwrap();
+        let files = [
+            (PathBuf::from("big"), 2_000_000),
+            (PathBuf::from("small"), 100_000),
+            (PathBuf::from("whole"), 1000),
+        ];
+        // With 4 connections the big file goes through pget: kept as is.
+        prepare(&dir, true, &files, 4).unwrap();
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), 1_600_000);
+        assert!(status_path(&big).exists());
+        assert_eq!(std::fs::metadata(&small).unwrap().len(), 400);
+        assert!(!status_path(&small).exists());
+        // With one, it doesn't.
+        prepare(&dir, true, &files, 1).unwrap();
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), 600_000);
+        assert!(!status_path(&big).exists());
+        assert_eq!(std::fs::metadata(&whole).unwrap().len(), 1000);
     }
 
     #[test]
@@ -491,7 +731,7 @@ mod tests {
         let p = d.path().join("big.bin");
         holey(&p);
         assert_eq!(
-            prepare(&p, false, &[(PathBuf::new(), 20 * MIB)]).unwrap(),
+            prepare(&p, false, &[(PathBuf::new(), 20 * MIB)], 4).unwrap(),
             Start::Continue
         );
         let len = std::fs::metadata(&p).unwrap().len();
@@ -503,7 +743,7 @@ mod tests {
             format!("size={len}\n0.pos={len}\n0.limit={len}\n")
         );
         // Ready now: a second look changes nothing.
-        prepare(&p, false, &[(PathBuf::new(), 20 * MIB)]).unwrap();
+        prepare(&p, false, &[(PathBuf::new(), 20 * MIB)], 4).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().len(), len);
     }
 
@@ -515,7 +755,7 @@ mod tests {
         }
         let p = d.path().join("big.bin");
         holey(&p);
-        prepare(&p, false, &[(PathBuf::new(), 16 * MIB)]).unwrap();
+        prepare(&p, false, &[(PathBuf::new(), 16 * MIB)], 4).unwrap();
         assert!(std::fs::metadata(&p).unwrap().len() <= 300_000);
         assert!(status_path(&p).exists());
     }
@@ -530,12 +770,12 @@ mod tests {
             "size=16777216\n0.pos=0\n0.limit=16777216\n",
         )
         .unwrap();
-        prepare(&p, false, &[(PathBuf::new(), 16 * MIB)]).unwrap();
+        prepare(&p, false, &[(PathBuf::new(), 16 * MIB)], 4).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().len(), 16 * MIB);
 
         let done = d.path().join("done");
         std::fs::write(&done, vec![3u8; 200_000]).unwrap();
-        prepare(&done, false, &[(PathBuf::new(), 200_000)]).unwrap();
+        prepare(&done, false, &[(PathBuf::new(), 200_000)], 4).unwrap();
         assert_eq!(std::fs::metadata(&done).unwrap().len(), 200_000);
         assert!(!status_path(&done).exists());
     }
@@ -545,7 +785,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("new.bin");
         assert_eq!(
-            prepare(&p, false, &[(PathBuf::new(), MIB)]).unwrap(),
+            prepare(&p, false, &[(PathBuf::new(), MIB)], 4).unwrap(),
             Start::Fresh
         );
         assert!(!status_path(&p).exists());
@@ -556,7 +796,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("seq.bin");
         std::fs::write(&p, vec![5u8; 700_000]).unwrap();
-        prepare(&p, false, &[(PathBuf::new(), 10 * MIB)]).unwrap();
+        prepare(&p, false, &[(PathBuf::new(), 10 * MIB)], 4).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().len(), 700_000);
         assert_eq!(
             std::fs::read_to_string(status_path(&p)).unwrap(),
@@ -578,7 +818,7 @@ mod tests {
             (PathBuf::from("done.nfo"), 8),
             (PathBuf::from("not-yet.mkv"), MIB),
         ];
-        prepare(&dir, true, &files).unwrap();
+        prepare(&dir, true, &files, 4).unwrap();
         assert!(std::fs::metadata(dir.join("Sub/e01.mkv")).unwrap().len() <= 300_000);
         assert!(status_path(&dir.join("Sub/e01.mkv")).exists());
         let temp = with_suffix(&dir.join("e02.mkv"), LFTP_TEMP_SUFFIX);

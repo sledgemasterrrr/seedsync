@@ -349,6 +349,9 @@ async fn resume_never_mixes_two_different_files() {
         f.assert_matches("odd.bin");
         assert!(!status.exists() && !record.exists(), "{case}");
         assert_eq!(mtime(&local), remote_t, "{case}");
+        // Finished: SeedSync ends its claim, then the next case starts
+        // from a new half file.
+        seedsync_transfer::partial::release(&f.downloads(), "odd.bin").unwrap();
         std::fs::remove_file(&local).unwrap();
     }
 }

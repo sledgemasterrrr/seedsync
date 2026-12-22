@@ -662,3 +662,68 @@ async fn unreadable_remote_file_is_a_permission_error() {
     assert_eq!(err.kind, K::RemotePermission, "{err}");
     assert!(err.kind.is_retryable());
 }
+
+/// A folder resumed with one connection per file: lftp's mirror then
+/// fetches each file with a plain `get -c`, which ignores the status file
+/// an earlier run with more connections left and carries on at the file's
+/// end, over the gaps (seen with lftp 4.9.3, exit 0). The file is cut back
+/// to the part done from the start first, so it comes out exact, with and
+/// without temporary names, and no status file is left behind.
+#[tokio::test]
+async fn a_folder_resumed_with_one_connection_has_no_gaps() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let engine = LftpEngine::new(f.config(&s));
+    let mut job = f.job("Show S01", true);
+    job.files = vec![
+        (PathBuf::from("e01.mkv"), 300_000),
+        (PathBuf::from("Sub/e02.mkv"), 2_000_000),
+        (PathBuf::from(AWKWARD), 10),
+        (PathBuf::from("empty"), 0),
+    ];
+    // An older file on the seedbox than here: only then does mirror -c
+    // continue a file instead of fetching it whole.
+    let mut c = SshClient::new(s.target());
+    sh(
+        &mut c,
+        &format!(
+            "touch -d 2020-01-01 {}/'Show S01/Sub/e02.mkv'",
+            seedsync_remote::ssh::shell_quote(&f.remote_root)
+        ),
+    )
+    .await;
+    c.close().await;
+    engine.start(&job).await.unwrap().wait().await.unwrap();
+    let e02 = f.downloads().join("Show S01/Sub/e02.mkv");
+    let whole = std::fs::read(&e02).unwrap();
+    for temp in [false, true] {
+        // As a stopped run with 4 connections per file leaves it: the
+        // first chunk done to 600 000, the third written, the second and
+        // fourth not, and lftp's status file saying so.
+        let part = if temp {
+            std::fs::remove_file(&e02).unwrap();
+            f.downloads().join("Show S01/Sub/e02.mkv.lftp")
+        } else {
+            e02.clone()
+        };
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut out = std::fs::File::create(&part).unwrap();
+            out.write_all(&whole[..600_000]).unwrap();
+            out.seek(SeekFrom::Start(1_000_000)).unwrap();
+            out.write_all(&whole[1_000_000..1_600_000]).unwrap();
+        }
+        let status = seedsync_transfer::partial::status_path(&part);
+        std::fs::write(
+            &status,
+            "size=2000000\n0.pos=600000\n0.limit=1000000\n1.pos=1600000\n1.limit=2000000\n",
+        )
+        .unwrap();
+        let mut one = job.clone();
+        one.connections_per_file = 1;
+        one.use_temp_file = temp;
+        engine.start(&one).await.unwrap().wait().await.unwrap();
+        f.assert_matches("Show S01");
+        assert!(!status.exists(), "temp={temp}: status file left behind");
+    }
+}
