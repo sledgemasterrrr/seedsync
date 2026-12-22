@@ -47,6 +47,16 @@ sudo apt install 7zip 7zip-rar rar   # rar and 7zip-rar are in multiverse / non-
 SEEDSYNC_REQUIRE_EXTRACT_TESTS=1 cargo test -p seedsync-extract
 ```
 
+The tests for folders that ignore upper and lower case need such a folder.
+`tests/e2e/caseless-disk.sh` makes one, as a local SMB share (`samba`,
+`cifs-utils`) or an NTFS image (`ntfs-3g`); CI runs both:
+
+```sh
+export SEEDSYNC_TEST_CASELESS_DIRS="$(tests/e2e/caseless-disk.sh start smb)"
+cargo test -p seedsync-extract
+tests/e2e/caseless-disk.sh stop
+```
+
 ## Web UI
 
 The UI in `ui/` is Svelte 5 + TypeScript, built with Vite into `ui/dist`,

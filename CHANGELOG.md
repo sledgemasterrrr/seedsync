@@ -27,6 +27,9 @@ Fixes from a security and reliability review of 1.0.0.
 - **The seedbox password is never saved in a database others can read.** If
   the database file can't be made private (some network shares ignore
   permissions), saving the password fails with an explanation instead.
+- **Extracted archives can't leave links to other places.** Links in an
+  archive that point outside the extract folder are left out, for every
+  format; the rest is extracted and the log names what was left out.
 
 ### Fixed
 
@@ -76,9 +79,15 @@ Fixes from a security and reliability review of 1.0.0.
   checks the file didn't change on the seedbox while downloading.
 - **Extraction never leaves half-written or silently replaced files.**
   Archives unpack into a hidden work folder and are moved in only when
-  complete. Existing files with different contents stop the extraction with
+  complete; if that last step fails or is stopped, everything goes back to
+  how it was. Existing files with different contents stop the extraction with
   a clear message, unless the new **Replace existing files when extracting**
   setting is on.
+- **Extracting to a folder that ignores upper and lower case loses
+  nothing.** On such folders (many SMB shares), `README` and `readme` are the
+  same file. Archives holding both used to lose one without a word; now
+  nothing is extracted and the message says why. Folders that keep them
+  apart work as before.
 - **An incomplete seedbox listing no longer drops queued downloads.** If the
   listing stops early or skips unreadable folders, files missing from it
   are kept instead of being treated as deleted.
