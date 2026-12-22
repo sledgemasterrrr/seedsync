@@ -847,6 +847,21 @@ fn pack(archive: &Path, members: &[(&str, &str)]) {
     run(Path::new("/"), "python3", &args);
 }
 
+/// Reads `rel` in `dir` whatever the case of its parts, from the folder
+/// listings: the Linux SMB client remembers for a second that a spelling
+/// wasn't there, so opening it straight after an extraction can fail.
+fn read_any_case(dir: &Path, rel: &str) -> String {
+    let path = rel.split('/').fold(dir.to_path_buf(), |at, part| {
+        let found: Vec<String> = entries(&at)
+            .into_iter()
+            .filter(|n| n.eq_ignore_ascii_case(part))
+            .collect();
+        assert_eq!(found.len(), 1, "{part} in {}: {found:?}", at.display());
+        at.join(&found[0])
+    });
+    std::fs::read_to_string(path).unwrap()
+}
+
 /// Names that differ only by case: both land on a normal disk. Where case is
 /// ignored one would vanish, so nothing is extracted and the error names
 /// both, for one archive and for two that share an output folder.
@@ -909,7 +924,7 @@ async fn names_differing_only_by_case() {
         }
         let out = caseless.path().join("merged");
         extract(&e, &local, "Merge", &out).await.unwrap();
-        let read = |p: &str| std::fs::read_to_string(out.join("Merge").join(p)).unwrap();
+        let read = |p: &str| read_any_case(&out.join("Merge"), p);
         assert_eq!((read("show/a"), read("Show/b")), ("a".into(), "b".into()));
         assert_eq!(read("SAME"), "same");
         assert_eq!(entries(&out.join("Merge")).len(), 2);
