@@ -1458,6 +1458,14 @@ impl<F: BackendFactory> Supervisor<F> {
 
     fn start_transfer(&mut self, name: String, is_dir: bool, size: Option<u64>) {
         let mut job = TransferJob::from_settings(&self.settings, name.clone(), is_dir, size);
+        if is_dir
+            && let Some(dir) = self
+                .remote
+                .as_deref()
+                .and_then(|r| r.iter().find(|f| f.name == name))
+        {
+            job.files = remote_file_sizes(dir);
+        }
         let total = self.settings.lftp.num_max_total_connections;
         if total > 0 {
             let slots = self.settings.lftp.num_max_parallel_downloads.get();
@@ -2020,6 +2028,27 @@ impl<F: BackendFactory> Supervisor<F> {
         self.save_queue();
         info!("supervisor stopped");
     }
+}
+
+/// Every file inside a seedbox folder, by path relative to it, with its
+/// size, so the engine can tell partial files from finished ones.
+fn remote_file_sizes(dir: &ScannedFile) -> Vec<(std::path::PathBuf, u64)> {
+    fn walk(f: &ScannedFile, at: &std::path::Path, out: &mut Vec<(std::path::PathBuf, u64)>) {
+        for c in &f.children {
+            if !is_plain_name(&c.name) {
+                continue;
+            }
+            let p = at.join(&c.name);
+            if c.is_dir {
+                walk(c, &p, out);
+            } else {
+                out.push((p, c.size));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, std::path::Path::new(""), &mut out);
+    out
 }
 
 /// A single file or folder name: nothing that could point elsewhere.

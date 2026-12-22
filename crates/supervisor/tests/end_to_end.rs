@@ -149,9 +149,10 @@ async fn syncs_restarts_mid_download_and_protects_moved_files() {
     let Some(s) = server() else { return };
     let e = env(&s).await;
 
-    // A slow link so the restart lands mid-download.
+    // A slow link (each 64 KiB waits 30 ms) so the restart lands
+    // mid-download however fast the machine is.
     let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
-    proxy.set_latency(5);
+    proxy.set_latency(30);
     let slow = e.settings(&s, "127.0.0.1", proxy.port);
     let h = e.start(&slow);
     wait_for(&h, "downloading with bytes on disk", 60, |snap| {
@@ -164,7 +165,11 @@ async fn syncs_restarts_mid_download_and_protects_moved_files() {
     })
     .await;
     h.shutdown().await;
-    let partial = std::fs::metadata(e.local.join("big.bin")).unwrap().len();
+    // lftp reserves the whole file up front, so what is done is in its
+    // status file, not the file's length.
+    let status = std::fs::read_to_string(e.local.join("big.bin.lftp-pget-status"))
+        .expect("a stopped lftp download keeps its status file");
+    let partial = seedsync_remote::local_scan::pget_status_size(&status);
     assert!(partial < BIG, "restart must land mid-download");
 
     // Restart on a direct link: the saved queue resumes and finishes.

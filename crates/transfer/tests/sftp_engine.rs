@@ -125,6 +125,7 @@ impl Fixture {
             parallel_files: 2,
             connection_limit: 0,
             use_temp_file: false,
+            files: Vec::new(),
         }
     }
 
