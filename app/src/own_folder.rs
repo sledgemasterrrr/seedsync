@@ -2,6 +2,7 @@
 //! somebody else put in its place.
 
 use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat, unlinkat};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
@@ -74,22 +75,29 @@ impl OwnFolder {
 
     /// Fails unless [`OwnFolder::path`] still leads to this folder.
     pub fn check(&self) -> Result<()> {
-        match std::fs::symlink_metadata(self.path.join(&self.marker)) {
+        self.checker()()
+    }
+
+    /// The same check as [`OwnFolder::check`], for another task.
+    pub fn checker(&self) -> impl Fn() -> Result<()> + Clone + Send + Sync + 'static {
+        let marker = self.path.join(&self.marker);
+        move || match std::fs::symlink_metadata(&marker) {
             Ok(_) => Ok(()),
-            Err(_) => Err(self.replaced()),
+            Err(_) => Err(replaced()),
         }
     }
 
-    /// Deletes the folder with everything in it. If another folder is in
-    /// its place now, that one is left alone, and so is this one.
+    /// Deletes the folder with the `known` files and folders in it. Fails
+    /// if there is anything else, which stays. If another folder is in its
+    /// place now, that one is left alone, and so is this one.
     ///
     /// A write that was under way when a download was cut off can still
     /// land, so it is tried again for a moment.
-    pub async fn delete(&self) -> Result<()> {
+    pub async fn delete(&self, known: &Known) -> Result<()> {
         let mut tries = 0;
         loop {
             let result = self.in_place().and_then(|()| {
-                self.empty()?;
+                self.empty(known)?;
                 self.remove()
             });
             tries += 1;
@@ -111,10 +119,6 @@ impl OwnFolder {
             }
         }
         self.remove()
-    }
-
-    fn replaced(&self) -> Error {
-        Error::other("it was moved or replaced during the test, so it is left alone")
     }
 
     fn mark(&self) -> Result<()> {
@@ -140,20 +144,47 @@ impl OwnFolder {
             AtFlags::SYMLINK_NOFOLLOW,
         )
         .map(drop)
-        .map_err(|_| self.replaced())
+        .map_err(|_| replaced())
     }
 
-    /// Deletes everything but the marker, through the open folder.
-    fn empty(&self) -> Result<()> {
-        for entry in std::fs::read_dir(self.inside())? {
+    /// Deletes what is `known`, through the open folder. Fails if there is
+    /// anything else but the marker.
+    fn empty(&self, known: &Known) -> Result<()> {
+        let mut others = Vec::new();
+        self.empty_sub(Path::new(""), known, &mut others)?;
+        let Some(first) = others.first() else {
+            return Ok(());
+        };
+        let more = match others.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        };
+        Err(Error::other(format!(
+            "'{}'{more} in it isn't from this test, so it is left alone",
+            first.display()
+        )))
+    }
+
+    fn empty_sub(&self, sub: &Path, known: &Known, others: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in std::fs::read_dir(self.inside().join(sub))? {
             let entry = entry?;
-            if entry.file_name() == self.marker {
-                continue;
-            }
-            if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(entry.path())?;
-            } else {
-                std::fs::remove_file(entry.path())?;
+            let rel = sub.join(entry.file_name());
+            // A download that was just stopped can still rename a file of
+            // its own while this runs.
+            let kind = match entry.file_type() {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                kind => kind?,
+            };
+            if kind.is_dir() && known.folders.contains(&rel) {
+                let before = others.len();
+                self.empty_sub(&rel, known, others)?;
+                if others.len() == before {
+                    gone(std::fs::remove_dir(entry.path()))?;
+                }
+            } else if kind.is_file() && known.files.contains(&rel) {
+                gone(std::fs::remove_file(entry.path()))?;
+            } else if rel.as_os_str() != self.marker {
+                others.push(rel);
             }
         }
         Ok(())
@@ -163,8 +194,7 @@ impl OwnFolder {
     /// by the folder's name, so this ends here if another folder has that
     /// name.
     fn remove(&self) -> Result<()> {
-        unlinkat(&self.parent, self.marker_by_name(), AtFlags::empty())
-            .map_err(|_| self.replaced())?;
+        unlinkat(&self.parent, self.marker_by_name(), AtFlags::empty()).map_err(|_| replaced())?;
         let removed = unlinkat(&self.parent, &self.name, AtFlags::REMOVEDIR);
         if removed.is_err() {
             // Still there, so it must stay recognisable.
@@ -172,6 +202,27 @@ impl OwnFolder {
         }
         Ok(removed?)
     }
+}
+
+/// Something that is no longer there needs no deleting.
+fn gone(removed: Result<()>) -> Result<()> {
+    match removed {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn replaced() -> Error {
+    Error::other("it was moved or replaced during the test, so it is left alone")
+}
+
+/// What may be deleted in an [`OwnFolder`], by path relative to it.
+#[derive(Debug, Default)]
+pub struct Known {
+    /// Files, but not links or folders with these names.
+    pub files: HashSet<PathBuf>,
+    /// Folders. They go only when nothing unknown is in them.
+    pub folders: HashSet<PathBuf>,
 }
 
 /// A file name nobody else uses. Makes no file.
@@ -195,21 +246,51 @@ mod tests {
         OwnFolder::create_random(parent, "test-").unwrap()
     }
 
+    fn known(files: &[&str], folders: &[&str]) -> Known {
+        Known {
+            files: files.iter().map(PathBuf::from).collect(),
+            folders: folders.iter().map(PathBuf::from).collect(),
+        }
+    }
+
     #[tokio::test]
-    async fn is_deleted_with_everything_in_it() {
+    async fn is_deleted_with_what_the_test_made() {
         let parent = tempfile::tempdir().unwrap();
         fs::write(parent.path().join("theirs"), b"keep").unwrap();
         let f = folder(parent.path());
         fs::create_dir_all(f.path().join("Show/Sub")).unwrap();
         fs::write(f.path().join("Show/Sub/a"), b"x").unwrap();
-        // A link is deleted, not what it leads to.
-        std::os::unix::fs::symlink(parent.path(), f.path().join("link")).unwrap();
         assert!(f.path().join(&f.marker).is_file());
         assert!(fs::symlink_metadata(f.inside()).unwrap().is_dir());
         f.check().unwrap();
-        f.delete().await.unwrap();
+        f.delete(&known(&["Show/Sub/a", "b"], &["Show", "Show/Sub"]))
+            .await
+            .unwrap();
         assert!(!f.path().exists());
         assert_eq!(fs::read(parent.path().join("theirs")).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn anything_else_in_it_stays() {
+        let parent = tempfile::tempdir().unwrap();
+        let f = folder(parent.path());
+        let at = |p: &str| f.path().join(p);
+        fs::create_dir_all(at("Show/Sub")).unwrap();
+        fs::create_dir_all(at("Mine")).unwrap();
+        fs::write(at("Show/a"), b"x").unwrap();
+        fs::write(at("Show/theirs"), b"keep").unwrap();
+        fs::write(at("Mine/a"), b"keep").unwrap();
+        // The right name, but not a file the test made.
+        std::os::unix::fs::symlink(at("Mine/a"), at("copy")).unwrap();
+        fs::create_dir(at("copy2")).unwrap();
+        let known = known(&["Show/a", "copy", "copy2"], &["Show", "Show/Sub"]);
+        let e = f.delete(&known).await.unwrap_err().to_string();
+        assert!(e.contains("and 3 more"), "{e}");
+        assert!(!at("Show/a").exists() && !at("Show/Sub").exists());
+        assert_eq!(fs::read(at("Show/theirs")).unwrap(), b"keep");
+        assert_eq!(fs::read(at("Mine/a")).unwrap(), b"keep");
+        assert!(at("copy").is_symlink() && at("copy2").is_dir());
+        f.check().unwrap();
     }
 
     #[tokio::test]
@@ -226,7 +307,7 @@ mod tests {
                 fs::write(f.path().join(name), b"keep").unwrap();
             }
             assert!(f.check().is_err());
-            assert!(f.delete().await.is_err());
+            assert!(f.delete(&known(&["copy"], &[])).await.is_err());
             assert!(f.delete_if_empty().is_err());
             assert!(f.path().is_dir(), "empty or not, it stays");
             if let Some(name) = theirs {
@@ -244,7 +325,7 @@ mod tests {
         fs::rename(f.path(), parent.path().join("moved")).unwrap();
         std::os::unix::fs::symlink(theirs.path(), f.path()).unwrap();
         assert!(f.check().is_err());
-        assert!(f.delete().await.is_err());
+        assert!(f.delete(&known(&["copy"], &[])).await.is_err());
         assert!(theirs.path().is_dir());
         assert!(f.path().is_symlink());
     }
@@ -261,7 +342,7 @@ mod tests {
         fs::create_dir_all(f.path()).unwrap();
         assert!(f.check().is_err());
         // Ours is still in the parent it was made in.
-        f.delete().await.unwrap();
+        f.delete(&known(&["copy"], &[])).await.unwrap();
         assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
         assert!(f.path().is_dir());
     }

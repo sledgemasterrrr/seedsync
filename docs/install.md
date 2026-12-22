@@ -181,4 +181,7 @@ the values yourself with lists, such as `--parallel 1,2,4 --connections 4,8,16`.
   than 50 GB is refused unless you raise `--max-gb`.
 - The test only writes to a new folder of its own inside `--dir`, and deletes
   only that.
+- Don't move or rename the test's folder while it runs. The test checks for that
+  4 times a second and stops, but a running download could still write to the
+  old path in between.
 - Pause other downloads while it runs. Ctrl+C stops it and deletes its files.

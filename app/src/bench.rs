@@ -5,9 +5,11 @@
 //! It uses the saved settings and the seedbox key SeedSync already pinned,
 //! so it works next to a running SeedSync (for example with `docker exec`).
 
-use crate::own_folder::OwnFolder;
+use crate::own_folder::{Known, OwnFolder};
 use crate::probe::{cpu_time, open_connections};
 use seedsync_core::{ScannedFile, Settings, TransferEngine};
+use seedsync_remote::local_scan::LFTP_TEMP_SUFFIX;
+use seedsync_remote::remote_scan::LFTP_STATUS_SUFFIX;
 use seedsync_remote::ssh::shell_quote;
 use seedsync_store::Store;
 use seedsync_supervisor::{
@@ -645,6 +647,7 @@ async fn timed_runs(
     }
     // The first copy of each item is what every later copy must match.
     let mut reference: BTreeMap<String, Sums> = BTreeMap::new();
+    let known = made_by_test(&bench.items);
     let mut count = 0u32;
     let mut results = Results::default();
     for run in 1..=runs {
@@ -700,7 +703,7 @@ async fn timed_runs(
             // Whatever happened, the copies go. Copies that pile up would
             // fill the disk, so failing to delete them ends the test.
             let deleted = dir
-                .delete()
+                .delete(&known)
                 .await
                 .map_err(|e| format!("could not delete {}: {e}", dir.path().display()));
             match (checked, deleted) {
@@ -744,10 +747,15 @@ async fn one_run(
     // Anything still waiting to be written would share the disk with this
     // run.
     let flush = dir.inside();
-    let _ = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         rustix::fs::syncfs(std::fs::File::open(flush)?).map_err(std::io::Error::from)
     })
-    .await;
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    .map_err(|e| TransferError {
+        kind: TransferErrorKind::LocalPermission,
+        message: format!("could not write waiting data to disk before the run: {e}"),
+    })?;
 
     let port = settings.lftp.remote_port.get();
     let mut peak = 0;
@@ -760,7 +768,24 @@ async fn one_run(
         let mut stop = bench.stop.clone();
         let mut in_place = dir.check();
         halt.send_replace(in_place.is_err());
-        let downloads = download_all(&engine, &jobs, combo.parallel as usize, halted);
+        // Asked right before every download starts.
+        let may_start = {
+            let (check, halted, stop) = (dir.checker(), halted.clone(), stop.clone());
+            let folder = dir.path().display().to_string();
+            move || {
+                if *halted.borrow() || *stop.borrow() {
+                    return Err(TransferError {
+                        kind: TransferErrorKind::Stopped,
+                        message: STOPPED.into(),
+                    });
+                }
+                check().map_err(|e| TransferError {
+                    kind: TransferErrorKind::LocalPermission,
+                    message: format!("{folder}: {e}"),
+                })
+            }
+        };
+        let downloads = download_all(&engine, &jobs, combo.parallel as usize, halted, may_start);
         tokio::pin!(downloads);
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -807,6 +832,43 @@ async fn one_run(
         peak,
     };
     Ok((sample, cpu_time().saturating_sub(cpu_before)))
+}
+
+/// Every file and folder a run makes: the copies, and the names both
+/// engines use while they work. A name missing here is not deleted, and the
+/// test says so.
+fn made_by_test(items: &[ScannedFile]) -> Known {
+    fn add(items: &[ScannedFile], parent: &Path, known: &mut Known) {
+        for item in items {
+            if item.is_dir {
+                let path = parent.join(&item.name);
+                add(&item.children, &path, known);
+                known.folders.insert(path);
+                continue;
+            }
+            for name in [
+                item.name.clone(),
+                format!("{}{LFTP_TEMP_SUFFIX}", item.name),
+            ] {
+                let status = format!("{name}{LFTP_STATUS_SUFFIX}");
+                // The native engine's note of which seedbox file this is.
+                let source = format!(".seedsync-source-{status}");
+                // Both are written under another name first.
+                for made in [
+                    format!(".seedsync-tmp-{status}"),
+                    format!("{source}.tmp"),
+                    status,
+                    source,
+                ] {
+                    known.files.insert(parent.join(made));
+                }
+                known.files.insert(parent.join(name));
+            }
+        }
+    }
+    let mut known = Known::default();
+    add(items, Path::new(""), &mut known);
+    known
 }
 
 /// Waits until every file under `path` is on the disk. Gives how many files
@@ -950,12 +1012,14 @@ async fn check_with_seedbox(
 
 /// Downloads every job, `at_once` at a time, like the queue does. When one
 /// fails, or `stop` turns true, the others are stopped. Returns only when
-/// every download has ended.
+/// every download has ended. `may_start` is asked right before each one
+/// starts; if it says no, that is a failure like any other.
 async fn download_all(
     engine: &AnyEngine,
     jobs: &[TransferJob],
     at_once: usize,
     mut stop: watch::Receiver<bool>,
+    may_start: impl Fn() -> Result<(), TransferError> + Clone + Send + 'static,
 ) -> Result<(), TransferError> {
     let (halt_tx, halt) = watch::channel(false);
     let mut pending = jobs.iter().cloned();
@@ -964,8 +1028,17 @@ async fn download_all(
     loop {
         while result.is_ok() && running.len() < at_once.max(1) {
             let Some(job) = pending.next() else { break };
-            let (engine, halt) = (engine.clone(), halt.clone());
-            running.spawn(async move { download(&engine, &job, halt).await });
+            let (engine, halt, may_start) = (engine.clone(), halt.clone(), may_start.clone());
+            running.spawn(async move {
+                if *halt.borrow() {
+                    return Err(TransferError {
+                        kind: TransferErrorKind::Stopped,
+                        message: STOPPED.into(),
+                    });
+                }
+                may_start()?;
+                download(&engine, &job, halt).await
+            });
         }
         let halted = *halt_tx.borrow();
         let ended = tokio::select! {
@@ -1310,6 +1383,56 @@ mod tests {
         assert!(make_dir(Path::new("/")).unwrap().is_none());
         made.delete_if_empty().unwrap();
         assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn no_download_starts_after_a_failed_check() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let bench = bench(64);
+        let combo = Combo {
+            connections: None,
+            parallel: 1,
+            which: Which::Lftp,
+        };
+        let engine = bench.factory.build(&bench.settings, &bench.pinned).engine;
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = asked.clone();
+        let (_stop, stopped) = watch::channel(false);
+        let jobs = [bench.jobs(combo), bench.jobs(combo)].concat();
+        let ended = download_all(&engine, &jobs, 1, stopped, move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Err(TransferError {
+                kind: TransferErrorKind::LocalPermission,
+                message: "moved".into(),
+            })
+        })
+        .await;
+        // The engine would have failed in another way had it been started.
+        assert_eq!(ended.unwrap_err().message, "moved");
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn the_names_a_run_makes_are_known() {
+        let known = made_by_test(&[ScannedFile::dir(
+            "Show",
+            None,
+            vec![ScannedFile::file("a.mkv", 1, None)],
+        )]);
+        for name in [
+            "Show/a.mkv",
+            "Show/a.mkv.lftp",
+            "Show/a.mkv.lftp-pget-status",
+            "Show/a.mkv.lftp.lftp-pget-status",
+            "Show/.seedsync-source-a.mkv.lftp.lftp-pget-status",
+            "Show/.seedsync-source-a.mkv.lftp-pget-status.tmp",
+            "Show/.seedsync-tmp-a.mkv.lftp-pget-status",
+        ] {
+            assert!(known.files.contains(Path::new(name)), "{name}");
+        }
+        assert!(!known.files.contains(Path::new("a.mkv")));
+        assert_eq!(known.folders.len(), 1);
     }
 
     #[test]
