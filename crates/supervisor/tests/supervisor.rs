@@ -64,6 +64,8 @@ struct World {
     max_unpacking: usize,
     deleted_remote: Vec<String>,
     engines_used: Vec<TransferEngine>,
+    /// Each start, and whether it was told to use a temporary name.
+    temp_names: Vec<(String, bool)>,
     /// The host key the fake seedbox shows (`SHA256:fake` when unset).
     host_key: Option<String>,
     /// Its public key line, if any.
@@ -214,6 +216,7 @@ impl Engine for FakeEngine {
     async fn start(&self, job: &TransferJob) -> Result<FakeTransfer, TransferError> {
         let plan = self.0.with(|w| {
             w.started.push(job.name.clone());
+            w.temp_names.push((job.name.clone(), job.use_temp_file));
             w.engines_used.push(self.1);
             w.running_now += 1;
             w.max_running = w.max_running.max(w.running_now);
@@ -981,6 +984,40 @@ async fn temporary_name_is_recognised_until_the_download_that_uses_it_ends() {
     let snap = h.snapshot();
     assert!(snap.files.iter().all(|f| f.name != "a.lftp"), "{snap:#?}");
     h.shutdown().await;
+}
+
+/// A download that is stopped and started again keeps the names of the
+/// partial files it left behind, whatever the setting says by then.
+#[tokio::test]
+async fn a_retry_goes_on_with_the_names_of_the_partial_file() {
+    for temp in [true, false] {
+        let env = Env::new();
+        let h = env.start();
+        let mut s = settings(&env.local);
+        s.lftp.use_temp_file = !temp;
+        h.update_settings(s).await.unwrap();
+        let partial = if temp { "a.lftp" } else { "a.lftp-pget-status" };
+        std::fs::write(env.local.join(partial), "size=50\n").unwrap();
+        env.fake.plan("a", &[Plan::Hang]);
+        env.fake.plan("new", &[Plan::Hang]);
+        env.fake.set_remote(vec![file("a", 50), file("new", 50)]);
+        wait_for(&h, "both running", |s| {
+            s.queue.iter().filter(|q| q.running).count() == 2
+        })
+        .await;
+        let named = |name: &str| {
+            let names = env.fake.with(|w| w.temp_names.clone());
+            names.iter().find(|(n, _)| n == name).map(|(_, t)| *t)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while named("a").is_none() || named("new").is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(named("a"), Some(temp));
+        assert_eq!(named("new"), Some(!temp), "nothing to go on with");
+        h.shutdown().await;
+    }
 }
 
 /// Saving settings retries waiting downloads at once, and a new download

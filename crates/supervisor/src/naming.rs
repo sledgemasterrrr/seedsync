@@ -40,10 +40,9 @@ fn in_folder(dir: &Path) -> Option<bool> {
             None
         } else if name.ends_with(LFTP_TEMP_SUFFIX) {
             Some(true)
-        } else if let Some(file) = name.strip_suffix(LFTP_STATUS_SUFFIX) {
-            Some(file.ends_with(LFTP_TEMP_SUFFIX))
         } else {
-            None
+            name.strip_suffix(LFTP_STATUS_SUFFIX)
+                .map(|file| file.ends_with(LFTP_TEMP_SUFFIX))
         };
         if this == Some(true) {
             return this;

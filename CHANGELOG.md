@@ -52,9 +52,11 @@ Fixes from a security and reliability review of 1.0.0.
   file instead of starting over and leaving it behind.
 - **Saving settings retries waiting downloads right away**, and a new
   download folder clears warnings about the old one.
-- **Logs keep updating after SeedSync restarts**, after 1500 lines and when the
-  window changes size, and
-  Copy works when SeedSync is opened over plain http.
+- **Logs keep updating after SeedSync restarts**, after 1500 lines and
+  when the window changes size, and Copy works when SeedSync is opened over
+  plain http.
+- **Stop works right after a download starts.** For a moment it was refused
+  because the page still had the old state.
 - **Any auto-queue pattern can be removed**, also `.` and `..`.
 - The Files page no longer calls the folders empty when the seedbox can't be
   reached, and the Login settings say so when `SEEDSYNC_WEB_PASSWORD` sets

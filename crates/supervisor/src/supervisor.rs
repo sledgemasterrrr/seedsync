@@ -559,9 +559,15 @@ impl<F: BackendFactory> Supervisor<F> {
                 _ = tick.tick() => self.on_tick(),
             }
             if self.dirty {
+                let before = (self.queue.len(), self.running.len());
                 self.rebuild();
                 self.schedule();
                 self.schedule_extract();
+                if (self.queue.len(), self.running.len()) != before {
+                    // Show what was just queued or started as such, or the
+                    // page would refuse to stop it until the next event.
+                    self.rebuild();
+                }
                 self.publish();
                 self.dirty = false;
             }
