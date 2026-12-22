@@ -92,11 +92,12 @@ are, and half-finished downloads carry on.
   same file. Archives holding both used to lose one without a word; now
   nothing is extracted and the message says why. Folders that keep them
   apart work as before.
-- **Files set aside are never lost.** After a crash, or an undo that couldn't
-  finish, a hidden folder named `.seedsync-extract-backup-...` can stay in
-  the extract folder. It holds the files that were set aside, and
-  `original-names.txt` in it says where each one belongs. While it has files
-  in it, SeedSync won't delete or replace the folder it is in.
+- **Files set aside during an extraction are kept.** After a crash, or an
+  undo that couldn't finish, a hidden folder named
+  `.seedsync-extract-backup-...` can stay in the extract folder. It holds
+  the files that were set aside, and `original-names.txt` in it says where
+  each one belongs. While it has files in it, SeedSync won't delete or
+  replace the folder it is in.
 - **Good to know:** on SMB, NFS and Unraid user shares, undoing a failed
   extraction can remove a change someone made to a just-extracted file, if
   its size and modification time stayed the same.
