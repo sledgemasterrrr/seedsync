@@ -6,6 +6,7 @@ mod bench;
 mod health;
 mod owner;
 mod password;
+mod probe;
 mod run;
 
 use seedsync_core::Settings;

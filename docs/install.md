@@ -160,4 +160,22 @@ docker exec -u seedsync seedsync seedsync benchmark "Some.Big.File.mkv" --runs 3
 
 It downloads that item with both, checks the copies are identical, deletes
 them, and prints the speeds. Your download folder and history are not
-touched. `--dir` needs room for two copies.
+touched. `--dir` needs room for one copy.
+
+To find the best settings for several downloads at once, give several names
+and lists of values. Every combination is timed:
+
+```sh
+docker exec -it -u seedsync seedsync seedsync benchmark "One.mkv" "Two.mkv" "Three.mkv" "Four.mkv" \
+  --parallel 1,2,4 --connections 4,8,16 --limit 32 --runs 3 --dir /downloads/.bench
+```
+
+- `--parallel` is **Downloads at the same time** and `--connections` is
+  **Connections per single file** (and per file inside a folder).
+- `--limit` is **Connection limit**, shared by the downloads running at once.
+  Raise it in steps: many seedboxes refuse, or ban for a while, too many
+  connections.
+- The traffic is printed before anything is downloaded. More than 100 GB is
+  refused unless you raise `--max-gb`. The command above with four files of
+  about 500 MB each comes to about 96 GB.
+- Pause other downloads while it runs. Ctrl+C stops it and deletes its files.

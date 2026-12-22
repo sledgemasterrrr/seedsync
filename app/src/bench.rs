@@ -5,48 +5,68 @@
 //! It uses the saved settings and the seedbox key SeedSync already pinned,
 //! so it works next to a running SeedSync (for example with `docker exec`).
 
+use crate::probe::{cpu_time, open_connections};
 use seedsync_core::{ScannedFile, Settings, TransferEngine};
 use seedsync_store::Store;
 use seedsync_supervisor::{
     BackendFactory, HOST_KEY, HOST_PUBLIC_KEY, LftpBackend, PinnedHostKey, RemoteLister,
 };
-use seedsync_transfer::{AnyEngine, Engine, Transfer, TransferJob};
+use seedsync_transfer::{
+    AnyEngine, Engine, Transfer, TransferError, TransferErrorKind, TransferJob,
+};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub const HELP: &str = "\
 Usage:
-  seedsync benchmark <NAME>... [--runs <N>] [--dir <DIR>]
-                     [--connections <LIST>] [--parallel <LIST>]
-                     [--engines <LIST>] [--config-dir <DIR>]
+  seedsync benchmark <NAME>... [--runs <N>] [--parallel <LIST>]
+                     [--connections <LIST>] [--limit <N>]
+                     [--engines <LIST>] [--max-gb <N>] [--dir <DIR>]
+                     [--config-dir <DIR>]
 
-Downloads each <NAME> (a file or folder in the seedbox folder from Settings)
-with lftp and with SeedSync's own downloader and prints, for every run, the
-time, the speed, the CPU time used and the most SSH connections that were
-open, then the median of each combination. Every copy is checked to be
-identical to the first one and then deleted.
+Downloads every <NAME> (a file or folder in the seedbox folder from Settings)
+as a queue, with lftp and with SeedSync's own downloader, once per run for
+each combination of settings. It prints the time, the total speed, the CPU
+time and the most SSH connections open for every run, then the median of each
+combination and the fastest one. Every copy is checked to be identical to the
+first one and then deleted.
+
+Two speeds are shown. \"On disk\" counts until every file is really written to
+the disk and is the one to compare: lftp ends while part of a file is still in
+memory, SeedSync's own downloader does not. \"Transfer\" stops when the engine
+says it is done. Each run starts after the disk has caught up.
 
   --runs <N>            runs of each combination (default 3)
-  --connections <LIST>  connections per file to try, e.g. 4,8,16,32
-                        (default: the saved setting); used both for single
-                        files and for files inside folders
-  --parallel <LIST>     how many of the names download at once, e.g. 1,2,4
-                        (default 1); each level needs that many names
+  --parallel <LIST>     how many of the names download at the same time, e.g.
+                        1,2,4 (default 1); needs at least that many names
+  --connections <LIST>  connections per file to try, e.g. 4,8,16 (default:
+                        the saved settings). It is used for single files and
+                        for files inside folders
+  --limit <N>           total connections allowed, shared by the downloads
+                        running at once (default: the saved connection
+                        limit, or 32 if there is none). Seedboxes often
+                        refuse or ban too many connections, so raise it in
+                        steps
   --engines <LIST>      lftp, native or lftp,native (default both)
+  --max-gb <N>          refuse to start if the whole test would download
+                        more than this many GB (default 100)
   --dir <DIR>           where the copies go while the test runs (default:
                         the system temp folder); it needs room for one copy
                         of all the names
 
-The saved total connection limit is shared by the downloads running at once,
-as SeedSync does. The first run can be slower while the seedbox reads from
-its own disk, which the median smooths out. Your download folder and
+Stop other downloads first, or they share the speed. The first run can be
+slower while the seedbox reads from its own disk, which the median smooths
+out. Ctrl+C stops the test and deletes its files. Your download folder and
 SeedSync's history are not touched.";
+
+/// The total connection limit when the settings have none.
+const SAFE_LIMIT: u32 = 32;
+/// Room left free on the disk on top of the copies.
+const SPARE_BYTES: u64 = 1_000_000_000;
 
 #[derive(Debug)]
 struct Options {
@@ -57,17 +77,25 @@ struct Options {
     connections: Vec<u32>,
     parallel: Vec<u32>,
     engines: Vec<Which>,
+    limit: Option<u32>,
+    max_gb: u32,
+}
+
+/// A number from 1 to `max`.
+fn number(arg: &str, value: &str, max: u32) -> Result<u32, String> {
+    value
+        .trim()
+        .parse()
+        .ok()
+        .filter(|n| (1..=max).contains(n))
+        .ok_or_else(|| format!("{arg}: '{value}' must be a number from 1 to {max}"))
 }
 
 /// A comma-separated list of numbers from 1 to `max`, without repeats.
 fn numbers(arg: &str, value: &str, max: u32) -> Result<Vec<u32>, String> {
     let mut out = Vec::new();
     for part in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let n: u32 = part
-            .parse()
-            .ok()
-            .filter(|n| (1..=max).contains(n))
-            .ok_or_else(|| format!("{arg}: '{part}' must be a number from 1 to {max}"))?;
+        let n = number(arg, part, max)?;
         if !out.contains(&n) {
             out.push(n);
         }
@@ -86,6 +114,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut connections = Vec::new();
     let mut parallel = vec![1];
     let mut engines = vec![Which::Lftp, Which::Native];
+    let mut limit = None;
+    let mut max_gb = 100;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -101,6 +131,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--config-dir" => config_dir = Some(value()?.into()),
             "--connections" => connections = numbers(arg, value()?, 64)?,
             "--parallel" => parallel = numbers(arg, value()?, 16)?,
+            "--limit" => limit = Some(number(arg, value()?, 256)?),
+            "--max-gb" => max_gb = number(arg, value()?, 100_000)?,
             "--engines" => {
                 engines = Vec::new();
                 for word in value()?.split(',').map(str::trim) {
@@ -143,12 +175,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
         connections,
         parallel,
         engines,
+        limit,
+        max_gb,
     })
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
     let opts = parse(args)?;
-
     let config_dir = match &opts.config_dir {
         Some(dir) => dir.clone(),
         None => crate::run::config_dir(&[])?,
@@ -204,15 +237,60 @@ impl Which {
 /// One setting combination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Combo {
-    connections: u32,
+    /// Connections per file; `None` keeps the saved settings.
+    connections: Option<u32>,
     parallel: u32,
     which: Which,
+}
+
+impl Combo {
+    fn describe(&self) -> String {
+        let connections = self
+            .connections
+            .map_or_else(|| "saved".to_owned(), |c| c.to_string());
+        format!(
+            "{:<7} {:>2} at once  {connections:>5} per file",
+            self.which.label(),
+            self.parallel
+        )
+    }
+}
+
+/// What every run has in common.
+struct Bench {
+    settings: Settings,
+    factory: LftpBackend,
+    pinned: PinnedHostKey,
+    items: Vec<ScannedFile>,
+    /// Total connections allowed.
+    limit: u32,
+    /// Where the copies go.
+    root: PathBuf,
+}
+
+/// A combination that worked, with the time of each of its runs.
+struct Sample {
+    combo: Combo,
+    /// Until the engine said it was done.
+    transfer: Duration,
+    /// Until every file was on the disk.
+    on_disk: Duration,
+    /// Most SSH connections that were open.
+    peak: usize,
+}
+
+/// Every run's outcome.
+#[derive(Default)]
+struct Results {
+    samples: Vec<Sample>,
+    /// Combinations that failed. They are not tried again.
+    failed: Vec<(Combo, String)>,
 }
 
 async fn run(
     opts: Options,
     config_dir: PathBuf,
-    settings: Settings,
+    mut settings: Settings,
     mut pinned: PinnedHostKey,
 ) -> Result<(), String> {
     let factory = LftpBackend {
@@ -229,147 +307,242 @@ async fn run(
     if pinned.public_key.is_none() {
         pinned.public_key = RemoteLister::host_public_key(&mut lister);
     }
-    drop(lister);
-    let mut items = Vec::new();
-    for name in &opts.names {
-        let Some(item) = scan.files.iter().find(|f| &f.name == name) else {
-            let mut names: Vec<_> = scan.files.iter().map(|f| f.name.as_str()).collect();
-            names.truncate(20);
-            return Err(format!(
-                "{name} is not in {} on the seedbox. Some of what is there: {}",
-                settings.lftp.remote_path,
-                names.join(", ")
-            ));
-        };
-        if item.size == 0 {
-            return Err(format!("{name} is empty, so there is nothing to time"));
-        }
-        items.push(item.clone());
-    }
+    RemoteLister::disconnect(&mut lister).await;
+    let items = find_items(&opts.names, &scan.files, &settings.lftp.remote_path)?;
 
-    let l = &settings.lftp;
-    let connections = if opts.connections.is_empty() {
-        vec![l.num_max_connections_per_root_file.get()]
-    } else {
-        opts.connections.clone()
-    };
-    let mut combos = Vec::new();
-    for &c in &connections {
-        for &p in &opts.parallel {
-            for &which in &opts.engines {
-                combos.push(Combo {
-                    connections: c,
-                    parallel: p,
-                    which,
-                });
-            }
-        }
+    let l = &mut settings.lftp;
+    let saved_limit = l.num_max_total_connections;
+    let limit = opts.limit.unwrap_or(match saved_limit {
+        0 => SAFE_LIMIT,
+        n => n,
+    });
+    if let Some(p) = opts.parallel.iter().find(|p| **p > limit) {
+        return Err(format!(
+            "{p} downloads at once don't fit in a limit of {limit} connections; raise --limit"
+        ));
     }
-    let total: u64 = items.iter().map(|i| i.size).sum();
-    let downloads = combos.len() as u64 * u64::from(opts.runs);
+    println!("{} {}", seedsync_core::APP_NAME, seedsync_core::VERSION);
+    if opts.engines.contains(&Which::Lftp) {
+        let version = seedsync_transfer::lftp_version(Path::new("lftp"))
+            .await
+            .map_err(|e| e.to_string())?;
+        println!("lftp {version}");
+    }
     println!(
-        "Saved settings: {} connections per file, {} per file in a folder, {} files of a folder at once, total limit {}",
+        "Saved settings: {} downloads at once, {} connections per single file, {} per file in a folder, {} files of a folder at once, connection limit {}",
+        l.num_max_parallel_downloads,
         l.num_max_connections_per_root_file,
         l.num_max_connections_per_dir_file,
         l.num_max_parallel_files_per_download,
-        match l.num_max_total_connections {
+        match saved_limit {
             0 => "none".to_owned(),
             n => n.to_string(),
         }
     );
     println!(
-        "Trying {} connection(s) per file, {} download(s) at once, engines {}, {} run(s) each",
-        list(&connections),
-        list(&opts.parallel),
-        opts.engines
-            .iter()
-            .map(|w| w.label())
-            .collect::<Vec<_>>()
-            .join(", "),
-        opts.runs
-    );
-    println!(
-        "Each run downloads {} item(s), {:.1} MB; {} runs in all, about {:.1} GB of traffic",
-        items.len(),
-        total as f64 / 1e6,
-        downloads,
-        (total as f64 * downloads as f64) / 1e9
+        "This test: at most {limit} connections in all, shared by the downloads running at once"
     );
 
+    let total: u64 = items.iter().map(|i| i.size).sum();
+    let bench = Bench {
+        settings,
+        factory,
+        pinned,
+        items,
+        limit,
+        root: opts
+            .dir
+            .join(format!("seedsync-benchmark-{}", std::process::id())),
+    };
+    let (combos, same) = combinations(&bench, &opts);
+    for (c, first) in &same {
+        println!(
+            "Skipped: {} comes to the same connections as {} under this limit",
+            c.describe(),
+            first.describe()
+        );
+    }
+    let passes = combos.len() as u64 * u64::from(opts.runs);
+    let traffic = total.saturating_mul(passes);
+    println!(
+        "Each run downloads {} item(s), {:.1} MB. {passes} runs, {:.1} GB of traffic in all",
+        bench.items.len(),
+        total as f64 / 1e6,
+        traffic as f64 / 1e9
+    );
+    if traffic > u64::from(opts.max_gb) * 1_000_000_000 {
+        return Err(format!(
+            "that is more than {} GB. Use smaller files, fewer --runs, --parallel or --connections values or one engine, or allow it with --max-gb",
+            opts.max_gb
+        ));
+    }
+
     let made_dir = !opts.dir.exists();
-    let root = opts
-        .dir
-        .join(format!("seedsync-benchmark-{}", std::process::id()));
-    let result = timed_runs(&opts, &settings, &factory, &pinned, &items, &combos, &root).await;
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&bench.root)
+        .map_err(|e| format!("could not create {}: {e}", bench.root.display()))?;
+    let result = tokio::select! {
+        r = timed_runs(&bench, &combos, opts.runs) => r,
+        () = interrupted() => {
+            println!("Stopping and cleaning up...");
+            Err("stopped before the test was done".to_owned())
+        }
+    };
+    clean_up(&bench.root).await;
     if made_dir {
         // Only removed when empty, so nothing else is ever deleted.
         let _ = std::fs::remove_dir(&opts.dir);
     }
-    let samples = result?;
+    report(&result?, &combos, total)
+}
 
-    println!();
-    let mut best: Vec<(Which, f64, Combo)> = Vec::new();
-    for combo in &combos {
-        let mut mine: Vec<Duration> = samples
-            .iter()
-            .filter(|(c, _)| c == combo)
-            .map(|(_, d)| *d)
-            .collect();
-        mine.sort_unstable();
-        let Some(&median) = mine.get(mine.len() / 2) else {
-            continue;
-        };
-        let speed = mb_per_s(total, median);
-        println!(
-            "{:>2} connections  {:>2} at once  {:<7} median {:>8.1} s  {:>8.1} MB/s",
-            combo.connections,
-            combo.parallel,
-            combo.which.label(),
-            median.as_secs_f64(),
-            speed
-        );
-        match best.iter_mut().find(|(w, _, _)| *w == combo.which) {
-            Some(b) if speed > b.1 => *b = (combo.which, speed, *combo),
-            Some(_) => {}
-            None => best.push((combo.which, speed, *combo)),
+/// Ctrl+C, or being asked to end (`docker stop`).
+async fn interrupted() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let term = async {
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => if r.is_err() { std::future::pending().await },
+        () = term => {}
+    }
+}
+
+/// Deletes the test's own folder. A download that was just cut off can
+/// still be writing its last block, so it is tried a few times.
+async fn clean_up(root: &Path) {
+    for _ in 0..20 {
+        let _ = std::fs::remove_dir_all(root);
+        if !root.exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !root.exists() {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    println!("Could not delete {}, please delete it", root.display());
+}
+
+fn find_items(
+    names: &[String],
+    files: &[ScannedFile],
+    remote_path: &str,
+) -> Result<Vec<ScannedFile>, String> {
+    names
+        .iter()
+        .map(|name| match files.iter().find(|f| &f.name == name) {
+            Some(f) if f.size == 0 => Err(format!("{name} is empty, so there is nothing to time")),
+            Some(f) => Ok(f.clone()),
+            None => {
+                let some: Vec<_> = files.iter().take(20).map(|f| f.name.as_str()).collect();
+                Err(format!(
+                    "{name} is not in {remote_path} on the seedbox. Some of what is there: {}",
+                    some.join(", ")
+                ))
+            }
+        })
+        .collect()
+}
+
+/// Every combination to time, and those left out because the connection
+/// limit makes them the same as an earlier one (given with it).
+fn combinations(bench: &Bench, opts: &Options) -> (Vec<Combo>, Vec<(Combo, Combo)>) {
+    let connections: Vec<Option<u32>> = if opts.connections.is_empty() {
+        vec![None]
+    } else {
+        opts.connections.iter().copied().map(Some).collect()
+    };
+    /// What the limit leaves of each job: files at once and connections per
+    /// file for lftp, and the most connections one file gets.
+    type Shape = Vec<(u32, u32, u32)>;
+    let mut seen: Vec<(Combo, Shape)> = Vec::new();
+    let mut same = Vec::new();
+    for &parallel in &opts.parallel {
+        for &connections in &connections {
+            for &which in &opts.engines {
+                let combo = Combo {
+                    connections,
+                    parallel,
+                    which,
+                };
+                let shape: Shape = bench
+                    .jobs(combo)
+                    .iter()
+                    .map(|j| {
+                        let (files, per_file) = j.connection_split();
+                        (
+                            files,
+                            per_file,
+                            j.connections_per_file.min(j.connection_limit),
+                        )
+                    })
+                    .collect();
+                match seen
+                    .iter()
+                    .find(|(c, s)| c.which == which && c.parallel == parallel && *s == shape)
+                {
+                    Some((first, _)) => same.push((combo, *first)),
+                    None => seen.push((combo, shape)),
+                }
+            }
         }
     }
-    println!();
-    for (which, speed, c) in &best {
-        println!(
-            "Best for {}: {speed:.1} MB/s with {} connections per file, {} at once",
-            which.label(),
-            c.connections,
-            c.parallel
-        );
+    (seen.into_iter().map(|(c, _)| c).collect(), same)
+}
+
+impl Bench {
+    /// The saved settings, changed to this combination.
+    fn settings_for(&self, combo: Combo) -> Settings {
+        let mut s = self.settings.clone();
+        s.lftp.transfer_engine = match combo.which {
+            Which::Lftp => TransferEngine::Lftp,
+            Which::Native => TransferEngine::Native,
+        };
+        if let Some(n) = combo.connections.and_then(NonZeroU32::new) {
+            s.lftp.num_max_connections_per_root_file = n;
+            s.lftp.num_max_connections_per_dir_file = n;
+        }
+        s
     }
-    println!("Every download matched the first copy byte for byte.");
-    Ok(())
+
+    /// One job per item, set up as SeedSync's queue does.
+    fn jobs(&self, combo: Combo) -> Vec<TransferJob> {
+        let s = self.settings_for(combo);
+        self.items
+            .iter()
+            .map(|item| {
+                let mut job =
+                    TransferJob::from_settings(&s, &item.name, item.is_dir, Some(item.size));
+                // The queue shares the total limit between its download
+                // slots.
+                job.connection_limit = (self.limit / combo.parallel).max(1);
+                job
+            })
+            .collect()
+    }
 }
 
-fn list(values: &[u32]) -> String {
-    values
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-async fn timed_runs(
-    opts: &Options,
-    settings: &Settings,
-    factory: &LftpBackend,
-    pinned: &PinnedHostKey,
-    items: &[ScannedFile],
-    combos: &[Combo],
-    root: &Path,
-) -> Result<Vec<(Combo, Duration)>, String> {
-    let total: u64 = items.iter().map(|i| i.size).sum();
+async fn timed_runs(bench: &Bench, combos: &[Combo], runs: u32) -> Result<Results, String> {
+    let total: u64 = bench.items.iter().map(|i| i.size).sum();
+    if let Ok(free) = seedsync_transfer::progress::free_bytes(&bench.root)
+        && free < total.saturating_add(SPARE_BYTES)
+    {
+        return Err(format!(
+            "not enough room in {}: {:.1} GB free, needs {:.1} GB. Pick another --dir or smaller files",
+            bench.root.display(),
+            free as f64 / 1e9,
+            total.saturating_add(SPARE_BYTES) as f64 / 1e9
+        ));
+    }
     // The first copy of each item is what every later copy must match.
     let mut reference: BTreeMap<String, BTreeMap<PathBuf, [u8; 32]>> = BTreeMap::new();
-    let mut samples = Vec::new();
-    for run in 1..=opts.runs {
+    let mut results = Results::default();
+    for run in 1..=runs {
         // Swap the order each run so no setting always gets the seedbox's
         // warm cache.
         let mut order = combos.to_vec();
@@ -377,241 +550,220 @@ async fn timed_runs(
             order.reverse();
         }
         for combo in order {
-            let (engine, jobs) = setup(settings, factory, pinned, items, combo);
-            let dir = root.join(format!(
-                "{}-{}-{}-{run}",
-                combo.which.label(),
-                combo.connections,
-                combo.parallel
-            ));
+            if results.failed.iter().any(|(c, _)| *c == combo) {
+                continue;
+            }
+            let dir = bench.root.join("copy");
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-            let jobs: Vec<TransferJob> = jobs
-                .into_iter()
-                .map(|mut j| {
-                    j.local_dir = dir.clone();
-                    j
-                })
-                .collect();
-
-            let port = settings.lftp.remote_port.get();
-            let peak = Arc::new(AtomicUsize::new(0));
-            let sampler = {
-                let peak = peak.clone();
-                tokio::spawn(async move {
-                    loop {
-                        peak.fetch_max(open_connections(port), Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                })
-            };
-            let cpu_before = cpu_time();
-            let start = Instant::now();
-            let result = download_all(&engine, &jobs, combo.parallel as usize).await;
-            let took = start.elapsed();
-            let cpu = cpu_time().saturating_sub(cpu_before);
-            sampler.abort();
-            result.map_err(|e| format!("{} failed: {e}", combo.which.label()))?;
-            println!(
-                "{:>2} connections  {:>2} at once  run {run}  {:<7} {:>8.1} s  {:>8.1} MB/s  cpu {:>6.1} s  up to {} SSH connections",
-                combo.connections,
-                combo.parallel,
-                combo.which.label(),
-                took.as_secs_f64(),
-                mb_per_s(total, took),
-                cpu.as_secs_f64(),
-                peak.load(Ordering::Relaxed)
-            );
-            samples.push((combo, took));
-
-            for item in items {
-                let copy = dir.join(&item.name);
-                let sums = tokio::task::spawn_blocking(move || tree_hash(&copy))
-                    .await
-                    .map_err(|e| e.to_string())??;
-                match reference.get(&item.name) {
-                    None => {
-                        reference.insert(item.name.clone(), sums);
-                    }
-                    Some(first) if *first == sums => {}
-                    Some(_) => {
-                        return Err(format!(
-                            "{} with {} connections: {} differs from the first copy. Nothing was changed in your download folder; please report this",
-                            combo.which.label(),
-                            combo.connections,
-                            item.name
-                        ));
-                    }
+            match one_run(bench, combo, &dir).await {
+                Ok((sample, cpu)) => {
+                    println!(
+                        "run {run}  {}  {:>7.1} s  {:>7.1} MB/s on disk  {:>7.1} MB/s transfer  cpu {:>6.1} s  {:>3} connections open",
+                        combo.describe(),
+                        sample.on_disk.as_secs_f64(),
+                        mb_per_s(total, sample.on_disk),
+                        mb_per_s(total, sample.transfer),
+                        cpu.as_secs_f64(),
+                        sample.peak
+                    );
+                    check_copies(bench, combo, &dir, &mut reference).await?;
+                    results.samples.push(sample);
                 }
+                // The next setting may well work, for example after the
+                // seedbox refused this many connections.
+                Err(e) if e.kind == TransferErrorKind::Temporary => {
+                    println!("run {run}  {}  failed: {e}", combo.describe());
+                    results.failed.push((combo, e.to_string()));
+                }
+                Err(e) => return Err(format!("{} failed: {e}", combo.which.label())),
             }
-            let _ = std::fs::remove_dir_all(&dir);
+            clean_up(&dir).await;
         }
     }
-    Ok(samples)
+    Ok(results)
 }
 
-/// The engine and jobs for one combination, set up as SeedSync would.
-fn setup(
-    settings: &Settings,
-    factory: &LftpBackend,
-    pinned: &PinnedHostKey,
-    items: &[ScannedFile],
+/// Downloads every item once and times it. Gives the CPU time used too.
+async fn one_run(
+    bench: &Bench,
     combo: Combo,
-) -> (AnyEngine, Vec<TransferJob>) {
-    let mut s = settings.clone();
-    s.lftp.transfer_engine = match combo.which {
-        Which::Lftp => TransferEngine::Lftp,
-        Which::Native => TransferEngine::Native,
-    };
-    let n = NonZeroU32::new(combo.connections).unwrap_or(NonZeroU32::MIN);
-    s.lftp.num_max_connections_per_root_file = n;
-    s.lftp.num_max_connections_per_dir_file = n;
-    let engine = factory.build(&s, pinned).engine;
-    let jobs = items
-        .iter()
-        .map(|item| {
-            let mut job = TransferJob::from_settings(&s, &item.name, item.is_dir, Some(item.size));
-            // As the queue does: the total limit is shared by the downloads
-            // that run at once.
-            let limit = s.lftp.num_max_total_connections;
-            if limit > 0 {
-                job.connection_limit = (limit / combo.parallel).max(1);
+    dir: &Path,
+) -> Result<(Sample, Duration), TransferError> {
+    let settings = bench.settings_for(combo);
+    let engine = bench.factory.build(&settings, &bench.pinned).engine;
+    let mut jobs = bench.jobs(combo);
+    for job in &mut jobs {
+        job.local_dir = dir.to_owned();
+    }
+
+    // Anything still waiting to be written would share the disk with this
+    // run.
+    let flush = dir.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        rustix::fs::syncfs(std::fs::File::open(flush)?).map_err(std::io::Error::from)
+    })
+    .await;
+
+    let port = settings.lftp.remote_port.get();
+    let mut peak = 0;
+    let cpu_before = cpu_time();
+    let start = Instant::now();
+    {
+        let downloads = download_all(&engine, &jobs, combo.parallel as usize);
+        tokio::pin!(downloads);
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                r = &mut downloads => break r?,
+                _ = tick.tick() => {
+                    let open = tokio::task::spawn_blocking(move || open_connections(port)).await;
+                    peak = peak.max(open.unwrap_or(0));
+                }
             }
-            job
-        })
-        .collect();
-    (engine, jobs)
+        }
+    }
+    let transfer = start.elapsed();
+    let copies = dir.to_owned();
+    tokio::task::spawn_blocking(move || flush_tree(&copies))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        .map_err(|e| TransferError {
+            kind: TransferErrorKind::LocalPermission,
+            message: format!("could not write the copies to disk: {e}"),
+        })?;
+    let sample = Sample {
+        combo,
+        transfer,
+        on_disk: start.elapsed(),
+        peak,
+    };
+    Ok((sample, cpu_time().saturating_sub(cpu_before)))
 }
 
-/// Downloads every job, `at_once` at a time, like the queue does.
+/// Waits until every file under `path` is on the disk.
+fn flush_tree(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            flush_tree(&entry?.path())?;
+        }
+        Ok(())
+    } else {
+        std::fs::File::open(path)?.sync_all()
+    }
+}
+
+/// Compares every downloaded copy with the first one of that item.
+async fn check_copies(
+    bench: &Bench,
+    combo: Combo,
+    dir: &Path,
+    reference: &mut BTreeMap<String, BTreeMap<PathBuf, [u8; 32]>>,
+) -> Result<(), String> {
+    for item in &bench.items {
+        let copy = dir.join(&item.name);
+        let sums = tokio::task::spawn_blocking(move || tree_hash(&copy))
+            .await
+            .map_err(|e| e.to_string())??;
+        if *reference
+            .entry(item.name.clone())
+            .or_insert_with(|| sums.clone())
+            != sums
+        {
+            return Err(format!(
+                "{}: {} differs from the first copy. Nothing was changed in your download folder; please report this",
+                combo.describe(),
+                item.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Downloads every job, `at_once` at a time, like the queue does. When one
+/// fails the others are stopped.
 async fn download_all(
     engine: &AnyEngine,
     jobs: &[TransferJob],
     at_once: usize,
-) -> Result<(), String> {
-    let mut pending = jobs.iter();
+) -> Result<(), TransferError> {
+    let mut pending = jobs.iter().cloned();
     let mut running = tokio::task::JoinSet::new();
-    loop {
+    let result = loop {
         while running.len() < at_once.max(1) {
             let Some(job) = pending.next() else { break };
-            let transfer = engine
-                .start(job)
-                .await
-                .map_err(|e| format!("{} could not start: {e}", job.name))?;
-            let name = job.name.clone();
-            running.spawn(async move { transfer.wait().await.map_err(|e| format!("{name}: {e}")) });
+            let engine = engine.clone();
+            running.spawn(async move { engine.start(&job).await?.wait().await });
         }
         match running.join_next().await {
-            None => return Ok(()),
+            None => break Ok(()),
             Some(Ok(Ok(()))) => {}
-            Some(Ok(Err(e))) => return Err(e),
-            Some(Err(e)) => return Err(e.to_string()),
-        }
-    }
-}
-
-/// SSH connections that this process and its helpers (lftp, ssh) have open
-/// right now to `port`: established TCP sockets from the kernel's tables
-/// whose socket belongs to one of those processes.
-fn open_connections(port: u16) -> usize {
-    let ours = our_sockets();
-    let want = format!(":{port:04X}");
-    ["/proc/net/tcp", "/proc/net/tcp6"]
-        .iter()
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .map(|table| {
-            table
-                .lines()
-                .skip(1)
-                .filter(|line| {
-                    let f: Vec<&str> = line.split_whitespace().collect();
-                    // Field 2 is the remote address, 3 the state (01 is
-                    // established) and 9 the socket's inode.
-                    f.get(2).is_some_and(|r| r.ends_with(&want))
-                        && f.get(3) == Some(&"01")
-                        && f.get(9)
-                            .and_then(|i| i.parse::<u64>().ok())
-                            .is_some_and(|i| ours.contains(&i))
-                })
-                .count()
-        })
-        .sum()
-}
-
-/// Socket inodes held by this process and everything it started.
-fn our_sockets() -> std::collections::HashSet<u64> {
-    let me = std::process::id();
-    let mut parent: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    if let Ok(dir) = std::fs::read_dir("/proc") {
-        for entry in dir.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            // After the name: state, then the parent's pid.
-            if let Some(ppid) = stat
-                .rsplit_once(')')
-                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
-                .and_then(|p| p.parse().ok())
-            {
-                parent.insert(pid, ppid);
+            Some(Ok(Err(e))) => break Err(e),
+            Some(Err(e)) => {
+                break Err(TransferError {
+                    kind: TransferErrorKind::Temporary,
+                    message: format!("a download task ended unexpectedly: {e}"),
+                });
             }
         }
-    }
-    let ours = |mut pid: u32| {
-        for _ in 0..64 {
-            if pid == me {
-                return true;
-            }
-            match parent.get(&pid) {
-                Some(&p) if p != 0 => pid = p,
-                _ => return false,
-            }
-        }
-        false
     };
-    let mut sockets = std::collections::HashSet::new();
-    for &pid in parent.keys().filter(|p| ours(**p)) {
-        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+    running.shutdown().await;
+    result
+}
+
+/// The middle value, or the mean of the middle two.
+fn median(sorted: &[Duration]) -> Option<Duration> {
+    let mid = sorted.len() / 2;
+    let high = *sorted.get(mid)?;
+    if sorted.len() % 2 == 1 {
+        return Some(high);
+    }
+    let low = *sorted.get(mid.checked_sub(1)?)?;
+    Some((low + high) / 2)
+}
+
+/// Prints the median of every combination and which was fastest.
+fn report(results: &Results, combos: &[Combo], total: u64) -> Result<(), String> {
+    println!("\nMedian speed of all downloads together, until on disk (slowest to fastest run):");
+    let mut speeds: Vec<(Combo, f64)> = Vec::new();
+    for combo in combos {
+        if let Some((_, why)) = results.failed.iter().find(|(c, _)| c == combo) {
+            println!("{}  failed: {why}", combo.describe());
+            continue;
+        }
+        let mine = results.samples.iter().filter(|s| s.combo == *combo);
+        let peak = mine.clone().map(|s| s.peak).max().unwrap_or(0);
+        let mut transfers: Vec<Duration> = mine.clone().map(|s| s.transfer).collect();
+        transfers.sort_unstable();
+        let mut times: Vec<Duration> = mine.map(|s| s.on_disk).collect();
+        times.sort_unstable();
+        let (Some(mid), Some(fast), Some(slow)) = (median(&times), times.first(), times.last())
+        else {
             continue;
         };
-        for fd in fds.flatten() {
-            if let Ok(target) = std::fs::read_link(fd.path())
-                && let Some(inode) = target
-                    .to_str()
-                    .and_then(|t| t.strip_prefix("socket:["))
-                    .and_then(|t| t.strip_suffix(']'))
-                    .and_then(|t| t.parse().ok())
-            {
-                sockets.insert(inode);
-            }
-        }
+        let speed = mb_per_s(total, mid);
+        println!(
+            "{}  {speed:>7.1} MB/s  ({:.1} to {:.1})  transfer {:>7.1} MB/s  {peak:>3} connections open",
+            combo.describe(),
+            mb_per_s(total, *slow),
+            mb_per_s(total, *fast),
+            mb_per_s(total, median(&transfers).unwrap_or(mid))
+        );
+        speeds.push((*combo, speed));
     }
-    sockets
-}
-
-/// CPU time used so far by this process and its finished children (lftp,
-/// ssh), from /proc/self/stat in ticks of 1/100 s (USER_HZ on Linux).
-fn cpu_time() -> Duration {
-    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
-        return Duration::ZERO;
-    };
-    let Some((_, rest)) = stat.rsplit_once(')') else {
-        return Duration::ZERO;
-    };
-    // After the name, fields start at 3 (state); utime, stime, cutime and
-    // cstime are fields 14 to 17.
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    let ticks: u64 = (11..15)
-        .filter_map(|i| f.get(i).and_then(|v| v.parse::<u64>().ok()))
-        .sum();
-    Duration::from_millis(ticks * 10)
+    speeds.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if let Some((best, speed)) = speeds.first() {
+        println!("\nFastest: {}  {speed:.1} MB/s", best.describe());
+        for (c, s) in speeds.iter().skip(1).filter(|(_, s)| *s >= speed * 0.9) {
+            println!("Close (within 10%): {}  {s:.1} MB/s", c.describe());
+        }
+        println!("Every download matched the first copy byte for byte.");
+    }
+    match results.failed.len() {
+        0 => Ok(()),
+        n => Err(format!("{n} combination(s) failed, see above")),
+    }
 }
 
 fn mb_per_s(bytes: u64, took: Duration) -> f64 {
@@ -713,32 +865,80 @@ mod tests {
     }
 
     #[test]
-    fn cpu_time_counts_up() {
-        let before = cpu_time();
-        let mut x = 0u64;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(300) {
-            x = std::hint::black_box(x.wrapping_add(1));
-        }
-        assert!(cpu_time() > before, "{x}");
+    fn limits_are_read() {
+        let o = parse(&args(&["a", "--limit", "64", "--max-gb", "250"])).unwrap();
+        assert_eq!((o.limit, o.max_gb), (Some(64), 250));
+        let o = parse(&args(&["a"])).unwrap();
+        assert_eq!((o.limit, o.max_gb), (None, 100));
+        assert!(parse(&args(&["a", "--limit", "0"])).is_err());
+        assert!(parse(&args(&["a", "--limit", "1000"])).is_err());
     }
 
     #[test]
-    fn open_connections_sees_an_established_link() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let before = open_connections(port);
-        let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let _server = listener.accept().unwrap();
-        // Only the client side has `port` as its remote end.
-        assert_eq!(open_connections(port), before + 1);
-        // A connection from another process is not counted.
-        let mut other = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let _ = other.kill();
-        let _ = other.wait();
+    fn median_of_odd_and_even_counts() {
+        let s = |list: &[u64]| -> Vec<Duration> {
+            list.iter().map(|n| Duration::from_secs(*n)).collect()
+        };
+        assert_eq!(median(&s(&[])), None);
+        assert_eq!(median(&s(&[4])), Some(Duration::from_secs(4)));
+        assert_eq!(median(&s(&[2, 4])), Some(Duration::from_secs(3)));
+        assert_eq!(median(&s(&[1, 5, 90])), Some(Duration::from_secs(5)));
+    }
+
+    fn bench(limit: u32) -> Bench {
+        let item = |name: &str, is_dir| ScannedFile {
+            name: name.into(),
+            is_dir,
+            size: 100,
+            modified: None,
+            children: Vec::new(),
+        };
+        Bench {
+            settings: Settings::default(),
+            factory: LftpBackend {
+                known_hosts: PathBuf::from("/nowhere"),
+            },
+            pinned: PinnedHostKey::default(),
+            items: vec![item("film.mkv", false), item("Show S01", true)],
+            limit,
+            root: PathBuf::from("/nowhere"),
+        }
+    }
+
+    #[test]
+    fn the_limit_is_shared_by_downloads_at_once() {
+        let jobs = bench(32).jobs(Combo {
+            connections: Some(16),
+            parallel: 2,
+            which: Which::Lftp,
+        });
+        assert_eq!(jobs[0].connection_split(), (1, 16));
+        assert_eq!(jobs[1].connection_split(), (1, 16));
+        assert!(jobs.iter().all(|j| j.connection_limit == 16));
+    }
+
+    #[test]
+    fn combinations_the_limit_makes_equal_run_once() {
+        let opts = parse(&args(&[
+            "film.mkv",
+            "Show S01",
+            "--parallel",
+            "1,2",
+            "--connections",
+            "8,16",
+            "--engines",
+            "lftp",
+        ]))
+        .unwrap();
+        // 16 in all is 8 each for two downloads, so asking for 16 per file
+        // changes nothing there.
+        let (combos, same) = combinations(&bench(16), &opts);
+        let brief: Vec<_> = combos.iter().map(|c| (c.parallel, c.connections)).collect();
+        assert_eq!(brief, [(1, Some(8)), (1, Some(16)), (2, Some(8))]);
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].0.connections, Some(16));
+        assert_eq!(same[0].1.connections, Some(8));
+        assert_eq!(combinations(&bench(64), &opts).0.len(), 4);
     }
 
     #[test]

@@ -45,6 +45,18 @@ Fixes from a security and reliability review of 1.0.0.
 - **Changing the seedbox or folders mid-download can't mix up history.**
   Downloads, scans and extractions started under the old settings are
   stopped and their late results ignored.
+- **The connection limit now works with lftp.** lftp 4.9 ignores its own
+  limit setting, so one folder could open 64 connections with the limit at
+  32. SeedSync now starts fewer files or connections per file so the limit
+  holds.
+
+### Added
+
+- **`seedsync benchmark` tests several downloads at once.** Give it several
+  names and lists for `--parallel`, `--connections` and `--limit`, and it
+  times every combination with both engines, counting until the files are
+  really on disk. It shows the traffic first and refuses more than 100 GB
+  unless `--max-gb` allows it.
 
 ## [1.0.0] - 2026-12-21
 
