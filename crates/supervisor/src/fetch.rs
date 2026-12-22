@@ -286,12 +286,10 @@ pub(crate) fn drop_staged(local_dir: &Path, name: &str) -> io::Result<()> {
         Some(false) => std::fs::remove_file(&staged)?,
         None => {}
     }
-    for p in [partial::status_path(&staged)] {
-        match std::fs::remove_file(&p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+    match std::fs::remove_file(partial::status_path(&staged)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     finish(&fetch, name)
 }
