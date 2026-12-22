@@ -30,6 +30,15 @@ Fixes from a security and reliability review of 1.0.0.
 
 ### Fixed
 
+- **Stopped downloads no longer end up with gaps.** With lftp, a download
+  stopped within its first 10 seconds (a restart, a pause, a crash) could
+  skip parts when it resumed, leave zeros there and still show as
+  Downloaded. A file already damaged this way isn't repaired: delete it here
+  and download it again.
+- **Going down to one connection no longer damages a half-done download.**
+  With lftp, a download stopped part-way and resumed with "Connections per
+  single file" or "Connections per file inside a folder" set to 1 kept gaps
+  in its files.
 - **Number settings save again.** Changing any number on the Settings page
   (the SSH port, connection counts, scan times, the web page port) failed
   with "error 422", and so did Test connection with a new port.
@@ -76,14 +85,6 @@ Fixes from a security and reliability review of 1.0.0.
 - **Changing the seedbox or folders mid-download can't mix up history.**
   Downloads, scans and extractions started under the old settings are
   stopped and their late results ignored.
-- **lftp no longer finishes a resumed download with zeros inside it.** If
-  a download was stopped in its first seconds, before lftp had saved its
-  progress file, the next start resumed from the end of the file and
-  reported success with gaps of zeros. SeedSync now cuts such a file back
-  to the part that was really written, and a new file's progress is saved
-  every second. The same gaps came from resuming a folder with one
-  connection per file (lftp then ignores its progress file) and from a
-  progress file whose download was gone; both are handled too.
 - **Every finished download is checked against the seedbox.** Before a file
   counts as Downloaded, its SHA-256 is compared with the seedbox copy's.
   The seedbox can use `sha256sum`, `shasum`, `openssl`, `python3` or
