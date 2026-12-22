@@ -531,6 +531,9 @@ async fn a_file_where_another_archive_unpacks_is_refused_even_when_replacing() {
     }
 }
 
+/// One archive in a random layout: where it is, and its members' contents.
+type Layout = (String, Vec<(String, Vec<u8>)>);
+
 /// Everything under `dir`: path -> file contents, or None for a folder.
 fn snapshot(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
     fn walk(
@@ -581,7 +584,7 @@ async fn random_layouts_land_fully_or_change_nothing() {
         std::fs::create_dir_all(&pack).unwrap();
         let overwrite = rnd(2) == 1;
         // Archives: (place, members with contents).
-        let mut archives: Vec<(String, Vec<(String, Vec<u8>)>)> = Vec::new();
+        let mut archives: Vec<Layout> = Vec::new();
         for a in 0..2 + rnd(2) {
             let place = PLACES[rnd(3) as usize].to_owned();
             let mut members: Vec<(String, Vec<u8>)> = Vec::new();
