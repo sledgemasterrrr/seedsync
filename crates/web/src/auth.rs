@@ -101,6 +101,7 @@ struct Failures {
 struct Inner {
     hash: RwLock<String>,
     temporary: std::sync::atomic::AtomicBool,
+    from_env: bool,
     /// SHA-256 of each session token → last use.
     sessions: Mutex<HashMap<[u8; 32], Instant>>,
     failures: Mutex<HashMap<IpAddr, Failures>>,
@@ -119,9 +120,20 @@ impl Auth {
     /// Login with the password whose hash is `hash`. `temporary` marks a
     /// generated password the user should change.
     pub fn new(hash: String, temporary: bool) -> Self {
+        Self::build(hash, temporary, false)
+    }
+
+    /// A login whose password comes from `SEEDSYNC_WEB_PASSWORD`, which sets
+    /// it again on every start.
+    pub fn from_env(hash: String) -> Self {
+        Self::build(hash, false, true)
+    }
+
+    fn build(hash: String, temporary: bool, from_env: bool) -> Self {
         Self(Arc::new(Inner {
             hash: RwLock::new(hash),
             temporary: temporary.into(),
+            from_env,
             sessions: Mutex::default(),
             failures: Mutex::default(),
             hashing: Semaphore::new(2),
@@ -131,6 +143,12 @@ impl Auth {
     /// True while the password is the generated one.
     pub fn is_temporary(&self) -> bool {
         self.0.temporary.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// True when `SEEDSYNC_WEB_PASSWORD` sets the password on every start, so
+    /// a password changed on the page only lasts until then.
+    pub fn is_from_env(&self) -> bool {
+        self.0.from_env
     }
 
     fn current_hash(&self) -> String {

@@ -7,6 +7,7 @@
 mod api;
 pub mod auth;
 mod host;
+mod input;
 pub mod logs;
 
 use axum::Router;
@@ -23,7 +24,7 @@ use std::sync::Arc;
 
 pub use auth::Auth;
 pub use host::HostCheck;
-pub use logs::{LogBuffer, LogLayer, LogLine};
+pub use logs::{DebugSwitch, LogBuffer, LogLayer, LogLine};
 
 /// What every handler can reach.
 #[derive(Debug, Clone)]
@@ -38,6 +39,10 @@ pub struct AppState {
     pub hosts: HostCheck,
     /// The login.
     pub auth: Auth,
+    /// The address the web UI answers on.
+    pub listen: Option<SocketAddr>,
+    /// Turns debug log lines on and off.
+    pub debug_logs: DebugSwitch,
 }
 
 /// The built UI. Missing when only the Rust side was built.

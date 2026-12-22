@@ -2,7 +2,7 @@
   import ConfirmDialog from "./lib/ConfirmDialog.svelte";
   import { ago, duration } from "./lib/format";
   import Icon from "./lib/Icon.svelte";
-  import { auth, go, live, route, setTheme, theme, type Page } from "./lib/state.svelte";
+  import { auth, go, live, route, setTheme, settingsDraft, theme, type Page } from "./lib/state.svelte";
   import Toasts from "./lib/Toasts.svelte";
   import About from "./pages/About.svelte";
   import AutoQueue from "./pages/AutoQueue.svelte";
@@ -119,7 +119,7 @@
       <Icon name="shield" />
       <div>
         You're logged in with the password SeedSync made up on first start.
-        <a href="#/settings" onclick={() => setTimeout(() => document.getElementById("login")?.scrollIntoView(), 50)}>Pick your own</a>.
+        <a href="#/settings" onclick={() => (settingsDraft.showLogin = true)}>Pick your own</a>.
       </div>
     </div>
   </div>

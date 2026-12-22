@@ -24,6 +24,10 @@
     z-index: 50;
     max-width: min(420px, calc(100vw - 32px));
   }
+  /* Leave the Settings page's Save bar reachable. */
+  :global(body:has(.savebar.show)) .toasts {
+    bottom: 88px;
+  }
   .toast {
     display: flex;
     align-items: center;

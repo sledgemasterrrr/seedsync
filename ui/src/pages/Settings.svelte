@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { tick, untrack } from "svelte";
   import { api, ApiError } from "../lib/api";
   import Icon from "../lib/Icon.svelte";
   import { GROUPS, type Field } from "../lib/settingsMeta";
-  import { auth, logOut, toast } from "../lib/state.svelte";
+  import { auth, logOut, settingsDraft, toast } from "../lib/state.svelte";
 
   let pwCurrent = $state("");
   let pwNew = $state("");
@@ -32,7 +33,6 @@
   const id = (f: { section: string; key: string }) => `${f.section}.${f.key}`;
 
   let saved = $state<Record<string, string>>({});
-  let values = $state<Record<string, string>>({});
   let hasSecret = $state<Record<string, boolean>>({});
   let missing = $state<string[]>([]);
   let errors = $state<Record<string, string>>({});
@@ -40,6 +40,24 @@
   let saving = $state(false);
   let testing = $state(false);
   let test = $state<{ ok: boolean; message: string; host_key?: string } | null>(null);
+  let loginForm: HTMLFormElement | undefined = $state();
+
+  const CONNECTION = GROUPS[0]!;
+
+  /** What the form shows: the saved settings with the unsaved edits on top.
+   *  Always text, also for numbers: that is what the server stores. */
+  const values = $derived<Record<string, string>>({ ...saved, ...settingsDraft.values });
+
+  function edit(f: Field, value: string) {
+    const k = id(f);
+    // While a save is running, `saved` is about to change: going back to the
+    // old value is an edit too. load() drops it if it turns out not to be.
+    if (value === saved[k] && !saving) delete settingsDraft.values[k];
+    else settingsDraft.values[k] = value;
+    delete errors[k];
+    // An earlier test says nothing about the new values.
+    if (CONNECTION.fields.includes(f)) test = null;
+  }
 
   async function load() {
     try {
@@ -52,7 +70,7 @@
           if (item.secret) s[`${section}.${item.key}`] = item.has_value;
         }
       saved = v;
-      values = { ...v };
+      for (const [k, d] of Object.entries(settingsDraft.values)) if (d === v[k]) delete settingsDraft.values[k];
       hasSecret = s;
       missing = r.missing;
       loadError = null;
@@ -60,26 +78,36 @@
       loadError = e instanceof Error ? e.message : String(e);
     }
   }
-  $effect(() => void load());
+  $effect(() => void untrack(load));
 
-  const changed = $derived(Object.keys(values).filter((k) => values[k] !== saved[k]));
+  // The "pick your own password" link: wait for the settings above the login
+  // form, or it would move away again when they appear.
+  $effect(() => {
+    if (!settingsDraft.showLogin || !Object.keys(saved).length) return;
+    void tick().then(() => {
+      loginForm?.scrollIntoView();
+      settingsDraft.showLogin = false;
+    });
+  });
 
-  function patch(): Record<string, Record<string, string>> {
+  // Only fields on the page count: an edit in a box that is now hidden (a
+  // password, after switching to an SSH key) is neither sent nor checked.
+  const changed = $derived(GROUPS.flatMap((g) => g.fields).filter((f) => visible(f) && id(f) in settingsDraft.values));
+
+  function patch(fields: Field[]): Record<string, Record<string, string>> {
     const p: Record<string, Record<string, string>> = {};
-    for (const k of changed) {
-      const [section, key] = k.split(".") as [string, string];
-      (p[section] ??= {})[key] = values[k] ?? "";
-    }
+    for (const f of fields) (p[f.section] ??= {})[f.key] = values[id(f)] ?? "";
     return p;
   }
 
-  function showErrors(e: unknown) {
+  async function showErrors(e: unknown) {
     if (e instanceof ApiError && e.status === 422 && e.body && typeof e.body === "object" && "fields" in e.body) {
       const next: Record<string, string> = {};
-      for (const f of e.body.fields as { section: string; key: string; error: string }[])
-        next[`${f.section}.${f.key}`] = f.error;
+      for (const f of e.body.fields as { section: string; key: string; error: string }[]) next[id(f)] = f.error;
       errors = next;
-      toast("error", "Some values need fixing. They are marked below.");
+      toast("error", "Some values need fixing. They are marked in red.");
+      await tick();
+      document.querySelector<HTMLElement>(".field.invalid :is(input, select)")?.focus();
     } else {
       toast("error", e instanceof Error ? e.message : String(e));
     }
@@ -87,14 +115,19 @@
 
   async function save(e: SubmitEvent) {
     e.preventDefault();
+    if (saving || !changed.length) return;
     saving = true;
     errors = {};
+    const sent = changed.map((f) => [id(f), values[id(f)]] as const);
     try {
-      await api.saveSettings(patch());
-      toast("ok", "Settings saved");
+      const r = await api.saveSettings(patch(changed));
+      // Keep anything typed while the save was running.
+      for (const [k, v] of sent) if (settingsDraft.values[k] === v) delete settingsDraft.values[k];
+      toast("ok", r.restart_needed ? "Settings saved. Restart SeedSync to use the new port." : "Settings saved");
       await load();
     } catch (err) {
-      showErrors(err);
+      for (const [k, d] of Object.entries(settingsDraft.values)) if (d === saved[k]) delete settingsDraft.values[k];
+      await showErrors(err);
     }
     saving = false;
   }
@@ -104,11 +137,17 @@
     test = null;
     errors = {};
     try {
-      test = await api.testConnection(patch());
+      test = await api.testConnection(patch(changed.filter((f) => CONNECTION.fields.includes(f))));
     } catch (err) {
-      showErrors(err);
+      await showErrors(err);
     }
     testing = false;
+  }
+
+  function discard() {
+    settingsDraft.values = {};
+    errors = {};
+    test = null;
   }
 
   function visible(f: Field) {
@@ -139,20 +178,20 @@
         <div class="fields">
           {#each g.fields.filter(visible) as f (id(f))}
             {@const k = id(f)}
-            <div class="field" class:missing={missing.includes(k)} class:invalid={errors[k]}>
+            <div class="field" class:missing={missing.includes(k) && !values[k]} class:invalid={errors[k]}>
               {#if f.kind === "bool"}
                 <label class="switch big">
                   <input
                     type="checkbox"
                     checked={values[k] === "true"}
-                    onchange={(e) => (values[k] = e.currentTarget.checked ? "true" : "false")}
+                    onchange={(e) => edit(f, e.currentTarget.checked ? "true" : "false")}
                   />
                   <span class="track"></span>
                   <span class="label">{f.label}</span>
                 </label>
               {:else if f.kind === "select"}
                 <label for={k} class="label">{f.label}</label>
-                <select id={k} bind:value={values[k]}>
+                <select id={k} value={values[k]} onchange={(e) => edit(f, e.currentTarget.value)}>
                   {#each f.options ?? [] as o (o.value)}
                     <option value={o.value}>{o.label}</option>
                   {/each}
@@ -161,23 +200,26 @@
                 <label for={k} class="label">{f.label}</label>
                 <input
                   id={k}
-                  type={f.kind === "secret" ? "password" : f.kind === "number" ? "number" : "text"}
-                  min={f.min}
+                  type={f.kind === "secret" ? "password" : "text"}
+                  inputmode={f.kind === "number" ? "numeric" : undefined}
                   autocomplete={f.kind === "secret" ? "new-password" : "off"}
                   spellcheck="false"
                   placeholder={f.kind === "secret" && hasSecret[k] ? "Saved. Type a new one to change it" : f.placeholder}
-                  bind:value={values[k]}
+                  value={values[k]}
+                  oninput={(e) => edit(f, e.currentTarget.value)}
+                  aria-invalid={errors[k] ? "true" : undefined}
+                  aria-describedby={errors[k] || f.help ? `${k}-note` : undefined}
                 />
               {/if}
               {#if errors[k]}
-                <p class="error">{errors[k]}</p>
+                <p class="error" id="{k}-note">{errors[k]}</p>
               {:else if f.help}
-                <p class="help">{f.help}</p>
+                <p class="help" id="{k}-note">{f.help}</p>
               {/if}
             </div>
           {/each}
         </div>
-        {#if g.title === "Seedbox connection"}
+        {#if g === CONNECTION}
           <div class="test">
             <button type="button" onclick={runTest} disabled={testing}>
               <Icon name="refresh" size={14} />{testing ? "Testing…" : "Test connection"}
@@ -198,7 +240,7 @@
 
     <div class="savebar" class:show={changed.length > 0}>
       <span>{changed.length} unsaved {changed.length === 1 ? "change" : "changes"}</span>
-      <button type="button" onclick={() => ((values = { ...saved }), (errors = {}))}>Discard</button>
+      <button type="button" onclick={discard}>Discard</button>
       <button class="primary" disabled={saving}>{saving ? "Saving…" : "Save"}</button>
     </div>
   </form>
@@ -206,7 +248,7 @@
   <p class="muted">Loading settings…</p>
 {/if}
 
-<form class="pwform" onsubmit={changePassword} id="login">
+<form class="pwform" onsubmit={changePassword} id="login" bind:this={loginForm}>
   <section class="card group">
     <div class="intro">
       <h2>Login</h2>
@@ -215,6 +257,15 @@
     <div class="fields">
       {#if auth.temporary}
         <p class="notice warn"><Icon name="alert" />You're still using the password SeedSync made up. Pick your own.</p>
+      {/if}
+      {#if auth.passwordFromEnv}
+        <p class="notice warn">
+          <Icon name="alert" />
+          <span>
+            This password is set by the <code>SEEDSYNC_WEB_PASSWORD</code> variable (Unraid: "Web UI password" in the
+            container's settings). Change it there: a password picked here only lasts until SeedSync restarts.
+          </span>
+        </p>
       {/if}
       <!-- A hidden user name helps password managers file the password. -->
       <input type="text" name="username" value="seedsync" autocomplete="username" hidden readonly />
@@ -251,6 +302,8 @@
     padding-bottom: 16px;
   }
   .pwform {
+    /* Clear of the sticky header when scrolled to. */
+    scroll-margin-top: 165px;
     margin-top: 16px;
     padding-bottom: 80px;
   }
@@ -264,6 +317,9 @@
     align-items: center;
     gap: 10px;
     padding: 12px 16px;
+  }
+  .notice :global(svg) {
+    flex: none;
   }
   .notice.warn {
     border-color: var(--warn);
@@ -342,6 +398,8 @@
     position: fixed;
     left: 50%;
     bottom: 20px;
+    width: max-content;
+    max-width: calc(100vw - 24px);
     transform: translate(-50%, 140%);
     display: flex;
     align-items: center;
@@ -362,6 +420,7 @@
     visibility: visible;
   }
   .savebar span {
+    white-space: nowrap;
     margin-right: 8px;
     font-weight: 500;
   }
