@@ -78,7 +78,7 @@ pub fn solid_prefix(file: &File, len: u64) -> io::Result<u64> {
 // ---------- who owns what is on disk ----------
 
 /// Suffix of a marker being rewritten; never a claim itself.
-const STAMP_TMP: &str = ".seedsync-stamp-tmp";
+pub const STAMP_TMP: &str = ".seedsync-stamp-tmp";
 
 fn marker(local_dir: &Path, name: &str) -> PathBuf {
     local_dir.join(seedsync_core::JOBS_DIR).join(name)
