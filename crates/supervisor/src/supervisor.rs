@@ -1134,7 +1134,7 @@ impl<F: BackendFactory> Supervisor<F> {
                 Ok(())
             }
             Command::DeleteLocal => self.delete_local(name),
-            Command::DeleteRemote => self.delete_remote(name),
+            Command::DeleteRemote | Command::DeleteRemoteAnyway => self.delete_remote(name),
         }
     }
 

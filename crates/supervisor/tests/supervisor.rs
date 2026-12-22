@@ -1608,3 +1608,41 @@ async fn a_seedbox_without_sha256sum_is_reported_not_retried_forever() {
     }));
     h.shutdown().await;
 }
+
+/// dot's review: a file only on the seedbox is not deleted there by the
+/// plain command (nothing would be left anywhere); the explicit one does.
+#[tokio::test]
+async fn deleting_on_the_seedbox_without_a_local_copy_needs_confirming() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("only-there.mkv", 10)]);
+    let mut s = settings(&env.local);
+    s.autoqueue.enabled = false;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    let h = env.start();
+    wait_for(&h, "listed", |s| {
+        state(s, "only-there.mkv") == Some(FileState::Default)
+    })
+    .await;
+    let err = h
+        .command("only-there.mkv", Command::DeleteRemote)
+        .await
+        .unwrap_err();
+    assert!(err.contains("no finished download here"), "{err}");
+    assert!(env.fake.with(|w| w.deleted_remote.is_empty()));
+
+    h.command("only-there.mkv", Command::DeleteRemoteAnyway)
+        .await
+        .unwrap();
+    wait_for(&h, "gone", |s| {
+        state(s, "only-there.mkv").is_none() && s.deleting.is_empty()
+    })
+    .await;
+    assert_eq!(
+        env.fake.with(|w| w.deleted_remote.clone()),
+        ["only-there.mkv"]
+    );
+    h.shutdown().await;
+}

@@ -212,6 +212,17 @@ impl ModelFile {
             }
             Command::DeleteRemote => {
                 in_states(&[S::Default, S::Downloaded, S::Extracted, S::Deleted])?;
+                remote()?;
+                // Only with a finished copy here; otherwise the user must
+                // say so explicitly (DeleteRemoteAnyway).
+                if matches!(self.state, S::Downloaded | S::Extracted) {
+                    Ok(())
+                } else {
+                    Err(CommandError::NoLocalCopy(self.name.clone()))
+                }
+            }
+            Command::DeleteRemoteAnyway => {
+                in_states(&[S::Default, S::Downloaded, S::Extracted, S::Deleted])?;
                 remote()
             }
         }
@@ -230,18 +241,23 @@ pub enum Command {
     Extract,
     /// Delete the local copy.
     DeleteLocal,
-    /// Delete the copy on the seedbox.
+    /// Delete the copy on the seedbox. Needs a finished local copy.
     DeleteRemote,
+    /// Delete the copy on the seedbox although there is no finished local
+    /// copy (what v0.8.6's "Delete remote" allowed), after the user
+    /// confirmed exactly that.
+    DeleteRemoteAnyway,
 }
 
 impl Command {
     /// Every command.
-    pub const ALL: [Command; 5] = [
+    pub const ALL: [Command; 6] = [
         Command::Queue,
         Command::Stop,
         Command::Extract,
         Command::DeleteLocal,
         Command::DeleteRemote,
+        Command::DeleteRemoteAnyway,
     ];
 
     /// Words for error messages.
@@ -251,7 +267,7 @@ impl Command {
             Command::Stop => "stop",
             Command::Extract => "extract",
             Command::DeleteLocal => "delete locally",
-            Command::DeleteRemote => "delete on the seedbox",
+            Command::DeleteRemote | Command::DeleteRemoteAnyway => "delete on the seedbox",
         }
     }
 }
@@ -278,6 +294,11 @@ pub enum CommandError {
     /// The file is not on local disk.
     #[error("'{0}' does not exist locally")]
     NotOnLocal(String),
+    /// Deleting on the seedbox would leave no finished copy anywhere.
+    #[error(
+        "'{0}' has no finished download here, so deleting it on the seedbox would lose it; confirm that you want to delete it anyway"
+    )]
+    NoLocalCopy(String),
 }
 
 #[cfg(test)]
@@ -306,9 +327,12 @@ mod tests {
                 C::Extract | C::DeleteLocal => {
                     matches!(s, S::Default | S::Downloaded | S::Extracted)
                 }
-                C::DeleteRemote => {
+                // v0.8.6's "Delete remote", now behind its own confirmation.
+                C::DeleteRemoteAnyway => {
                     matches!(s, S::Default | S::Downloaded | S::Extracted | S::Deleted)
                 }
+                // The plain delete needs a finished copy (dot's review).
+                C::DeleteRemote => matches!(s, S::Downloaded | S::Extracted),
             }
         };
         for c in Command::ALL {
@@ -335,6 +359,27 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err, CommandError::NotOnLocal("a".into()));
         }
+    }
+
+    #[test]
+    fn delete_remote_without_a_finished_copy_needs_the_explicit_command() {
+        for s in [FileState::Default, FileState::Deleted] {
+            assert_eq!(
+                file(s, true, false).check_command(Command::DeleteRemote),
+                Err(CommandError::NoLocalCopy("a".into())),
+                "{s:?}"
+            );
+            assert!(
+                file(s, true, false)
+                    .check_command(Command::DeleteRemoteAnyway)
+                    .is_ok()
+            );
+        }
+        assert!(
+            file(FileState::Downloaded, true, true)
+                .check_command(Command::DeleteRemote)
+                .is_ok()
+        );
     }
 
     #[test]

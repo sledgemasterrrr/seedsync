@@ -182,7 +182,9 @@ fn add_children(
             FileState::Default
         } else {
             match (rch, lch) {
-                (Some(rc), Some(lc)) if lc.size >= rc.size => FileState::Downloaded,
+                // Exactly the seedbox's size: a bigger local file is a
+                // different file, not a finished one.
+                (Some(rc), Some(lc)) if lc.size == rc.size => FileState::Downloaded,
                 (Some(_), Some(_)) if top_state == FileState::Downloading => FileState::Downloading,
                 (Some(_), _) if matches!(top_state, FileState::Queued | FileState::Downloading) => {
                     FileState::Queued
@@ -205,11 +207,12 @@ fn add_children(
     }
 }
 
-/// A file whose local copy is at least the remote size, or a folder where
-/// every remote file is downloaded.
+/// A file whose local copy has exactly the remote size, or a folder where
+/// every remote file is downloaded. (v0.8.6 took "at least the remote
+/// size", which showed a bigger, different local file as downloaded.)
 fn fully_downloaded(file: &ModelFile) -> bool {
     if !file.is_dir {
-        return matches!((file.local_size, file.remote_size), (Some(l), Some(r)) if l >= r);
+        return matches!((file.local_size, file.remote_size), (Some(l), Some(r)) if l == r);
     }
     if file.remote_size.is_none() {
         return false;
@@ -389,5 +392,26 @@ mod tests {
         });
         assert!(!m[0].is_dir);
         assert_eq!(m[0].local_size, None);
+    }
+
+    /// dot's review: a bigger local file is a different file, not a
+    /// finished download, on its own and inside a folder.
+    #[test]
+    fn bigger_local_copy_is_not_downloaded() {
+        let remote = [f("movie", 10), d("Show", vec![f("e1", 5), f("e2", 5)])];
+        let local = [f("movie", 12), d("Show", vec![f("e1", 5), f("e2", 9)])];
+        let m = build_model(ModelInputs {
+            remote: &remote,
+            local: &local,
+            ..Default::default()
+        });
+        let movie = m.iter().find(|x| x.name == "movie").unwrap();
+        assert_eq!(movie.state, FileState::Default);
+        let show = m.iter().find(|x| x.name == "Show").unwrap();
+        assert_eq!(show.state, FileState::Default);
+        let e1 = show.children.iter().find(|c| c.name == "e1").unwrap();
+        let e2 = show.children.iter().find(|c| c.name == "e2").unwrap();
+        assert_eq!(e1.state, FileState::Downloaded);
+        assert_eq!(e2.state, FileState::Default);
     }
 }

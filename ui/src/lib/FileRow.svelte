@@ -45,14 +45,25 @@
   );
 
   async function run(command: FileCommand) {
-    if (command === "delete-local" || command === "delete-remote") {
+    // No finished copy here: deleting on the seedbox loses the file for
+    // good, so it is its own, plainly worded confirmation.
+    if (command === "delete-remote" && file.state !== "downloaded" && file.state !== "extracted") {
+      const ok = await ask({
+        title: `Delete ${file.name} from the seedbox?`,
+        body: "There is no finished download of this on this computer. Deleting it on the seedbox can't be undone, and no copy will be left anywhere.",
+        confirm: "Delete it anyway",
+        danger: true,
+      });
+      if (!ok) return;
+      command = "delete-remote-anyway";
+    } else if (command === "delete-local" || command === "delete-remote") {
       const where = command === "delete-local" ? "from this computer" : "from the seedbox";
       const ok = await ask({
         title: `Delete ${file.name}?`,
         body:
           command === "delete-local"
             ? "This deletes the downloaded copy. The file stays on the seedbox."
-            : "This deletes the file on the seedbox. It can't be undone, and any downloaded copy stays where it is.",
+            : "This deletes the file on the seedbox. It can't be undone, and the downloaded copy stays where it is.",
         confirm: `Delete ${where}`,
         danger: true,
       });

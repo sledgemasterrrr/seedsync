@@ -131,4 +131,5 @@ export type FileCommand =
   | "extract"
   | "delete-local"
   | "delete-remote"
+  | "delete-remote-anyway"
   | "download-again";

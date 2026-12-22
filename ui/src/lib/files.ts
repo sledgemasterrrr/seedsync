@@ -45,6 +45,8 @@ export function allowed(f: ModelFile, command: FileCommand): boolean {
       return KEEP_STATES.includes(f.state) && onLocal(f);
     case "delete-remote":
       return [...KEEP_STATES, "deleted"].includes(f.state) && onRemote(f);
+    case "delete-remote-anyway":
+      return false;
     case "download-again":
       return false;
   }
