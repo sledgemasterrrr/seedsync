@@ -2060,3 +2060,24 @@ fn is_plain_name(name: &str) -> bool {
         || name.contains('\\')
         || name.contains('\0'))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_file_sizes_lists_every_file_by_path() {
+        let dir = ScannedFile::dir(
+            "Show",
+            None,
+            vec![
+                ScannedFile::file("e01.mkv", 5, None),
+                ScannedFile::file("..", 9, None),
+                ScannedFile::dir("Sub", None, vec![ScannedFile::file("e02.mkv", 7, None)]),
+            ],
+        );
+        let mut files = remote_file_sizes(&dir);
+        files.sort();
+        assert_eq!(files, [("Sub/e02.mkv".into(), 7), ("e01.mkv".into(), 5)]);
+    }
+}
