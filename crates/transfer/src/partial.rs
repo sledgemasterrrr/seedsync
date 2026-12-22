@@ -542,6 +542,20 @@ pub fn take(local_dir: &Path, name: &str, is_dir: bool) -> io::Result<Result<(),
     }
 }
 
+/// Names the file of a download under way as soon as it is there, so a
+/// hard kill or power cut later leaves it surely SeedSync's (resumed in
+/// place) instead of only probably (continued on a copy). Only a claim
+/// that names nothing yet is filled in. Called by the engines every second
+/// or two while they run; a failure is only logged.
+pub(crate) fn name_if_unnamed(local_dir: &Path, name: &str) {
+    if matches!(read_marker(local_dir, name), Marker::Empty)
+        && exists(local_dir, name)
+        && let Err(e) = write_stamp(local_dir, name, false, false)
+    {
+        tracing::warn!(%name, error = %e, "could not record which file the download is");
+    }
+}
+
 /// Records which file a download that just ended (finished, stopped or
 /// failed) is, so it is resumed as surely SeedSync's and one the user puts
 /// there instead is never taken for it. A failure only means the next try
@@ -1027,6 +1041,32 @@ mod tests {
             .set_modified(t)
             .unwrap();
         std::fs::rename(&tmp, to).unwrap();
+    }
+
+    /// A download under way is named as soon as its file is there, so a
+    /// hard kill later leaves it surely SeedSync's; a claim that already
+    /// names a file, or one only probably SeedSync's, is left as it is.
+    #[test]
+    fn a_running_download_is_named_once_its_file_is_there() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+        name_if_unnamed(dir, "a");
+        assert!(
+            matches!(read_marker(dir, "a"), Marker::Empty),
+            "nothing there yet"
+        );
+        std::fs::write(dir.join("a.lftp"), b"part").unwrap();
+        name_if_unnamed(dir, "a");
+        assert_eq!(ownership(dir, "a", false), Ownership::Sure);
+        // Not for someone else's file, nor one only probably SeedSync's.
+        std::fs::write(dir.join("b"), b"x").unwrap();
+        name_if_unnamed(dir, "b");
+        assert_eq!(ownership(dir, "b", false), Ownership::No);
+        std::fs::write(dir.join("c"), b"x").unwrap();
+        std::fs::write(status_path(&dir.join("c")), b"size=9\n").unwrap();
+        name_if_unnamed(dir, "c");
+        assert_eq!(ownership(dir, "c", false), Ownership::Adopted);
     }
 
     /// The coordinator's question: on an Unraid user share the device and

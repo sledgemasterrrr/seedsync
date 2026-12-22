@@ -218,7 +218,16 @@ class Test:
     # ---- downloaded files ----
 
     def data_file(self, name):
-        for candidate in (self.downloads / name, self.downloads / f"{name}.lftp"):
+        # A download that is only probably SeedSync's (killed before it was
+        # named, or left by an older version) goes on as a copy in the fetch
+        # folder; the one there is the one that grows.
+        fetch = self.downloads / ".seedsync-fetch"
+        for candidate in (
+            fetch / name,
+            fetch / f"{name}.lftp",
+            self.downloads / name,
+            self.downloads / f"{name}.lftp",
+        ):
             if candidate.exists():
                 return candidate
         return None

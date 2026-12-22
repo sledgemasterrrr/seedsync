@@ -393,7 +393,21 @@ async fn run_items(
         });
     }
     let mut first_error: Option<TransferError> = None;
-    while let Some(done) = set.join_next().await {
+    // Names the download's file once it is there (see
+    // `partial::name_if_unnamed`).
+    let mut naming = tokio::time::interval(Duration::from_secs(1));
+    naming.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let done = tokio::select! {
+            done = set.join_next() => match done {
+                Some(done) => done,
+                None => break,
+            },
+            _ = naming.tick() => {
+                crate::partial::name_if_unnamed(&job.local_dir, &job.name);
+                continue;
+            }
+        };
         let r = done.unwrap_or_else(|e| {
             Err(err(
                 TransferErrorKind::Temporary,

@@ -400,6 +400,7 @@ impl RunningTransfer {
                     }
                 },
                 _ = space.tick() => {
+                    partial::name_if_unnamed(&self.local_dir, &self.name);
                     match progress::free_bytes(&self.local_dir) {
                         Ok(free) if free < DISK_FULL_BELOW => {
                             full_checks += 1;
