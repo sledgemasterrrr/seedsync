@@ -1,8 +1,10 @@
 //! Running 7-Zip or tar, with progress, stop and plain-English errors.
 
+use crate::links::remove_outward_links;
+use crate::names::{self, Member};
 use crate::plan::Job;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -83,6 +85,21 @@ pub enum ExtractError {
         /// " (and N more)" when there are more.
         more: String,
     },
+    /// The output folder ignores case and the archive has two names that
+    /// are the same there: one would be lost.
+    #[error(
+        "{name} wasn't extracted because the extract folder ignores upper and lower case, so \
+         {first} and {second} would be the same file there. Extract to a folder on a disk that \
+         keeps them apart, such as a normal Linux disk"
+    )]
+    SameNameIgnoringCase {
+        /// Archive file name.
+        name: String,
+        /// The first name, as in the archive.
+        first: String,
+        /// The other one.
+        second: String,
+    },
     /// Anything else the extractor reported.
     #[error("Extracting {name} failed: {detail}")]
     Failed {
@@ -110,7 +127,8 @@ use seedsync_core::STAGING_PREFIX;
 /// output first. Only when all archives of a request unpacked cleanly is
 /// anything moved into place, so a failure or stop never leaves half an
 /// extraction behind. Files that already exist are never replaced unless
-/// [`Extractor::overwrite`] is on (identical files don't count).
+/// [`Extractor::overwrite`] is on (identical files don't count). Links that
+/// lead outside the output folder are left out.
 #[derive(Debug, Clone)]
 pub struct Extractor {
     seven_zip: Option<PathBuf>,
@@ -198,15 +216,18 @@ impl Extractor {
                     break;
                 }
             };
+            let ignores_case = names::ignores_case(&staging);
             staged.push(Staged {
                 staging: staging.clone(),
                 out_dir: job.out_dir.clone(),
                 name: name.clone(),
+                ignores_case,
             });
             if let Err(e) = self
                 .unpack(
                     job,
                     &staging,
+                    ignores_case,
                     |p| {
                         // 100 only once everything is in place.
                         let overall = (base + weight * u64::from(p) / 100) * 100 / total;
@@ -256,11 +277,14 @@ impl Extractor {
     }
 
     /// Runs the extractor for one archive into the (empty) `staging`
-    /// folder.
+    /// folder. With `ignores_case`, an archive holding names that are the
+    /// same there is refused: the extractor would keep only one of them and
+    /// call it a success.
     async fn unpack(
         &self,
         job: &Job,
         staging: &Path,
+        ignores_case: bool,
         mut progress: impl FnMut(u8) + Send,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(), ExtractError> {
@@ -268,7 +292,7 @@ impl Extractor {
             return Err(ExtractError::Stopped);
         }
         let name = archive_name(job);
-        let mut cmd = if job.is_compressed_tar() {
+        let cmd = if job.is_compressed_tar() {
             let tar = self.tar.as_ref().ok_or(ExtractError::ToolMissing("tar"))?;
             let mut c = Command::new(tar);
             // GNU tar strips leading '/' and refuses '..' members by default;
@@ -279,12 +303,30 @@ impl Extractor {
                 .arg(&job.archive)
                 .arg("-C")
                 .arg(staging);
+            if ignores_case {
+                // Names what it extracts on stdout, unquoted.
+                c.args(["-v", "--quoting-style=literal"]);
+            }
             c
         } else {
             let seven = self
                 .seven_zip
                 .as_ref()
                 .ok_or(ExtractError::ToolMissing("7-Zip"))?;
+            if ignores_case {
+                let mut list = Command::new(seven);
+                list.args(["l", "-slt", "-ba", "-p-", "-sccUTF-8", "-bse2", "--"])
+                    .arg(&job.archive);
+                let mut listing = Vec::new();
+                let (status, errors) =
+                    run_tool(list, &name, |b| listing.extend_from_slice(b), stop).await?;
+                // 1 = warnings only, as below.
+                if !matches!(status.code(), Some(0 | 1)) {
+                    return Err(classify(&name, &errors));
+                }
+                let members = names::parse_7z_listing(&String::from_utf8_lossy(&listing));
+                refuse_case_clash(&name, &members)?;
+            }
             let mut c = Command::new(seven);
             // x: keep folders; -y: yes to all; -aos: never overwrite (the
             // staging folder starts empty; replacing real files is decided
@@ -299,78 +341,135 @@ impl Extractor {
                 .arg(&job.archive);
             c
         };
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => ExtractError::ToolMissing("7-Zip"),
-            _ => ExtractError::Failed {
-                name: name.clone(),
-                detail: e.to_string(),
-            },
-        })?;
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-        let err_reader = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(s) = stderr.as_mut() {
-                // Keep reading so the child never blocks on a full pipe.
-                let _ = s.read_to_end(&mut buf).await;
-            }
-            buf
-        });
-
-        let mut chunk = [0u8; 4096];
+        let is_tar = job.is_compressed_tar();
+        let mut tar_names = Vec::new();
         let mut pending = Vec::new();
         let mut last = None;
-        let status = loop {
-            tokio::select! {
-                read = async {
-                    match stdout.as_mut() {
-                        Some(s) => s.read(&mut chunk).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match read {
-                        Ok(0) | Err(_) => stdout = None,
-                        Ok(n) => {
-                            pending.extend_from_slice(&chunk[..n]);
-                            if let Some(p) = last_percent(&pending)
-                                && last != Some(p)
-                            {
-                                last = Some(p);
-                                progress(p);
-                            }
-                            // Only the tail can hold a partial number.
-                            if pending.len() > 64 {
-                                pending.drain(..pending.len() - 16);
-                            }
-                        }
-                    }
+        let (status, stderr_text) = run_tool(
+            cmd,
+            &name,
+            |bytes| {
+                if is_tar {
+                    // File names, not percentages.
+                    tar_names.extend_from_slice(bytes);
+                    return;
                 }
-                status = child.wait() => break status,
-                changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() {
-                        let _ = child.kill().await;
-                        return Err(ExtractError::Stopped);
-                    }
+                pending.extend_from_slice(bytes);
+                if let Some(p) = last_percent(&pending)
+                    && last != Some(p)
+                {
+                    last = Some(p);
+                    progress(p);
                 }
-            }
-        };
-        let stderr_text =
-            String::from_utf8_lossy(&err_reader.await.unwrap_or_default()).into_owned();
-        let status = status.map_err(|e| ExtractError::Failed {
-            name: name.clone(),
-            detail: e.to_string(),
-        })?;
+                // Only the tail can hold a partial number.
+                if pending.len() > 64 {
+                    pending.drain(..pending.len() - 16);
+                }
+            },
+            stop,
+        )
+        .await?;
+        if ignores_case && is_tar {
+            // First, because a clash can also be why tar failed.
+            refuse_case_clash(&name, &names::parse_tar_listing(&tar_names))?;
+        }
         // 7-Zip: 0 = ok, 1 = warnings only (files still extracted).
-        let ok = status.success() || (!job.is_compressed_tar() && status.code() == Some(1));
+        let ok = status.success()
+            || (!is_tar && (status.code() == Some(1) || only_skipped_links(&stderr_text)));
         if ok {
             progress(100);
             return Ok(());
         }
         Err(classify(&name, &stderr_text))
+    }
+}
+
+/// Runs an extractor to its end, or kills it when `stop` turns true.
+/// `on_stdout` gets its output as it comes. Returns how it exited and what
+/// it wrote to stderr.
+async fn run_tool(
+    mut cmd: Command,
+    name: &str,
+    mut on_stdout: impl FnMut(&[u8]) + Send,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<(ExitStatus, String), ExtractError> {
+    let failed = |e: std::io::Error| ExtractError::Failed {
+        name: name.to_owned(),
+        detail: e.to_string(),
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ExtractError::ToolMissing("7-Zip"),
+        _ => failed(e),
+    })?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let err_reader = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr.as_mut() {
+            // Keep reading so the child never blocks on a full pipe.
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let mut chunk = [0u8; 4096];
+    let status = loop {
+        tokio::select! {
+            read = async {
+                match stdout.as_mut() {
+                    Some(s) => s.read(&mut chunk).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match read {
+                    Ok(0) | Err(_) => stdout = None,
+                    Ok(n) => on_stdout(&chunk[..n]),
+                }
+            }
+            status = child.wait() => break status,
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    let _ = child.kill().await;
+                    return Err(ExtractError::Stopped);
+                }
+            }
+        }
+    };
+    // It can exit with its last output still unread in the pipe.
+    if let Some(s) = stdout.as_mut() {
+        while let Ok(n) = s.read(&mut chunk).await
+            && n > 0
+        {
+            on_stdout(&chunk[..n]);
+        }
+    }
+    let stderr = String::from_utf8_lossy(&err_reader.await.unwrap_or_default()).into_owned();
+    Ok((status.map_err(failed)?, stderr))
+}
+
+/// True if all 7-Zip complained about is links leading outside the folder,
+/// which it left out. Everything else was extracted.
+fn only_skipped_links(stderr: &str) -> bool {
+    let mut lines = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .peekable();
+    lines.peek().is_some()
+        && lines.all(|l| l.starts_with("ERROR: Dangerous ") && l.contains(" was ignored : "))
+}
+
+fn refuse_case_clash(name: &str, members: &[Member]) -> Result<(), ExtractError> {
+    match names::case_clash(members) {
+        None => Ok(()),
+        Some((first, second)) => Err(ExtractError::SameNameIgnoringCase {
+            name: name.to_owned(),
+            first: first.display().to_string(),
+            second: second.display().to_string(),
+        }),
     }
 }
 
@@ -388,6 +487,8 @@ struct Staged {
     staging: PathBuf,
     out_dir: PathBuf,
     name: String,
+    /// `out_dir` treats names that differ only by case as the same.
+    ignores_case: bool,
 }
 
 /// Removes staging folders left in `out_dir` by a process that is gone
@@ -451,10 +552,17 @@ fn discard(staged: &[Staged]) {
     }
 }
 
-/// Moves every staged tree into place. First checks all of them for files
+/// Moves every staged tree into place. First removes links that lead outside
+/// the output folder, then checks all of them for files
 /// that would be replaced; unless `overwrite` is on, any such file stops
 /// the whole extraction before anything moves.
 fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
+    for s in staged {
+        if let Err(e) = drop_outward_links(s) {
+            discard(staged);
+            return Err(e);
+        }
+    }
     let mut conflicts = Vec::new();
     for s in staged {
         if let Err(e) = find_conflicts(&s.staging, &s.out_dir, Path::new(""), &mut conflicts) {
@@ -486,12 +594,23 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
             .iter()
             .map(|s| s.out_dir.as_path())
             .min_by_key(|p| p.components().count());
-        let path = base
-            .and_then(|b| clashes[0].strip_prefix(b).ok())
-            .unwrap_or(&clashes[0]);
+        let show = |p: &Path| {
+            base.and_then(|b| p.strip_prefix(b).ok())
+                .unwrap_or(p)
+                .display()
+                .to_string()
+        };
+        let (path, other) = &clashes[0];
+        let mut path_text = show(path);
+        if names::key(path, false) != names::key(other, false) {
+            path_text = format!(
+                "{path_text} (the same as {} in a folder that ignores upper and lower case)",
+                show(other)
+            );
+        }
         return Err(ExtractError::ArchivesClash {
             name: staged.first().map(|s| s.name.clone()).unwrap_or_default(),
-            path: path.display().to_string(),
+            path: path_text,
             more,
         });
     }
@@ -521,46 +640,91 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
     Ok(())
 }
 
+/// Leaves out links that lead outside the output folder (the log says
+/// which). An archive with nothing else in it is an error, not a success.
+fn drop_outward_links(s: &Staged) -> Result<(), ExtractError> {
+    let io = |e: std::io::Error| classify_io(&s.name, &s.out_dir, &e);
+    let removed = remove_outward_links(&s.staging).map_err(io)?;
+    let Some(first) = removed.first() else {
+        return Ok(());
+    };
+    tracing::warn!(
+        archive = %s.name, link = %first.display(), count = removed.len(),
+        "left out links that point outside the extract folder"
+    );
+    if std::fs::read_dir(&s.staging).map_err(io)?.next().is_none() {
+        return Err(ExtractError::Failed {
+            name: s.name.clone(),
+            detail: "it only holds links that point outside the extract folder".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Final paths that two staged trees of one batch would both fill with
-/// different things (different files, or a file and a folder). Folders
-/// merge; identical files don't count.
-fn batch_clashes(staged: &[Staged], out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// different things (different files, or a file and a folder), each with
+/// the other archive's path for it. Folders merge; identical files don't
+/// count. If any of the output folders ignores case, so does the comparison.
+fn batch_clashes(staged: &[Staged], out: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
+    /// What fills a final path.
+    struct Seen {
+        staged: PathBuf,
+        to: PathBuf,
+        is_dir: bool,
+    }
     fn walk(
         src: &Path,
         dst: &Path,
-        seen: &mut std::collections::HashMap<PathBuf, (PathBuf, bool)>,
-        out: &mut Vec<PathBuf>,
+        ignore_case: bool,
+        seen: &mut std::collections::HashMap<Vec<u8>, Seen>,
+        out: &mut Vec<(PathBuf, PathBuf)>,
     ) -> std::io::Result<()> {
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             let from = entry.path();
             let to = dst.join(entry.file_name());
             let is_dir = entry.file_type()?.is_dir();
-            match seen.get(&to) {
+            let key = names::key(&to, ignore_case);
+            match seen.get(&key) {
                 None => {
-                    seen.insert(to.clone(), (from.clone(), is_dir));
+                    seen.insert(
+                        key,
+                        Seen {
+                            staged: from.clone(),
+                            to: to.clone(),
+                            is_dir,
+                        },
+                    );
                 }
-                Some((_, true)) if is_dir => {}
-                Some((other, false)) if !is_dir && same_content(other, &from)? => {}
-                Some(_) => out.push(to.clone()),
+                Some(s) if s.is_dir && is_dir => {}
+                Some(s) if !s.is_dir && !is_dir && same_entry(&s.staged, &from)? => {}
+                Some(s) => out.push((to.clone(), s.to.clone())),
             }
             if is_dir {
-                walk(&from, &to, seen, out)?;
+                walk(&from, &to, ignore_case, seen, out)?;
             }
         }
         Ok(())
     }
+    let ignore_case = staged.iter().any(|s| s.ignores_case);
     let mut seen = std::collections::HashMap::new();
     // Every output folder (and the folders above it) must stay a folder:
     // a file from another archive there would replace the folder this
     // archive is staged in.
     for s in staged {
         for dir in s.out_dir.ancestors() {
-            seen.insert(dir.to_path_buf(), (s.staging.clone(), true));
+            seen.insert(
+                names::key(dir, ignore_case),
+                Seen {
+                    staged: s.staging.clone(),
+                    to: dir.to_path_buf(),
+                    is_dir: true,
+                },
+            );
         }
     }
     for s in staged {
-        walk(&s.staging, &s.out_dir, &mut seen, out)?;
+        walk(&s.staging, &s.out_dir, ignore_case, &mut seen, out)?;
     }
     Ok(())
 }
@@ -583,7 +747,7 @@ fn find_conflicts(
         let rel = rel.join(entry.file_name());
         if kind.is_dir() && existing.is_dir() {
             find_conflicts(&entry.path(), &target, &rel, out)?;
-        } else if !(kind.is_file() && existing.is_file() && same_content(&entry.path(), &target)?) {
+        } else if !same_entry(&entry.path(), &target)? {
             out.push(rel);
         }
     }
@@ -606,7 +770,7 @@ fn move_tree(src: &Path, dst: &Path, overwrite: bool) -> std::io::Result<()> {
                 move_tree(&from, &to, overwrite)?;
                 std::fs::remove_dir(&from)?;
             }
-            Some(m) if kind.is_file() && m.is_file() && same_content(&from, &to)? => {
+            Some(_) if same_entry(&from, &to)? => {
                 std::fs::remove_file(&from)?;
             }
             Some(_) if !overwrite => {
@@ -636,6 +800,17 @@ fn symlink_meta(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// True if both are regular files with the same bytes, or links to the same
+/// place. Links are never followed, and nothing else (folders, pipes) counts
+/// as the same.
+fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (ma, mb) = (std::fs::symlink_metadata(a)?, std::fs::symlink_metadata(b)?);
+    if ma.is_symlink() && mb.is_symlink() {
+        return Ok(std::fs::read_link(a)? == std::fs::read_link(b)?);
+    }
+    Ok(ma.is_file() && mb.is_file() && same_content(a, b)?)
 }
 
 /// True if two regular files hold the same bytes.
@@ -765,6 +940,7 @@ fn tidy(stderr: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -775,6 +951,51 @@ mod tests {
         );
         assert_eq!(last_percent(b"no numbers"), None);
         assert_eq!(last_percent(b"100%"), Some(100));
+    }
+
+    #[test]
+    fn archives_clash_by_case_only_where_case_is_ignored() {
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("Out");
+        let staged = |ignores_case| {
+            // Two archives for Out/CD1 and Out/cd1: Info.txt and INFO.txt.
+            [("one", "CD1", "Info.txt"), ("two", "cd1", "INFO.txt")].map(|(name, dir, file)| {
+                let staging = work.path().join(name);
+                std::fs::create_dir_all(&staging).unwrap();
+                std::fs::write(staging.join(file), name).unwrap();
+                Staged {
+                    staging,
+                    out_dir: out.join(dir),
+                    name: name.to_owned(),
+                    ignores_case,
+                }
+            })
+        };
+        let clashes = |ignores_case| {
+            let mut found = Vec::new();
+            batch_clashes(&staged(ignores_case), &mut found).unwrap();
+            found
+        };
+        assert_eq!(clashes(false), []);
+        let pair = (out.join("cd1/INFO.txt"), out.join("CD1/Info.txt"));
+        assert_eq!(clashes(true), [pair]);
+        let err = commit(&staged(true), true).unwrap_err().to_string();
+        assert!(
+            err.contains("INFO.txt (the same as Info.txt in a folder that ignores"),
+            "{err}"
+        );
+        assert!(!out.exists(), "nothing may move in");
+    }
+
+    #[test]
+    fn only_skipped_links_are_forgiven() {
+        let link = "ERROR: Dangerous link path was ignored : esc : ../OUT\n";
+        assert!(only_skipped_links(link));
+        assert!(only_skipped_links(&format!("\n{link}{link}")));
+        assert!(!only_skipped_links(""));
+        assert!(!only_skipped_links(&format!(
+            "{link}ERROR: CRC Failed : Dangerous link path was ignored : x\n"
+        )));
     }
 
     #[test]

@@ -13,6 +13,8 @@
 //! sub-folder under the output folder. Only the first part of a split
 //! archive is opened; 7-Zip reads the other parts from it.
 
+mod links;
+mod names;
 mod plan;
 mod run;
 

@@ -72,6 +72,12 @@ jobs:
           sudo mount -t tmpfs -o size=10m tmpfs /mnt/seedsync-small
           sudo chown "$(id -u):$(id -g)" /mnt/seedsync-small
           echo "SEEDSYNC_TEST_SMALL_DISK=/mnt/seedsync-small" >> "$GITHUB_ENV"
+      - name: Mount folders that ignore upper and lower case (an SMB share and NTFS)
+        run: |
+          sudo apt-get install -y --no-install-recommends samba cifs-utils ntfs-3g
+          smb="$(tests/e2e/caseless-disk.sh start smb)"
+          ntfs="$(tests/e2e/caseless-disk.sh start ntfs)"
+          echo "SEEDSYNC_TEST_CASELESS_DIRS=$smb:$ntfs" >> "$GITHUB_ENV"
       - name: Build tests
         run: cargo test --workspace --locked --no-run
       - name: Start SSH test server
