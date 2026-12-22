@@ -390,7 +390,7 @@ async fn two_archives_into_one_folder_both_land() {
 }
 
 /// Two archives that would put different files at the same path: refused
-/// before anything moves, unless replacing is on.
+/// before anything moves, even with replacing on (it can't honour both).
 #[tokio::test]
 async fn archives_that_clash_with_each_other_are_refused() {
     let Some(e) = extractor() else { return };
@@ -419,13 +419,19 @@ async fn archives_that_clash_with_each_other_are_refused() {
     );
     let local = w.join("local");
     let err = extract(&e, &local, "Pack", &local).await.unwrap_err();
-    assert!(matches!(err, ExtractError::WouldOverwrite { .. }), "{err}");
+    assert!(matches!(err, ExtractError::ArchivesClash { .. }), "{err}");
     assert!(err.to_string().contains("same.txt"), "{err}");
     assert_eq!(
         entries(&pack),
         ["one.zip", "two.zip"],
         "nothing may move in"
     );
+    // Replacing on changes nothing: both can't be honoured.
+    let err = extract(&e.clone().overwrite(true), &local, "Pack", &local)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::ArchivesClash { .. }), "{err}");
+    assert!(err.to_string().contains("same.txt"), "{err}");
 }
 
 /// Staging left by a process that died is cleaned up; staging of a
@@ -480,9 +486,179 @@ async fn archives_with_nested_output_folders_that_clash_are_refused() {
     let jobs = plan(&local, "Pack", &local).unwrap();
     assert_eq!(jobs.len(), 2, "{jobs:?}");
     let err = extract(&e, &local, "Pack", &local).await.unwrap_err();
-    assert!(matches!(err, ExtractError::WouldOverwrite { .. }), "{err}");
+    assert!(matches!(err, ExtractError::ArchivesClash { .. }), "{err}");
     assert!(err.to_string().contains("x.txt"), "{err}");
     assert!(!pack.join("first.txt").exists(), "nothing may be published");
     assert_eq!(entries(&pack), ["outer.zip", "sub"]);
     assert_eq!(entries(&pack.join("sub")), ["inner.zip"]);
+    // Replacing on changes nothing: both can't be honoured.
+    let err = extract(&e.clone().overwrite(true), &local, "Pack", &local)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::ArchivesClash { .. }), "{err}");
+    assert!(err.to_string().contains("x.txt"), "{err}");
+}
+
+/// dot's review: with replacing on, one archive's file where another
+/// archive's output folder is (Pack/sub) can't both be honoured; refused
+/// before anything moves.
+#[tokio::test]
+async fn a_file_where_another_archive_unpacks_is_refused_even_when_replacing() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let pack = w.join("local/Pack");
+    std::fs::create_dir_all(pack.join("sub")).unwrap();
+    std::fs::create_dir_all(w.join("a")).unwrap();
+    std::fs::create_dir_all(w.join("b")).unwrap();
+    // The outer archive has a FILE called "sub".
+    std::fs::write(w.join("a/sub"), b"a file named sub").unwrap();
+    std::fs::write(w.join("b/x.txt"), b"inner").unwrap();
+    seven(
+        &w.join("a"),
+        &["a", "-tzip", "../local/Pack/outer.zip", "sub"],
+    );
+    seven(
+        &w.join("b"),
+        &["a", "-tzip", "../local/Pack/sub/inner.zip", "x.txt"],
+    );
+    let local = w.join("local");
+    for e in [e.clone().overwrite(true), e.clone()] {
+        let err = extract(&e, &local, "Pack", &local).await.unwrap_err();
+        assert!(matches!(err, ExtractError::ArchivesClash { .. }), "{err}");
+        assert_eq!(entries(&pack), ["outer.zip", "sub"]);
+        assert_eq!(entries(&pack.join("sub")), ["inner.zip"]);
+    }
+}
+
+/// One archive in a random layout: where it is, and its members' contents.
+type Layout = (String, Vec<(String, Vec<u8>)>);
+
+/// Everything under `dir`: path -> file contents, or None for a folder.
+fn snapshot(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    ) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            if e.file_type().unwrap().is_dir() {
+                out.insert(rel, None);
+                walk(root, &p, out);
+            } else {
+                out.insert(rel, Some(std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// dot's suggestion: random archive layouts in one folder (outputs in
+/// the same, nested and clashing places, existing files, replacing on and
+/// off). Every batch either lands in full or changes nothing at all.
+#[tokio::test]
+async fn random_layouts_land_fully_or_change_nothing() {
+    let Some(e) = extractor() else { return };
+    let mut seed: u64 = 0x5eed_5eed;
+    let mut rnd = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    const PLACES: [&str; 3] = ["", "sub", "sub/deep"];
+    const MEMBERS: [&str; 6] = ["x", "sub", "sub/x", "y", "deep/x", "sub/deep/x"];
+    let (mut landed, mut refused) = (0, 0);
+    let cases: u32 = std::env::var("SEEDSYNC_RANDOM_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    for case in 0..cases {
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        let pack = w.join("local/Pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let overwrite = rnd(2) == 1;
+        // Archives: (place, members with contents).
+        let mut archives: Vec<Layout> = Vec::new();
+        for a in 0..2 + rnd(2) {
+            let place = PLACES[rnd(3) as usize].to_owned();
+            let mut members: Vec<(String, Vec<u8>)> = Vec::new();
+            for _ in 0..1 + rnd(3) {
+                let m = MEMBERS[rnd(6) as usize];
+                // Within one archive a path can't be a file and a folder.
+                let clashes = members.iter().any(|(o, _)| {
+                    o == m || o.starts_with(&format!("{m}/")) || m.starts_with(&format!("{o}/"))
+                });
+                if !clashes {
+                    members.push((m.to_owned(), format!("v{}", rnd(2)).into_bytes()));
+                }
+            }
+            let src = w.join(format!("src{a}"));
+            for (m, data) in &members {
+                std::fs::create_dir_all(src.join(m).parent().unwrap()).unwrap();
+                std::fs::write(src.join(m), data).unwrap();
+            }
+            let dir = pack.join(&place);
+            std::fs::create_dir_all(&dir).unwrap();
+            let archive = dir.join(format!("a{a}.zip"));
+            let mut args = vec!["a", "-tzip", archive.to_str().unwrap()];
+            let tops: std::collections::BTreeSet<&str> = members
+                .iter()
+                .map(|(m, _)| m.split('/').next().unwrap())
+                .collect();
+            args.extend(tops.iter().copied());
+            seven(&src, &args);
+            archives.push((place, members));
+        }
+        // Sometimes a file is already there.
+        if rnd(3) == 0 {
+            let place = PLACES[rnd(3) as usize];
+            let m = MEMBERS[rnd(6) as usize];
+            let p = pack.join(place).join(m);
+            if !p.exists() && p.parent().unwrap().is_dir() {
+                std::fs::write(&p, b"already here").unwrap();
+            }
+        }
+        let before = snapshot(&pack);
+        let local = w.join("local");
+        let result = extract(&e.clone().overwrite(overwrite), &local, "Pack", &local).await;
+        let after = snapshot(&pack);
+        assert!(
+            !after.keys().any(|k| k.contains(".seedsync-extract")),
+            "case {case}: staging left: {after:?}"
+        );
+        match result {
+            Err(err) => {
+                refused += 1;
+                assert_eq!(
+                    before, after,
+                    "case {case}: refused ({err}) but changed things"
+                );
+            }
+            Ok(_) => {
+                landed += 1;
+                for (place, members) in &archives {
+                    for (m, data) in members {
+                        let rel = if place.is_empty() {
+                            m.clone()
+                        } else {
+                            format!("{place}/{m}")
+                        };
+                        assert_eq!(
+                            after.get(&rel),
+                            Some(&Some(data.clone())),
+                            "case {case} (overwrite {overwrite}): {rel} did not land"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("random layouts: {landed} landed in full, {refused} refused cleanly");
+    assert!(landed > 3 && refused > 3, "both outcomes must be exercised");
 }
