@@ -35,6 +35,10 @@ Fixes from a security and reliability review of 1.0.0.
   skip parts when it resumed, leave zeros there and still show as
   Downloaded. A file already damaged this way isn't repaired: delete it here
   and download it again.
+- **Going down to one connection no longer damages a half-done download.**
+  With lftp, a download stopped part-way and resumed with "Connections per
+  single file" or "Connections per file inside a folder" set to 1 kept gaps
+  in its files.
 - **Number settings save again.** Changing any number on the Settings page
   (the SSH port, connection counts, scan times, the web page port) failed
   with "error 422", and so did Test connection with a new port.
