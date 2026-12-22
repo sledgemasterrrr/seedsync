@@ -1,8 +1,12 @@
 //! Running 7-Zip or tar, with progress, stop and plain-English errors.
 
+use crate::links::remove_outward_links;
+use crate::moves::{self, Failure, Move};
+use crate::names::{self, CaseRules, Member};
 use crate::plan::Job;
+use crate::staging::{kept_files_in, make_staging, remove_abandoned, remove_tree};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -83,6 +87,21 @@ pub enum ExtractError {
         /// " (and N more)" when there are more.
         more: String,
     },
+    /// The output folder ignores case and the archive has two names that
+    /// are the same there: one would be lost.
+    #[error(
+        "{name} wasn't extracted because the extract folder ignores upper and lower case, so \
+         {first} and {second} would be the same file there. Extract to a folder on a disk that \
+         keeps them apart, such as a normal Linux disk"
+    )]
+    SameNameIgnoringCase {
+        /// Archive file name.
+        name: String,
+        /// The first name, as in the archive.
+        first: String,
+        /// The other one.
+        second: String,
+    },
     /// Anything else the extractor reported.
     #[error("Extracting {name} failed: {detail}")]
     Failed {
@@ -102,15 +121,15 @@ impl ExtractError {
     }
 }
 
-use seedsync_core::STAGING_PREFIX;
-
 /// Runs extractions with the programs found on this machine.
 ///
 /// Every archive is unpacked into a hidden staging folder next to its
 /// output first. Only when all archives of a request unpacked cleanly is
 /// anything moved into place, so a failure or stop never leaves half an
-/// extraction behind. Files that already exist are never replaced unless
-/// [`Extractor::overwrite`] is on (identical files don't count).
+/// extraction behind. If moving itself fails or is stopped, what was moved
+/// goes back. Files that already exist are never replaced unless
+/// [`Extractor::overwrite`] is on (identical files don't count). Links that
+/// lead outside the output folder are left out.
 #[derive(Debug, Clone)]
 pub struct Extractor {
     seven_zip: Option<PathBuf>,
@@ -184,7 +203,7 @@ impl Extractor {
         let mut cleaned = std::collections::HashSet::new();
         for job in jobs {
             if cleaned.insert(job.out_dir.clone()) {
-                remove_abandoned_staging(&job.out_dir);
+                remove_abandoned(&job.out_dir);
             }
         }
         for job in jobs {
@@ -198,15 +217,18 @@ impl Extractor {
                     break;
                 }
             };
+            let ignores_case = names::ignores_case(&staging);
             staged.push(Staged {
                 staging: staging.clone(),
                 out_dir: job.out_dir.clone(),
                 name: name.clone(),
+                ignores_case,
             });
             if let Err(e) = self
                 .unpack(
                     job,
                     &staging,
+                    ignores_case,
                     |p| {
                         // 100 only once everything is in place.
                         let overall = (base + weight * u64::from(p) / 100) * 100 / total;
@@ -223,8 +245,9 @@ impl Extractor {
             progress(u8::try_from((done * 100 / total).min(99)).unwrap_or(99));
         }
         let overwrite = self.overwrite;
+        let stopping = stop.clone();
         let outcome = tokio::task::spawn_blocking(move || match result {
-            Ok(()) => commit(&staged, overwrite),
+            Ok(()) => commit(&staged, overwrite, &|| *stopping.borrow()),
             Err(e) => {
                 discard(&staged);
                 Err(e)
@@ -256,11 +279,14 @@ impl Extractor {
     }
 
     /// Runs the extractor for one archive into the (empty) `staging`
-    /// folder.
+    /// folder. With `ignores_case`, an archive holding names that are the
+    /// same there is refused: the extractor would keep only one of them and
+    /// call it a success.
     async fn unpack(
         &self,
         job: &Job,
         staging: &Path,
+        ignores_case: bool,
         mut progress: impl FnMut(u8) + Send,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(), ExtractError> {
@@ -268,7 +294,7 @@ impl Extractor {
             return Err(ExtractError::Stopped);
         }
         let name = archive_name(job);
-        let mut cmd = if job.is_compressed_tar() {
+        let cmd = if job.is_compressed_tar() {
             let tar = self.tar.as_ref().ok_or(ExtractError::ToolMissing("tar"))?;
             let mut c = Command::new(tar);
             // GNU tar strips leading '/' and refuses '..' members by default;
@@ -279,12 +305,19 @@ impl Extractor {
                 .arg(&job.archive)
                 .arg("-C")
                 .arg(staging);
+            if ignores_case {
+                // Names what it extracts on stdout, unquoted.
+                c.args(["-v", "--quoting-style=literal"]);
+            }
             c
         } else {
             let seven = self
                 .seven_zip
                 .as_ref()
                 .ok_or(ExtractError::ToolMissing("7-Zip"))?;
+            if ignores_case {
+                refuse_case_clash(&name, &list_with_7z(seven, job, stop).await?)?;
+            }
             let mut c = Command::new(seven);
             // x: keep folders; -y: yes to all; -aos: never overwrite (the
             // staging folder starts empty; replacing real files is decided
@@ -299,78 +332,229 @@ impl Extractor {
                 .arg(&job.archive);
             c
         };
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => ExtractError::ToolMissing("7-Zip"),
-            _ => ExtractError::Failed {
-                name: name.clone(),
-                detail: e.to_string(),
-            },
-        })?;
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-        let err_reader = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(s) = stderr.as_mut() {
-                // Keep reading so the child never blocks on a full pipe.
-                let _ = s.read_to_end(&mut buf).await;
-            }
-            buf
-        });
-
-        let mut chunk = [0u8; 4096];
+        let is_tar = job.is_compressed_tar();
+        let mut tar_names = Vec::new();
         let mut pending = Vec::new();
         let mut last = None;
-        let status = loop {
-            tokio::select! {
-                read = async {
-                    match stdout.as_mut() {
-                        Some(s) => s.read(&mut chunk).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match read {
-                        Ok(0) | Err(_) => stdout = None,
-                        Ok(n) => {
-                            pending.extend_from_slice(&chunk[..n]);
-                            if let Some(p) = last_percent(&pending)
-                                && last != Some(p)
-                            {
-                                last = Some(p);
-                                progress(p);
-                            }
-                            // Only the tail can hold a partial number.
-                            if pending.len() > 64 {
-                                pending.drain(..pending.len() - 16);
-                            }
-                        }
-                    }
+        let (status, stderr_text) = run_tool(
+            cmd,
+            &name,
+            |bytes| {
+                if is_tar {
+                    // File names, not percentages.
+                    tar_names.extend_from_slice(bytes);
+                    return;
                 }
-                status = child.wait() => break status,
-                changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() {
-                        let _ = child.kill().await;
-                        return Err(ExtractError::Stopped);
-                    }
+                pending.extend_from_slice(bytes);
+                if let Some(p) = last_percent(&pending)
+                    && last != Some(p)
+                {
+                    last = Some(p);
+                    progress(p);
                 }
-            }
+                // Only the tail can hold a partial number.
+                if pending.len() > 64 {
+                    pending.drain(..pending.len() - 16);
+                }
+            },
+            stop,
+        )
+        .await?;
+        if ignores_case && is_tar {
+            // First, because a clash can also be why tar failed.
+            refuse_case_clash(&name, &names::parse_tar_listing(&tar_names))?;
+        }
+        let ok = if is_tar {
+            status.success()
+        } else {
+            seven_zip_ok(status.code(), &stderr_text)
         };
-        let stderr_text =
-            String::from_utf8_lossy(&err_reader.await.unwrap_or_default()).into_owned();
-        let status = status.map_err(|e| ExtractError::Failed {
-            name: name.clone(),
-            detail: e.to_string(),
-        })?;
-        // 7-Zip: 0 = ok, 1 = warnings only (files still extracted).
-        let ok = status.success() || (!job.is_compressed_tar() && status.code() == Some(1));
         if ok {
+            if !is_tar
+                && stderr_text.contains(SKIPPED_LINK)
+                && let Some(seven) = &self.seven_zip
+            {
+                let members = list_with_7z(seven, job, stop).await?;
+                remove_link_placeholders(staging, &members, &stderr_text)
+                    .map_err(|e| classify_io(&name, staging, &e))?;
+            }
+            let said = tidy(&stderr_text);
+            if !stderr_text.trim().is_empty() {
+                tracing::warn!(archive = %name, %said, "the extractor left something out");
+            }
+            let empty = std::fs::read_dir(staging)
+                .map_err(|e| ExtractError::io(staging, &e))?
+                .next()
+                .is_none();
+            if empty && !stderr_text.trim().is_empty() {
+                return Err(ExtractError::Failed {
+                    name,
+                    detail: format!("nothing in it could be extracted. {said}"),
+                });
+            }
+            if empty {
+                tracing::warn!(archive = %name, "the archive has nothing in it");
+            }
             progress(100);
             return Ok(());
         }
         Err(classify(&name, &stderr_text))
+    }
+}
+
+/// Runs an extractor to its end, or kills it when `stop` turns true.
+/// `on_stdout` gets its output as it comes. Returns how it exited and what
+/// it wrote to stderr.
+async fn run_tool(
+    mut cmd: Command,
+    name: &str,
+    mut on_stdout: impl FnMut(&[u8]) + Send,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<(ExitStatus, String), ExtractError> {
+    let failed = |e: std::io::Error| ExtractError::Failed {
+        name: name.to_owned(),
+        detail: e.to_string(),
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ExtractError::ToolMissing("7-Zip"),
+        _ => failed(e),
+    })?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let err_reader = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr.as_mut() {
+            // Keep reading so the child never blocks on a full pipe.
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let mut chunk = [0u8; 4096];
+    let status = loop {
+        tokio::select! {
+            read = async {
+                match stdout.as_mut() {
+                    Some(s) => s.read(&mut chunk).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match read {
+                    Ok(0) | Err(_) => stdout = None,
+                    Ok(n) => on_stdout(&chunk[..n]),
+                }
+            }
+            status = child.wait() => break status,
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    let _ = child.kill().await;
+                    return Err(ExtractError::Stopped);
+                }
+            }
+        }
+    };
+    // It can exit with its last output still unread in the pipe.
+    if let Some(s) = stdout.as_mut() {
+        while let Ok(n) = s.read(&mut chunk).await
+            && n > 0
+        {
+            on_stdout(&chunk[..n]);
+        }
+    }
+    let stderr = String::from_utf8_lossy(&err_reader.await.unwrap_or_default()).into_owned();
+    Ok((status.map_err(failed)?, stderr))
+}
+
+/// Lists an archive's entries, for what 7-Zip unpacks.
+async fn list_with_7z(
+    seven: &Path,
+    job: &Job,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Vec<Member>, ExtractError> {
+    let name = archive_name(job);
+    let mut cmd = Command::new(seven);
+    cmd.args(["l", "-slt", "-ba", "-p-", "-sccUTF-8", "-bse2", "--"])
+        .arg(&job.archive);
+    let mut listing = Vec::new();
+    let (status, errors) = run_tool(cmd, &name, |b| listing.extend_from_slice(b), stop).await?;
+    // 1 = warnings only.
+    if !matches!(status.code(), Some(0 | 1)) {
+        return Err(classify(&name, &errors));
+    }
+    Ok(names::parse_7z_listing(&String::from_utf8_lossy(&listing)))
+}
+
+/// How 7-Zip starts the line for a link it left out because it leads
+/// outside. The link and its target follow, separated by " : ".
+const SKIPPED_LINK: &str = "ERROR: Dangerous link path was ignored : ";
+
+/// Whether 7-Zip extracted all it should: 0 = ok, 1 = warnings only (files
+/// still extracted), 2 = errors, fine if they are all about links it left
+/// out. No code means it was killed, whatever it said before that.
+fn seven_zip_ok(code: Option<i32>, stderr: &str) -> bool {
+    match code {
+        Some(0 | 1) => true,
+        Some(2) => {
+            let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+            let first = lines.next();
+            first
+                .into_iter()
+                .chain(lines)
+                .all(|l| l.starts_with(SKIPPED_LINK))
+                && first.is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Newer versions of 7-Zip (26.00 does, 23.01 doesn't) leave an empty file
+/// where they left out a link. It isn't in the archive, so it goes: only
+/// where the archive has a link, and nothing else, by exactly that name, and
+/// 7-Zip said it left that one out.
+fn remove_link_placeholders(
+    staging: &Path,
+    members: &[Member],
+    stderr: &str,
+) -> std::io::Result<()> {
+    let said: Vec<&str> = stderr
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(SKIPPED_LINK))
+        .collect();
+    let others: std::collections::HashSet<&Path> = members
+        .iter()
+        .filter(|m| !m.is_link)
+        .map(|m| m.path.as_path())
+        .collect();
+    for link in members.iter().filter(|m| m.is_link) {
+        let start = format!("{} : ", link.path.display());
+        let plain = link
+            .path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !plain || others.contains(link.path.as_path()) {
+            continue;
+        }
+        let path = staging.join(&link.path);
+        if said.iter().any(|l| l.starts_with(&start))
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0)
+        {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn refuse_case_clash(name: &str, members: &[Member]) -> Result<(), ExtractError> {
+    match names::case_clash(members) {
+        None => Ok(()),
+        Some((first, second)) => Err(ExtractError::SameNameIgnoringCase {
+            name: name.to_owned(),
+            first: first.display().to_string(),
+            second: second.display().to_string(),
+        }),
     }
 }
 
@@ -388,73 +572,32 @@ struct Staged {
     staging: PathBuf,
     out_dir: PathBuf,
     name: String,
-}
-
-/// Removes staging folders left in `out_dir` by a process that is gone
-/// (a crash or a kill mid-extraction). Folders of this process, and of any
-/// process still running, are live work and stay.
-fn remove_abandoned_staging(out_dir: &Path) {
-    let Ok(dir) = std::fs::read_dir(out_dir) else {
-        return;
-    };
-    for entry in dir.flatten() {
-        let name = entry.file_name();
-        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(STAGING_PREFIX)) else {
-            continue;
-        };
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let owner = rest.split('-').next().and_then(|p| p.parse::<u32>().ok());
-        let abandoned = match owner {
-            Some(pid) => pid != std::process::id() && !process_alive(pid),
-            // Not a name we make; leave it alone.
-            None => false,
-        };
-        if abandoned {
-            tracing::info!(path = %entry.path().display(), "removing an abandoned staging folder");
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-/// True if a process with this id exists (Linux: /proc; elsewhere we
-/// can't tell, so assume it does and keep its folder).
-fn process_alive(pid: u32) -> bool {
-    let proc = Path::new("/proc");
-    !proc.is_dir() || proc.join(pid.to_string()).exists()
-}
-
-/// Creates a fresh, empty staging folder inside `out_dir` (same file
-/// system, so moving into place is a rename).
-fn make_staging(out_dir: &Path) -> std::io::Result<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    std::fs::create_dir_all(out_dir)?;
-    loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = out_dir.join(format!("{STAGING_PREFIX}{}-{n}", std::process::id()));
-        match std::fs::create_dir(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            other => return other.map(|()| path),
-        }
-    }
+    /// `out_dir` treats names that differ only by case as the same.
+    ignores_case: bool,
 }
 
 fn discard(staged: &[Staged]) {
     for s in staged {
-        if let Err(e) = std::fs::remove_dir_all(&s.staging)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(path = %s.staging.display(), error = %e, "could not remove a staging folder");
-        }
+        remove_tree(&s.staging);
     }
 }
 
-/// Moves every staged tree into place. First checks all of them for files
+/// Moves every staged tree into place. First removes links that lead outside
+/// the output folder, then checks all of them for files
 /// that would be replaced; unless `overwrite` is on, any such file stops
-/// the whole extraction before anything moves.
-fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
+/// the whole extraction before anything moves. A failure while moving, or
+/// `stopped` turning true, takes back every move.
+fn commit(
+    staged: &[Staged],
+    overwrite: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(), ExtractError> {
+    for s in staged {
+        if let Err(e) = drop_outward_links(s) {
+            discard(staged);
+            return Err(e);
+        }
+    }
     let mut conflicts = Vec::new();
     for s in staged {
         if let Err(e) = find_conflicts(&s.staging, &s.out_dir, Path::new(""), &mut conflicts) {
@@ -468,11 +611,14 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
     // undo the other, or remove the folder another is staged in), so it is
     // refused even when replacing is on, before anything moves.
     let mut clashes = Vec::new();
-    if let Err(e) = batch_clashes(staged, &mut clashes) {
-        discard(staged);
-        let first = &staged[0];
-        return Err(classify_io(&first.name, &first.out_dir, &e));
-    }
+    let layout = match batch_clashes(staged, &mut clashes) {
+        Ok(l) => l,
+        Err(e) => {
+            discard(staged);
+            let first = &staged[0];
+            return Err(classify_io(&first.name, &first.out_dir, &e));
+        }
+    };
     if !clashes.is_empty() {
         discard(staged);
         clashes.sort();
@@ -486,12 +632,23 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
             .iter()
             .map(|s| s.out_dir.as_path())
             .min_by_key(|p| p.components().count());
-        let path = base
-            .and_then(|b| clashes[0].strip_prefix(b).ok())
-            .unwrap_or(&clashes[0]);
+        let show = |p: &Path| {
+            base.and_then(|b| p.strip_prefix(b).ok())
+                .unwrap_or(p)
+                .display()
+                .to_string()
+        };
+        let (path, other) = &clashes[0];
+        let mut path_text = show(path);
+        if path != other {
+            path_text = format!(
+                "{path_text} (the same as {} in a folder that ignores upper and lower case)",
+                show(other)
+            );
+        }
         return Err(ExtractError::ArchivesClash {
             name: staged.first().map(|s| s.name.clone()).unwrap_or_default(),
-            path: path.display().to_string(),
+            path: path_text,
             more,
         });
     }
@@ -510,59 +667,183 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
             more,
         });
     }
-    for s in staged {
-        let moved = move_tree(&s.staging, &s.out_dir, overwrite)
-            .and_then(|()| std::fs::remove_dir(&s.staging));
-        if let Err(e) = moved {
+    let mut plan = Plan {
+        layout,
+        overwrite,
+        made: std::collections::HashSet::new(),
+        moves: Vec::new(),
+        archives: Vec::new(),
+    };
+    for (i, s) in staged.iter().enumerate() {
+        if let Err(e) = plan.add(&s.staging, &s.out_dir, i, &s.out_dir, false) {
             discard(staged);
+            if e.kind() == std::io::ErrorKind::Other {
+                // Not from the disk: a folder that must not be replaced.
+                return Err(ExtractError::Failed {
+                    name: s.name.clone(),
+                    detail: e.to_string(),
+                });
+            }
             return Err(classify_io(&s.name, &s.out_dir, &e));
         }
+    }
+    let result = moves::run(&plan.moves, stopped);
+    // Only what never left them is in the staging folders: identical files,
+    // merged folders and, after a failure, files that weren't moved yet.
+    discard(staged);
+    let explain = |i: usize, e: &std::io::Error| {
+        let s = &staged[plan.archives[i]];
+        if stopped() {
+            ExtractError::Stopped
+        } else {
+            classify_io(&s.name, &s.out_dir, e)
+        }
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(Failure::Undone(i, e)) => Err(explain(i, &e)),
+        Err(Failure::Halfway(i, e, second, folders)) => {
+            let what = format!(
+                "{}. Putting everything back stopped halfway ({second}), so some extracted files \
+                 may be in the extract folder",
+                explain(i, &e)
+            );
+            Err(kept_failure(&staged[plan.archives[i]].name, what, &folders))
+        }
+        Err(Failure::Unsaved(e, folders)) => {
+            let what = format!(
+                "the files are extracted, but it isn't sure that they are safely on the disk ({e})"
+            );
+            Err(kept_failure(&staged[0].name, what, &folders))
+        }
+    }
+}
+
+/// An error that says which protected folders are left.
+fn kept_failure(name: &str, mut detail: String, folders: &[PathBuf]) -> ExtractError {
+    for f in folders {
+        detail += &format!(
+            ". Files that were set aside are kept in {}; original-names.txt in it says where they \
+             belong",
+            f.display()
+        );
+    }
+    tracing::error!(%detail, "an extraction left files in a protected folder");
+    ExtractError::Failed {
+        name: name.to_owned(),
+        detail,
+    }
+}
+
+/// Leaves out links that lead outside the output folder (the log says
+/// which). An archive with nothing else in it is an error, not a success.
+fn drop_outward_links(s: &Staged) -> Result<(), ExtractError> {
+    let io = |e: std::io::Error| classify_io(&s.name, &s.out_dir, &e);
+    let removed = remove_outward_links(&s.staging, &s.out_dir).map_err(io)?;
+    let Some(first) = removed.first() else {
+        return Ok(());
+    };
+    tracing::warn!(
+        archive = %s.name, link = %first.display(), count = removed.len(),
+        "left out links that point outside the extract folder"
+    );
+    if std::fs::read_dir(&s.staging).map_err(io)?.next().is_none() {
+        return Err(ExtractError::Failed {
+            name: s.name.clone(),
+            detail: "it only holds links that point outside the extract folder".into(),
+        });
     }
     Ok(())
 }
 
+/// What fills a final path.
+struct Seen {
+    staged: PathBuf,
+    to: PathBuf,
+    is_dir: bool,
+}
+
+/// Everything a batch puts in place, by [`names::key`]: the first archive's
+/// spelling of each path.
+struct Layout {
+    seen: std::collections::HashMap<Vec<u8>, Seen>,
+    rules: CaseRules,
+}
+
+impl Layout {
+    /// Where `name` goes in `dst`: spelled as the first archive that has it
+    /// did. `Show` and `show` are one folder where case is ignored, but a
+    /// network share can go on saying for a second that `show` isn't there
+    /// after `Show` was made, so the disk can't be asked.
+    fn target(&self, dst: &Path, name: &std::ffi::OsStr) -> PathBuf {
+        let to = dst.join(name);
+        match self.seen.get(&self.rules.key(&to)) {
+            Some(s) => dst.join(s.to.file_name().unwrap_or(name)),
+            None => to,
+        }
+    }
+}
+
 /// Final paths that two staged trees of one batch would both fill with
-/// different things (different files, or a file and a folder). Folders
-/// merge; identical files don't count.
-fn batch_clashes(staged: &[Staged], out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// different things (different files, or a file and a folder), each with
+/// the other archive's path for it. Folders merge; identical files don't
+/// count. Names are compared the way the disk they go to does.
+fn batch_clashes(staged: &[Staged], out: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<Layout> {
     fn walk(
         src: &Path,
         dst: &Path,
-        seen: &mut std::collections::HashMap<PathBuf, (PathBuf, bool)>,
-        out: &mut Vec<PathBuf>,
+        rules: &CaseRules,
+        seen: &mut std::collections::HashMap<Vec<u8>, Seen>,
+        out: &mut Vec<(PathBuf, PathBuf)>,
     ) -> std::io::Result<()> {
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             let from = entry.path();
             let to = dst.join(entry.file_name());
             let is_dir = entry.file_type()?.is_dir();
-            match seen.get(&to) {
+            let key = rules.key(&to);
+            match seen.get(&key) {
                 None => {
-                    seen.insert(to.clone(), (from.clone(), is_dir));
+                    seen.insert(
+                        key,
+                        Seen {
+                            staged: from.clone(),
+                            to: to.clone(),
+                            is_dir,
+                        },
+                    );
                 }
-                Some((_, true)) if is_dir => {}
-                Some((other, false)) if !is_dir && same_content(other, &from)? => {}
-                Some(_) => out.push(to.clone()),
+                Some(s) if s.is_dir && is_dir => {}
+                Some(s) if !s.is_dir && !is_dir && same_entry(&s.staged, &from)? => {}
+                Some(s) => out.push((to.clone(), s.to.clone())),
             }
             if is_dir {
-                walk(&from, &to, seen, out)?;
+                walk(&from, &to, rules, seen, out)?;
             }
         }
         Ok(())
     }
+    let rules = CaseRules::new(staged.iter().map(|s| (s.out_dir.as_path(), s.ignores_case)));
     let mut seen = std::collections::HashMap::new();
     // Every output folder (and the folders above it) must stay a folder:
     // a file from another archive there would replace the folder this
     // archive is staged in.
     for s in staged {
         for dir in s.out_dir.ancestors() {
-            seen.insert(dir.to_path_buf(), (s.staging.clone(), true));
+            seen.insert(
+                rules.key(dir),
+                Seen {
+                    staged: s.staging.clone(),
+                    to: dir.to_path_buf(),
+                    is_dir: true,
+                },
+            );
         }
     }
     for s in staged {
-        walk(&s.staging, &s.out_dir, &mut seen, out)?;
+        walk(&s.staging, &s.out_dir, &rules, &mut seen, out)?;
     }
-    Ok(())
+    Ok(Layout { seen, rules })
 }
 
 /// Paths (relative to the output folder) that exist and differ from what
@@ -583,51 +864,94 @@ fn find_conflicts(
         let rel = rel.join(entry.file_name());
         if kind.is_dir() && existing.is_dir() {
             find_conflicts(&entry.path(), &target, &rel, out)?;
-        } else if !(kind.is_file() && existing.is_file() && same_content(&entry.path(), &target)?) {
+        } else if !same_entry(&entry.path(), &target)? {
             out.push(rel);
         }
     }
     Ok(())
 }
 
-/// Moves `src`'s contents into `dst`, merging folders. Identical files are
-/// left as they are; different ones are replaced (only reached with
-/// overwrite on, or when nothing conflicts).
-fn move_tree(src: &Path, dst: &Path, overwrite: bool) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        let kind = entry.file_type()?;
-        match symlink_meta(&to)? {
-            None => std::fs::rename(&from, &to)?,
-            Some(m) if kind.is_dir() && m.is_dir() => {
-                move_tree(&from, &to, overwrite)?;
-                std::fs::remove_dir(&from)?;
-            }
-            Some(m) if kind.is_file() && m.is_file() && same_content(&from, &to)? => {
-                std::fs::remove_file(&from)?;
-            }
-            Some(_) if !overwrite => {
-                // Appeared after the check: never replace it silently.
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("{} already exists", to.display()),
-                ));
-            }
-            Some(m) => {
-                if m.is_dir() {
-                    std::fs::remove_dir_all(&to)?;
-                } else if kind.is_dir() {
-                    std::fs::remove_file(&to)?;
+/// Works out every move before the first one is made.
+struct Plan {
+    layout: Layout,
+    overwrite: bool,
+    /// Keys of the folders the moves so far bring in. What the disk has at
+    /// those places now no longer counts.
+    made: std::collections::HashSet<Vec<u8>>,
+    moves: Vec<Move>,
+    /// Which archive each move is for.
+    archives: Vec<usize>,
+}
+
+impl Plan {
+    /// Plans moving `src`'s contents into the folder `dst`, merging folders.
+    /// Identical files stay where they are; different ones are replaced
+    /// (only reached with overwrite on, or when nothing conflicts). `fresh`:
+    /// `dst` is a folder brought in by an earlier move.
+    fn add(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        archive: usize,
+        out_dir: &Path,
+        fresh: bool,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let from = entry.path();
+            let is_dir = entry.file_type()?.is_dir();
+            let to = self.layout.target(dst, &entry.file_name());
+            let key = self.layout.rules.key(&to);
+            // An earlier archive has the same: a folder to merge with, or an
+            // identical file (anything else was refused).
+            let earlier = self.layout.seen.get(&key).is_some_and(|s| s.staged != from);
+            let fresh = fresh || self.made.contains(&key);
+            if fresh && earlier {
+                if is_dir {
+                    self.add(&from, &to, archive, out_dir, true)?;
                 }
-                // A file replaces a file in one step.
-                std::fs::rename(&from, &to)?;
+                continue;
             }
+            let existing = if fresh { None } else { symlink_meta(&to)? };
+            let replace = match existing {
+                Some(m) if is_dir && m.is_dir() => {
+                    self.add(&from, &to, archive, out_dir, false)?;
+                    continue;
+                }
+                Some(_) if same_entry(&from, &to)? => continue,
+                // Moved in by an earlier archive, once its turn comes.
+                _ if earlier => continue,
+                None => false,
+                Some(m) if self.overwrite => {
+                    // The folder goes, and all in it.
+                    if m.is_dir()
+                        && let Some(kept) = kept_files_in(&to)?
+                    {
+                        return Err(moves::kept_error(&kept));
+                    }
+                    true
+                }
+                // Appeared after the check: never replace it unasked.
+                Some(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("{} already exists", to.display()),
+                    ));
+                }
+            };
+            if is_dir {
+                self.made.insert(key);
+            }
+            self.moves.push(Move {
+                from,
+                to,
+                replace,
+                out_dir: out_dir.to_path_buf(),
+            });
+            self.archives.push(archive);
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn symlink_meta(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
@@ -636,6 +960,17 @@ fn symlink_meta(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// True if both are regular files with the same bytes, or links to the same
+/// place. Links are never followed, and nothing else (folders, pipes) counts
+/// as the same.
+fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (ma, mb) = (std::fs::symlink_metadata(a)?, std::fs::symlink_metadata(b)?);
+    if ma.is_symlink() && mb.is_symlink() {
+        return Ok(std::fs::read_link(a)? == std::fs::read_link(b)?);
+    }
+    Ok(ma.is_file() && mb.is_file() && same_content(a, b)?)
 }
 
 /// True if two regular files hold the same bytes.
@@ -765,6 +1100,7 @@ fn tidy(stderr: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -775,6 +1111,296 @@ mod tests {
         );
         assert_eq!(last_percent(b"no numbers"), None);
         assert_eq!(last_percent(b"100%"), Some(100));
+    }
+
+    #[test]
+    fn archives_clash_by_case_only_where_case_is_ignored() {
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("Out");
+        let staged = |ignores_case| {
+            // Two archives for Out/CD1 and Out/cd1: Info.txt and INFO.txt.
+            [("one", "CD1", "Info.txt"), ("two", "cd1", "INFO.txt")].map(|(name, dir, file)| {
+                let staging = work.path().join(name);
+                std::fs::create_dir_all(&staging).unwrap();
+                std::fs::write(staging.join(file), name).unwrap();
+                std::fs::create_dir_all(out.join(dir)).unwrap();
+                Staged {
+                    staging,
+                    out_dir: out.join(dir),
+                    name: name.to_owned(),
+                    ignores_case,
+                }
+            })
+        };
+        let clashes = |ignores_case| {
+            let mut found = Vec::new();
+            batch_clashes(&staged(ignores_case), &mut found).unwrap();
+            found
+        };
+        assert_eq!(clashes(false), []);
+        let pair = (out.join("cd1/INFO.txt"), out.join("CD1/Info.txt"));
+        assert_eq!(clashes(true), [pair]);
+        let err = commit(&staged(true), true, &|| false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("INFO.txt (the same as Info.txt in a folder that ignores"),
+            "{err}"
+        );
+        assert!(
+            tree(&out).values().all(Option::is_none),
+            "nothing may move in"
+        );
+    }
+
+    /// On a normal disk `show` really isn't there after `Show` was made,
+    /// which is what a network share can claim for a moment.
+    #[test]
+    fn folders_that_differ_by_case_merge_without_asking_the_disk() {
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let staged = [("one", "Show/Sub/a"), ("two", "show/sub/b")].map(|(name, file)| {
+            let staging = work.path().join(name);
+            let file = staging.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, name).unwrap();
+            Staged {
+                staging,
+                out_dir: out.clone(),
+                name: name.to_owned(),
+                ignores_case: true,
+            }
+        });
+        commit(&staged, false, &|| false).unwrap();
+        assert_eq!(std::fs::read(out.join("Show/Sub/a")).unwrap(), b"one");
+        assert_eq!(std::fs::read(out.join("Show/Sub/b")).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    }
+
+    /// Every path under `dir`, with a file's contents.
+    fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut all = std::collections::BTreeMap::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let is_dir = e.file_type().unwrap().is_dir();
+                all.insert(
+                    e.path(),
+                    (!is_dir).then(|| std::fs::read(e.path()).unwrap()),
+                );
+                if is_dir {
+                    stack.push(e.path());
+                }
+            }
+        }
+        all
+    }
+
+    /// Stopped before each move in turn, with files, folders and a link
+    /// being replaced: the output folder is as it was every time. On a
+    /// normal disk, and on those in `SEEDSYNC_TEST_CASELESS_DIRS` (SMB in CI).
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_at_any_point_of_the_move_changes_nothing() {
+        stop_at_every_move(&std::env::temp_dir());
+        if let Some(roots) = std::env::var_os("SEEDSYNC_TEST_CASELESS_DIRS") {
+            std::env::split_paths(&roots).for_each(|r| stop_at_every_move(&r));
+        }
+    }
+
+    /// A folder that holds the only copy of something isn't replaced.
+    #[test]
+    fn a_folder_with_kept_files_is_not_replaced() {
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("out");
+        let inner = out.join("Show/Season");
+        let kept = crate::staging::make_backup(&inner).unwrap();
+        std::fs::create_dir(kept.join("old")).unwrap();
+        std::fs::write(kept.join("old/0"), "only copy").unwrap();
+        let extract = || {
+            let staging = make_staging(&out).unwrap();
+            std::fs::write(staging.join("Show"), "new").unwrap();
+            std::fs::write(staging.join("another"), "new").unwrap();
+            let staged = [Staged {
+                staging,
+                out_dir: out.clone(),
+                name: "a.zip".to_owned(),
+                ignores_case: false,
+            }];
+            commit(&staged, true, &|| false)
+        };
+        let before = tree(&out);
+        let e = extract().unwrap_err().to_string();
+        assert!(e.contains(kept.to_str().unwrap()), "{e}");
+        assert_eq!(tree(&out), before);
+        // Once the files are taken out, the empty folder is no obstacle.
+        std::fs::remove_file(kept.join("old/0")).unwrap();
+        extract().unwrap();
+        assert_eq!(std::fs::read(out.join("Show")).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    fn stop_at_every_move(root: &Path) {
+        for steps in 0.. {
+            let work = tempfile::tempdir_in(root).unwrap();
+            let out = work.path().join("out");
+            let write = |p: PathBuf, text: &str| {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, text).unwrap();
+            };
+            for (file, text) in [
+                ("same", "same"),
+                ("old.txt", "old"),
+                ("was-a-folder/deep/x", "x"),
+                ("was-a-file", "file"),
+                ("Show/kept", "kept"),
+                // Named like the list in a protected folder.
+                ("original-names.txt", "mine"),
+            ] {
+                write(out.join(file), text);
+            }
+            // Some network shares have no links.
+            let has_link = std::os::unix::fs::symlink("same", out.join("was-a-link")).is_ok();
+            let before = tree(&out);
+            let staged = [
+                ("one", vec!["same", "old.txt", "was-a-folder", "Show/new"]),
+                (
+                    "two",
+                    vec![
+                        "was-a-file/y",
+                        "was-a-link",
+                        "Show/more/z",
+                        "original-names.txt/in",
+                    ],
+                ),
+            ]
+            .map(|(name, files)| {
+                let staging = make_staging(&out).unwrap();
+                for f in files {
+                    write(staging.join(f), if f == "same" { "same" } else { "new" });
+                }
+                Staged {
+                    staging,
+                    out_dir: out.clone(),
+                    name: name.to_owned(),
+                    ignores_case: false,
+                }
+            });
+            let left = std::cell::Cell::new(steps);
+            let stopped = || {
+                left.set(left.get() - 1);
+                left.get() < 0
+            };
+            match commit(&staged, true, &stopped) {
+                Err(e) => {
+                    assert!(matches!(e, ExtractError::Stopped), "{e}");
+                    assert_eq!(tree(&out), before, "stopped after {steps} steps");
+                    assert_eq!(out.join("was-a-link").is_symlink(), has_link);
+                }
+                Ok(()) => {
+                    // Asked before writing each of the 10 new files, folders
+                    // and links to disk, and before each of the 7 moves (all
+                    // but the identical file).
+                    assert_eq!(steps, 17, "every step must have been tried");
+                    let read = |f: &str| std::fs::read_to_string(out.join(f)).unwrap();
+                    for f in [
+                        "old.txt",
+                        "was-a-folder",
+                        "was-a-file/y",
+                        "Show/more/z",
+                        "original-names.txt/in",
+                    ] {
+                        assert_eq!(read(f), "new", "{f}");
+                    }
+                    assert_eq!(read("same"), "same");
+                    assert_eq!(read("Show/kept"), "kept");
+                    let names = tree(&out);
+                    assert!(
+                        !names
+                            .keys()
+                            .any(|p| p.to_string_lossy().contains(".seedsync"))
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_skipped_links_are_forgiven() {
+        let link = format!("{SKIPPED_LINK}esc : ../OUT\n");
+        assert!(seven_zip_ok(Some(2), &link));
+        assert!(seven_zip_ok(Some(2), &format!("\n{link}{link}")));
+        assert!(!seven_zip_ok(Some(2), ""));
+        let other = format!("{link}ERROR: CRC Failed : Dangerous link path was ignored : x\n");
+        assert!(!seven_zip_ok(Some(2), &other));
+        // Killed, or a crash, after saying it.
+        assert!(!seven_zip_ok(None, &link));
+        assert!(!seven_zip_ok(None, ""));
+        assert!(!seven_zip_ok(Some(255), &link));
+        assert!(seven_zip_ok(Some(0), "") && seven_zip_ok(Some(1), "WARNING: x"));
+    }
+
+    #[test]
+    fn empty_files_of_the_archive_are_never_taken_for_a_left_out_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = |path: &str, is_link| Member {
+            path: path.into(),
+            is_dir: false,
+            is_link,
+        };
+        // "a" is a real empty file; the link is called "a : b". "twice" is
+        // in the archive as a link and as a file.
+        let members = [
+            member("a", false),
+            member("a : b", true),
+            member("twice", true),
+            member("twice", false),
+            member("fine", true),
+        ];
+        for f in ["a", "a : b", "twice", "fine"] {
+            std::fs::write(dir.path().join(f), b"").unwrap();
+        }
+        let said = format!("{SKIPPED_LINK}a : b : ../x\n{SKIPPED_LINK}twice : ../x\n");
+        remove_link_placeholders(dir.path(), &members, &said).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["a", "fine", "twice"]);
+    }
+
+    /// The disk fills up between unpacking and moving: the list of replaced
+    /// files can't be written, and undoing needs no space.
+    #[test]
+    fn a_disk_full_while_moving_changes_nothing() {
+        let Some(small) = std::env::var_os("SEEDSYNC_TEST_SMALL_DISK") else {
+            eprintln!("skipping: SEEDSYNC_TEST_SMALL_DISK not set");
+            return;
+        };
+        let work = tempfile::tempdir_in(small).unwrap();
+        let out = work.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("old.txt"), b"old").unwrap();
+        let before = tree(&out);
+        let staged = [("one", "new.txt"), ("two", "old.txt")].map(|(name, file)| {
+            let staging = make_staging(&out).unwrap();
+            std::fs::write(staging.join(file), b"new").unwrap();
+            Staged {
+                staging,
+                out_dir: out.clone(),
+                name: name.to_owned(),
+                ignores_case: false,
+            }
+        });
+        let mut filler = std::fs::File::create(work.path().join("filler")).unwrap();
+        while std::io::Write::write_all(&mut filler, &[1; 4096]).is_ok() {}
+        let err = commit(&staged, true, &|| false).unwrap_err();
+        assert!(matches!(err, ExtractError::DiskFull(_)), "{err}");
+        assert_eq!(tree(&out), before);
     }
 
     #[test]

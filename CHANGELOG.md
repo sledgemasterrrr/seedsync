@@ -50,6 +50,9 @@ are, and half-finished downloads carry on.
   as a `seedsync` system user instead of suggesting root. Upgrades of the
   `.deb` keep `0.0.0.0` and the user chosen before. The Docker image still
   answers on every address.
+- **Extracted archives can't leave links to other places.** Links in an
+  archive that point outside the extract folder are left out, for every
+  format; the rest is extracted and the log names what was left out.
 
 ### Fixed: downloads
 
@@ -75,11 +78,28 @@ are, and half-finished downloads carry on.
   file instead of starting over and leaving it behind.
 - **Stop works right after a download starts.** For a moment it was refused
   because the page still had the old state.
+
+### Fixed: extraction
+
 - **Extraction never leaves half-written or silently replaced files.**
   Archives unpack into a hidden work folder and are moved in only when
-  complete. Existing files with different contents stop the extraction with
+  complete; if that last step fails or is stopped, everything goes back to
+  how it was. Existing files with different contents stop the extraction with
   a clear message, unless the new **Replace existing files when extracting**
   setting is on.
+- **Extracting to a folder that ignores upper and lower case loses
+  nothing.** On such folders (many SMB shares), `README` and `readme` are the
+  same file. Archives holding both used to lose one without a word; now
+  nothing is extracted and the message says why. Folders that keep them
+  apart work as before.
+- **Files set aside are never lost.** After a crash, or an undo that couldn't
+  finish, a hidden folder named `.seedsync-extract-backup-...` can stay in
+  the extract folder. It holds the files that were set aside, and
+  `original-names.txt` in it says where each one belongs. While it has files
+  in it, SeedSync won't delete or replace the folder it is in.
+- **Good to know:** on SMB, NFS and Unraid user shares, undoing a failed
+  extraction can remove a change someone made to a just-extracted file, if
+  its size and modification time stayed the same.
 
 ### Fixed: settings and web page
 
