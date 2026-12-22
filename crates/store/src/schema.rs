@@ -59,7 +59,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
 /// The schema version this build writes.
 pub(crate) const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
-pub(crate) fn migrate(conn: &mut Connection, path: &Path) -> Result<(), StoreError> {
+/// The file's schema version, refused if a newer SeedSync wrote it.
+pub(crate) fn check_version(conn: &Connection, path: &Path) -> Result<i64, StoreError> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if current > SCHEMA_VERSION {
         return Err(StoreError::TooNew {
@@ -68,6 +69,11 @@ pub(crate) fn migrate(conn: &mut Connection, path: &Path) -> Result<(), StoreErr
             supported: SCHEMA_VERSION,
         });
     }
+    Ok(current)
+}
+
+pub(crate) fn migrate(conn: &mut Connection, path: &Path) -> Result<(), StoreError> {
+    let current = check_version(conn, path)?;
     if (1..SCHEMA_VERSION).contains(&current) && path != Path::new(":memory:") {
         // Older SeedSync refuses a newer database, so going back needs the
         // file as it was: saved first, or nothing is changed.

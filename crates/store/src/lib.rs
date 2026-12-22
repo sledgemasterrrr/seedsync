@@ -150,6 +150,20 @@ impl Store {
         Ok(Self::with(conn, None))
     }
 
+    /// Opens an existing `seedsync.db` to read from it next to a running
+    /// SeedSync. Nothing in it can be changed through this store: no
+    /// migration, no repair, no new file if it is missing.
+    pub fn open_read_only(config_dir: &Path) -> Result<Self, StoreError> {
+        let path = config_dir.join(DB_FILE_NAME);
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        schema::check_version(&conn, &path)?;
+        Ok(Self::with(conn, Some(path)))
+    }
+
     fn open_file(path: &Path) -> Result<Self, StoreError> {
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -939,6 +953,28 @@ mod tests {
         drop(Store::open(dir.path()).unwrap());
         assert!(dir.path().join("seedsync.db.v2-backup.2").exists());
         assert_eq!(std::fs::read(&copy).unwrap().len() as u64, m.len());
+    }
+
+    #[test]
+    fn read_only_reads_beside_a_running_store_and_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Store::open_read_only(dir.path()).is_err());
+        assert!(
+            !dir.path().join(DB_FILE_NAME).exists(),
+            "must not create one"
+        );
+        let (mut running, _) = Store::open(dir.path()).unwrap();
+        let mut settings = Settings::default();
+        settings.lftp.remote_address = "box.example".into();
+        running.save_settings(&settings).unwrap();
+        let store = Store::open_read_only(dir.path()).unwrap();
+        assert_eq!(
+            store.load_settings().unwrap().0.lftp.remote_address,
+            "box.example"
+        );
+        assert!(store.set_value("k", "v").is_err());
+        assert_eq!(running.value("k").unwrap(), None);
+        running.set_value("k", "v").unwrap();
     }
 
     #[test]

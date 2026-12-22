@@ -274,6 +274,54 @@ async fn folder_download_is_exact() {
     assert!(f.downloads().join("Show S01/empty").is_file());
 }
 
+/// lftp 4.9 ignores its own `net:connection-limit`, so the engine has to
+/// keep the limit, for single files and for files inside a folder.
+#[tokio::test]
+async fn never_opens_more_connections_than_the_limit() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let mut c = SshClient::new(s.target());
+    let q = seedsync_remote::ssh::shell_quote(&f.remote_root);
+    sh(
+        &mut c,
+        &format!(
+            "cd {q} && mkdir Season && for i in 1 2 3 4; do \
+             head -c 6000000 big.bin > Season/e$i.mkv; done"
+        ),
+    )
+    .await;
+    c.close().await;
+
+    let peak = async |name: &str, is_dir: bool, limit: u32| {
+        let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+        // Slow enough that connections overlap.
+        proxy.set_latency(5);
+        let mut job = f.job(name, is_dir);
+        job.parallel_files = 4;
+        job.connections_per_file = 4;
+        job.connection_limit = limit;
+        LftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port))
+            .start(&job)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        proxy.peak_connections()
+    };
+    let folder = peak("Season", true, 6).await;
+    let file = peak("big.bin", false, 3).await;
+    // Enough to show the connections really ran side by side.
+    assert!((4..=6).contains(&folder), "folder: {folder} open, limit 6");
+    assert!((2..=3).contains(&file), "file: {file} open, limit 3");
+    f.assert_matches("big.bin");
+    let first = sha256(&f.downloads().join("Season/e1.mkv"));
+    for i in 2..=4 {
+        let e = f.downloads().join(format!("Season/e{i}.mkv"));
+        assert_eq!(sha256(&e), first, "{}", e.display());
+    }
+}
+
 #[tokio::test]
 async fn awkward_names_and_temp_files() {
     let Some(s) = server() else { return };
@@ -904,4 +952,57 @@ async fn a_folder_resumed_with_one_connection_has_no_gaps() {
         f.assert_matches("Show S01");
         assert!(!status.exists(), "temp={temp}: status file left behind");
     }
+}
+
+/// Stops a folder with several connections per file, then resumes it under
+/// a limit whose split leaves each file one connection. lftp would then
+/// ignore its status files and leave gaps.
+#[tokio::test]
+async fn folder_resumes_whole_after_the_limit_was_lowered() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let q = seedsync_remote::ssh::shell_quote(&f.remote_root);
+    let names = ["1.bin", "2.bin", "3.bin", "4.bin", "5.bin"];
+    let mut c = SshClient::new(s.target());
+    // Older than the local copy, or mirror starts the file over.
+    sh(
+        &mut c,
+        &format!(
+            "cd {q} && mkdir Five && for n in {}; do cp big.bin Five/$n; done && \
+             touch -d '2020-01-01' Five/*",
+            names.join(" ")
+        ),
+    )
+    .await;
+    c.close().await;
+
+    let mut job = f.job("Five", true);
+    let size = BIG_MB * 1024 * 1024;
+    job.files = names.iter().map(|n| (n.into(), size)).collect();
+    job.parallel_files = 5;
+    job.connections_per_file = 4;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(50);
+    let slow = LftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port));
+    assert!(run_and_stop(&slow, &job, Duration::from_millis(3000)).await);
+    let five = f.downloads().join("Five");
+    for name in names {
+        let status = five.join(format!("{name}.lftp-pget-status"));
+        assert!(status.exists(), "{name} wasn't stopped half way");
+    }
+
+    job.connection_limit = 5;
+    assert_eq!(job.connection_split(), (5, 1));
+    LftpEngine::new(f.config(&s))
+        .start(&job)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let want = &f.sums.iter().find(|(p, _)| p == "big.bin").unwrap().1;
+    for name in names {
+        assert_eq!(sha256(&five.join(name)), *want, "{name}");
+    }
+    assert_eq!(std::fs::read_dir(&five).unwrap().count(), 5, "files left");
 }

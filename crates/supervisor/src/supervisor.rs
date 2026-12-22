@@ -1614,12 +1614,22 @@ impl<F: BackendFactory> Supervisor<F> {
         self.problems.values().any(|p| p.blocks_downloads)
     }
 
+    /// Downloads that may run at once. Each needs a connection, so never
+    /// more than the total connection limit.
+    fn slots(&self) -> u32 {
+        let slots = self.settings.lftp.num_max_parallel_downloads.get();
+        match self.settings.lftp.num_max_total_connections {
+            0 => slots,
+            total => slots.min(total),
+        }
+    }
+
     /// Starts queued downloads while there are free slots.
     fn schedule(&mut self) {
         if self.downloads_blocked() || self.remote.is_none() || !self.local_scanned {
             return;
         }
-        let slots = self.settings.lftp.num_max_parallel_downloads.get() as usize;
+        let slots = self.slots() as usize;
         let now = Instant::now();
         let mut to_start = Vec::new();
         for item in &self.queue {
@@ -1675,8 +1685,7 @@ impl<F: BackendFactory> Supervisor<F> {
         self.forget_checked(&name);
         let total = self.settings.lftp.num_max_total_connections;
         if total > 0 {
-            let slots = self.settings.lftp.num_max_parallel_downloads.get();
-            job.connection_limit = (total / slots).max(1);
+            job.connection_limit = (total / self.slots()).max(1);
         }
         let local_dir = PathBuf::from(&self.settings.lftp.local_path);
         let placement = fetch::place(&local_dir, &name, is_dir);

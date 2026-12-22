@@ -19,7 +19,7 @@
 use seedsync_core::Secret;
 use seedsync_remote::{Auth, SshClient, SshTarget};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -158,7 +158,32 @@ pub struct FaultProxy {
     latency_ms: Arc<std::sync::atomic::AtomicU64>,
     delay_ms: Arc<std::sync::atomic::AtomicU64>,
     conns: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    open: Arc<OpenCount>,
     accept: JoinHandle<()>,
+}
+
+/// Connections open now, and the most there have been at once.
+#[derive(Debug, Default)]
+struct OpenCount {
+    now: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+/// Counts one connection until dropped, also when its task is aborted.
+struct Counted(Arc<OpenCount>);
+
+impl Counted {
+    fn new(count: &Arc<OpenCount>) -> Self {
+        let now = count.now.fetch_add(1, Ordering::SeqCst) + 1;
+        count.peak.fetch_max(now, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.now.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl FaultProxy {
@@ -170,7 +195,9 @@ impl FaultProxy {
         let latency_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let conns: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
+        let open: Arc<OpenCount> = Arc::default();
         let accept = {
+            let open = open.clone();
             let (refuse, latency_ms, delay_ms, conns) = (
                 refuse.clone(),
                 latency_ms.clone(),
@@ -189,7 +216,9 @@ impl FaultProxy {
                     let up = upstream.clone();
                     let lat = latency_ms.clone();
                     let delay = delay_ms.load(Ordering::SeqCst);
+                    let counted = Counted::new(&open);
                     let task = tokio::spawn(async move {
+                        let _counted = counted;
                         let Ok(outbound) = TcpStream::connect(up).await else {
                             return;
                         };
@@ -213,8 +242,14 @@ impl FaultProxy {
             latency_ms,
             delay_ms,
             conns,
+            open,
             accept,
         }
+    }
+
+    /// The most connections that were open at the same time so far.
+    pub fn peak_connections(&self) -> usize {
+        self.open.peak.load(Ordering::SeqCst)
     }
 
     /// Adds this much delay to every chunk, both ways.

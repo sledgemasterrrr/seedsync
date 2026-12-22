@@ -145,6 +145,12 @@ are, and half-finished downloads carry on.
   records which seedbox file (size and modification time) a partial
   download came from and starts over if it changed. Before finishing, it
   checks the file didn't change on the seedbox while downloading.
+- **The connection limit now works with lftp.** lftp 4.9 ignores its own
+  limit setting, so one folder could open 64 connections with the limit at
+  32. SeedSync now starts fewer files or connections per file so the limit
+  holds, also when it is lower than the number of downloads at once. A
+  download that was half done when you lowered the limit can still go over
+  it until it finishes.
 - **An incomplete seedbox listing no longer drops queued downloads.** If the
   listing stops early or skips unreadable folders, files missing from it
   are kept instead of being treated as deleted.
@@ -208,6 +214,16 @@ are, and half-finished downloads carry on.
 - The Files page no longer calls the folders empty when the seedbox can't be
   reached, and the Login settings say so when `SEEDSYNC_WEB_PASSWORD` sets
   the password.
+
+### Added
+
+- **`seedsync benchmark` tests several downloads at once.** Give it several
+  names and lists for `--parallel`, `--connections` and `--limit`, and it
+  times every combination with both engines, counting until the files are
+  really on disk. Copies are checked against checksums made on the seedbox.
+  It shows the size of the test first and refuses more than 50 GB unless
+  `--max-gb` allows it. How to run it is in
+  [docs/install.md](https://github.com/sledgemasterrrr/seedsync/blob/master/docs/install.md).
 
 ## [1.0.0] - 2026-12-21
 

@@ -1975,7 +1975,9 @@ dependencies = [
 name = "seedsync"
 version = "1.1.0"
 dependencies = [
+ "rustix",
  "seedsync-core",
+ "seedsync-remote",
  "seedsync-store",
  "seedsync-supervisor",
  "seedsync-transfer",
