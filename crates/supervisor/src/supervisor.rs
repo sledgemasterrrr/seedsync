@@ -2376,7 +2376,15 @@ async fn download<E: Engine, L: RemoteLister>(
             stop: stop.clone(),
         })
         .await;
-    t.wait().await?;
+    let ended = t.wait().await;
+    // Record which file this download is, whatever the outcome, so one the
+    // user puts there instead later is never taken for SeedSync's.
+    {
+        let (dir, name) = (placement.dir.clone(), job.name.clone());
+        let _ = tokio::task::spawn_blocking(move || seedsync_transfer::partial::stamp(&dir, &name))
+            .await;
+    }
+    ended?;
     let _ = tx
         .send(Event::Verifying {
             name: job.name.clone(),

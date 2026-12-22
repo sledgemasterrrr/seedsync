@@ -84,6 +84,9 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 // ---------- who owns what is on disk ----------
 
+/// Suffix of a marker being rewritten; never a claim itself.
+const STAMP_TMP: &str = ".seedsync-stamp-tmp";
+
 fn marker(local_dir: &Path, name: &str) -> PathBuf {
     local_dir.join(seedsync_core::JOBS_DIR).join(name)
 }
@@ -97,6 +100,7 @@ pub fn claimed(local_dir: &Path) -> std::collections::BTreeSet<String> {
     dir.flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.ends_with(STAMP_TMP))
         .collect()
 }
 
@@ -113,9 +117,17 @@ pub fn exists(local_dir: &Path, name: &str) -> bool {
 /// it has a job marker, or (for a single file) a download record or temp
 /// file of lftp's or SeedSync's. Only such data may be resumed, cut back or
 /// replaced; anything else was there before and is left alone.
+///
+/// A marker records which file it belongs to (see [`stamp`]): if what is
+/// there now is another file (the user deleted SeedSync's and put their
+/// own under that name), it isn't SeedSync's, whatever else is around.
 pub fn owns(local_dir: &Path, name: &str, is_dir: bool) -> bool {
-    if marker(local_dir, name).is_file() {
-        return true;
+    match marker_identity(local_dir, name) {
+        Some(Some(stamped)) => {
+            return identity(local_dir, name).is_none_or(|now| now == stamped);
+        }
+        Some(None) => return true,
+        None => {}
     }
     if is_dir {
         return false;
@@ -123,6 +135,81 @@ pub fn owns(local_dir: &Path, name: &str, is_dir: bool) -> bool {
     let target = local_dir.join(name);
     let temp = with_suffix(&target, LFTP_TEMP_SUFFIX);
     status_path(&target).exists() || temp.exists() || status_path(&temp).exists()
+}
+
+/// Which file is at `local_dir/name` (or its lftp temp file), if any:
+/// device, inode and creation time. The creation time tells a new file
+/// apart from a deleted one whose inode number was reused; where the file
+/// system doesn't keep it, it is 0.
+type FileId = (u64, u64, u128);
+
+fn identity(local_dir: &Path, name: &str) -> Option<FileId> {
+    let target = local_dir.join(name);
+    [target.clone(), with_suffix(&target, LFTP_TEMP_SUFFIX)]
+        .iter()
+        .find_map(|p| std::fs::symlink_metadata(p).ok())
+        .map(|m| file_id(&m))
+}
+
+fn born(m: &std::fs::Metadata) -> u128 {
+    m.created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+#[cfg(unix)]
+fn file_id(m: &std::fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino(), born(m))
+}
+
+#[cfg(not(unix))]
+fn file_id(m: &std::fs::Metadata) -> FileId {
+    (0, 0, born(m))
+}
+
+/// `None`: no marker. `Some(None)`: a marker that names no file yet (or
+/// can't be read). `Some(Some(id))`: the file it belongs to.
+fn marker_identity(local_dir: &Path, name: &str) -> Option<Option<FileId>> {
+    let path = marker(local_dir, name);
+    if !path.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut parts = text.split_whitespace();
+    let mut num = || parts.next().and_then(|p| p.parse::<u128>().ok());
+    Some(match (num(), num(), num()) {
+        (Some(dev), Some(ino), Some(born)) => u64::try_from(dev)
+            .ok()
+            .zip(u64::try_from(ino).ok())
+            .map(|(dev, ino)| (dev, ino, born)),
+        _ => None,
+    })
+}
+
+/// Records in SeedSync's marker which file `local_dir/name` is now, so a
+/// different file put there later is recognised as not SeedSync's. Does
+/// nothing without a marker or a file. Called whenever SeedSync knows the
+/// file there is its own: when it takes it up again and when an engine run
+/// ends. On a share where the identity isn't stable, a mismatch only makes
+/// SeedSync fetch beside the file instead of resuming it.
+pub fn stamp(local_dir: &Path, name: &str) -> io::Result<()> {
+    if marker_identity(local_dir, name).is_none() {
+        return Ok(());
+    }
+    let Some((dev, ino, born)) = identity(local_dir, name) else {
+        return Ok(());
+    };
+    let path = marker(local_dir, name);
+    let tmp = with_suffix(&path, STAMP_TMP);
+    {
+        let mut f = File::create(&tmp)?;
+        io::Write::write_all(&mut f, format!("{dev} {ino} {born}\n").as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    File::open(local_dir.join(seedsync_core::JOBS_DIR))?.sync_all()
 }
 
 /// Marks `local_dir/name` as SeedSync's before anything of it is written.
@@ -159,14 +246,22 @@ pub struct NotOurs(pub String);
 /// checks that what is there is SeedSync's. Never changes anything that
 /// isn't.
 pub fn take(local_dir: &Path, name: &str, is_dir: bool) -> io::Result<Result<(), NotOurs>> {
-    if owns(local_dir, name, is_dir) {
+    if !exists(local_dir, name) {
+        // Nothing there: a fresh claim, forgetting any file an old one
+        // named, since what is written now is a new file.
+        claim(local_dir, name)?;
         return Ok(Ok(()));
     }
-    if exists(local_dir, name) {
-        return Ok(Err(NotOurs(name.to_owned())));
+    if owns(local_dir, name, is_dir) {
+        // Adopt it (a download from before claims existed has none) and
+        // record which file it is.
+        if marker_identity(local_dir, name).is_none() {
+            claim(local_dir, name)?;
+        }
+        stamp(local_dir, name)?;
+        return Ok(Ok(()));
     }
-    claim(local_dir, name)?;
-    Ok(Ok(()))
+    Ok(Err(NotOurs(name.to_owned())))
 }
 
 /// [`take`] for an engine about to start `job`.
@@ -283,6 +378,77 @@ fn write_status(status: &Path, done: u64) -> io::Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn a_file_put_in_place_of_seedsyncs_is_not_seedsyncs() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+        std::fs::write(dir.join("a"), b"partial").unwrap();
+        // Unstamped (a crash before any stamp): still trusted.
+        assert!(owns(dir, "a", false));
+        stamp(dir, "a").unwrap();
+        // Written to in place: still SeedSync's.
+        std::fs::write(dir.join("a"), b"partial, more").unwrap();
+        assert!(owns(dir, "a", false));
+        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+        // Deleted and replaced by the user's own file, even next to an old
+        // progress file: not SeedSync's, left alone.
+        std::fs::remove_file(dir.join("a")).unwrap();
+        let keep = dir.join("hold");
+        std::fs::write(&keep, b"x").unwrap(); // so the inode isn't reused
+        std::fs::write(dir.join("a"), b"mine").unwrap();
+        std::fs::write(dir.join("a.lftp-pget-status"), b"size=4\n").unwrap();
+        assert!(!owns(dir, "a", false));
+        assert!(take(dir, "a", false).unwrap().is_err());
+        assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn a_folder_put_in_place_of_seedsyncs_is_not_seedsyncs() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        assert_eq!(take(dir, "Show", true).unwrap(), Ok(()));
+        std::fs::create_dir(dir.join("Show")).unwrap();
+        stamp(dir, "Show").unwrap();
+        assert!(owns(dir, "Show", true));
+        std::fs::remove_dir(dir.join("Show")).unwrap();
+        std::fs::create_dir(dir.join("keep")).unwrap();
+        std::fs::create_dir(dir.join("Show")).unwrap();
+        assert!(!owns(dir, "Show", true));
+        assert!(take(dir, "Show", true).unwrap().is_err());
+    }
+
+    /// SeedSync's own file deleted, then downloaded again: the new file is
+    /// SeedSync's (the old stamp is forgotten when nothing is there).
+    #[test]
+    fn a_fresh_start_forgets_the_old_file() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+        std::fs::write(dir.join("a"), b"one").unwrap();
+        stamp(dir, "a").unwrap();
+        std::fs::remove_file(dir.join("a")).unwrap();
+        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+        std::fs::write(dir.join("hold"), b"x").unwrap();
+        std::fs::write(dir.join("a"), b"two").unwrap();
+        assert!(owns(dir, "a", false));
+        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn a_download_from_before_claims_is_adopted_and_stamped() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        std::fs::write(dir.join("a"), b"half").unwrap();
+        std::fs::write(
+            dir.join("a.lftp-pget-status"),
+            b"size=8\n0.pos=4\n0.limit=8\n",
+        )
+        .unwrap();
+        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+        assert!(matches!(marker_identity(dir, "a"), Some(Some(_))));
+    }
+
     use std::os::unix::fs::FileExt;
 
     const MIB: u64 = 1024 * 1024;
