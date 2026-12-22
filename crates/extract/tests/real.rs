@@ -453,3 +453,36 @@ async fn only_abandoned_staging_is_removed() {
     assert!(!dead.exists(), "abandoned staging must go");
     assert!(live.join("work").exists(), "live staging must stay");
 }
+
+/// dot's review: archives whose output folders nest (Pack and Pack/sub)
+/// and would write the same final file are refused before anything moves.
+#[tokio::test]
+async fn archives_with_nested_output_folders_that_clash_are_refused() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let pack = w.join("local/Pack");
+    std::fs::create_dir_all(pack.join("sub")).unwrap();
+    std::fs::create_dir_all(w.join("a/sub")).unwrap();
+    std::fs::create_dir_all(w.join("b")).unwrap();
+    std::fs::write(w.join("a/sub/x.txt"), b"from the outer archive").unwrap();
+    std::fs::write(w.join("a/first.txt"), b"first").unwrap();
+    std::fs::write(w.join("b/x.txt"), b"from the inner archive").unwrap();
+    seven(
+        &w.join("a"),
+        &["a", "-tzip", "../local/Pack/outer.zip", "sub", "first.txt"],
+    );
+    seven(
+        &w.join("b"),
+        &["a", "-tzip", "../local/Pack/sub/inner.zip", "x.txt"],
+    );
+    let local = w.join("local");
+    let jobs = plan(&local, "Pack", &local).unwrap();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    let err = extract(&e, &local, "Pack", &local).await.unwrap_err();
+    assert!(matches!(err, ExtractError::WouldOverwrite { .. }), "{err}");
+    assert!(err.to_string().contains("x.txt"), "{err}");
+    assert!(!pack.join("first.txt").exists(), "nothing may be published");
+    assert_eq!(entries(&pack), ["outer.zip", "sub"]);
+    assert_eq!(entries(&pack.join("sub")), ["inner.zip"]);
+}

@@ -408,13 +408,20 @@ struct Supervisor<F: BackendFactory> {
 }
 
 /// A partial listing (some entries couldn't be read) keeps every entry of
-/// the last listing that it didn't mention, so nothing looks deleted from
-/// the seedbox and nothing queued is dropped because of it.
+/// the last listing that it didn't mention, at every depth, so nothing
+/// looks deleted from the seedbox, nothing queued is dropped, and a folder
+/// that lost an unreadable child never looks complete because of it.
 fn merge_partial(previous: Vec<ScannedFile>, fresh: Vec<ScannedFile>) -> Vec<ScannedFile> {
     let mut merged = fresh;
     for old in previous {
-        if let Err(i) = merged.binary_search_by(|f| f.name.cmp(&old.name)) {
-            merged.insert(i, old);
+        match merged.binary_search_by(|f| f.name.cmp(&old.name)) {
+            Err(i) => merged.insert(i, old),
+            Ok(i) if merged[i].is_dir && old.is_dir => {
+                let cur = &mut merged[i];
+                let children = merge_partial(old.children, std::mem::take(&mut cur.children));
+                *cur = ScannedFile::dir(std::mem::take(&mut cur.name), cur.modified, children);
+            }
+            Ok(_) => {}
         }
     }
     merged

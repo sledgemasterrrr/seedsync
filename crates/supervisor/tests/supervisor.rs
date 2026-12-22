@@ -1480,3 +1480,46 @@ async fn extraction_error_goes_away_with_the_file() {
     .await;
     h.shutdown().await;
 }
+
+/// dot's review: a partial listing that skips a file inside a folder must
+/// not make the folder look complete (or smaller) than the last full one.
+#[tokio::test]
+async fn partial_listing_inside_a_folder_keeps_the_children_it_missed() {
+    let env = Env::new();
+    env.fake.set_remote(vec![ScannedFile::dir(
+        "Show",
+        Some(1),
+        vec![file("e1", 5), file("e2", 5)],
+    )]);
+    let mut s = settings(&env.local);
+    s.autoqueue.enabled = false;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    std::fs::create_dir_all(env.local.join("Show")).unwrap();
+    std::fs::write(env.local.join("Show/e1"), vec![0u8; 5]).unwrap();
+    let h = env.start();
+    wait_for(&h, "listed", |s| {
+        state(s, "Show") == Some(FileState::Default)
+    })
+    .await;
+
+    // The next listing can't read e2 and says it is partial.
+    env.fake.with(|w| {
+        w.partial = true;
+        w.remote = vec![ScannedFile::dir("Show", Some(1), vec![file("e1", 5)])];
+    });
+    let scans = env.fake.with(|w| w.scans);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while env.fake.with(|w| w.scans) < scans + 3 {
+        assert!(tokio::time::Instant::now() < deadline, "no more scans");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let snap = h.snapshot();
+    let show = snap.files.iter().find(|f| f.name == "Show").unwrap();
+    assert_eq!(show.state, FileState::Default, "must not look downloaded");
+    assert_eq!(show.remote_size, Some(10));
+    assert!(show.children.iter().any(|c| c.name == "e2"));
+    h.shutdown().await;
+}
