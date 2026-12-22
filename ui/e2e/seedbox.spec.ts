@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { connect as connectTo, createServer } from "node:net";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
-import { box, expect, flip, logIn, save, saveButton, seedbox, type Server, ssh, test, toast } from "./server";
+import { box, expect, flip, logIn, save, seedbox, type Server, ssh, test } from "./server";
 
 test.skip(!ssh, "no test SSH server");
 
@@ -184,10 +184,9 @@ test("a wrong password is reported and fixed from Settings", async ({ page, serv
   await box(page, "Password").fill("wrong");
   await save(page);
   await page.getByRole("link", { name: "Files" }).click();
-  await expect(page.getByText("The seedbox refused the login")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "The seedbox refused the login" })).toBeVisible();
   await page.getByRole("button", { name: "Open settings" }).first().click();
   await box(page, "Password").fill(ssh!.password);
-  await saveButton(page).click();
-  await expect(toast(page, "Settings saved")).toBeVisible();
+  await save(page);
   await arrived(server, "a.bin", data);
 });
