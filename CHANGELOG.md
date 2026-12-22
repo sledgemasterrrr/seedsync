@@ -83,6 +83,8 @@ Fixes from a security and reliability review of 1.0.0.
   left flushing the file to disk until the last byte had arrived, so a large
   file could spend as long on that as on the download. It now flushes while
   it downloads.
+- **The built-in SFTP downloader stays within the connection limit.** Its
+  checks before and after each file could open extra connections.
 - **A disk error during a download is never missed.** The built-in
   downloader stops, reports it and fetches the affected part again. Stopping
   a download also waits for disk work still running.

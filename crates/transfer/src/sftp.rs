@@ -35,7 +35,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
@@ -283,6 +283,17 @@ impl Pool {
         }
     }
 
+    /// Leave to hold one connection. Whoever has one takes an idle connection
+    /// before opening another, and puts it back or closes it before letting
+    /// go, so the job never has more open than its limit.
+    async fn permit(&self) -> Result<OwnedSemaphorePermit, TransferError> {
+        self.permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| err(TransferErrorKind::Stopped, "stopped"))
+    }
+
     fn take_idle(&self) -> Option<Conn> {
         self.idle.lock().ok().and_then(|mut v| v.pop())
     }
@@ -364,6 +375,7 @@ async fn run_items(
     stop: watch::Receiver<bool>,
 ) -> Result<(), TransferError> {
     let items = {
+        let _permit = pool.permit().await?;
         let mut conn = connect_with_retries(pool, &stop).await?;
         let listed = list(&conn, remote, local, job.is_dir).await;
         match listed {
@@ -939,6 +951,7 @@ async fn same_bytes(
     ranges: &[Span],
     stop: &watch::Receiver<bool>,
 ) -> Result<bool, TransferError> {
+    let _permit = pool.permit().await?;
     let mut attempt = 0;
     loop {
         let conn = connect_with_retries(pool, stop).await?;
@@ -1043,6 +1056,7 @@ async fn still_same_source(
     stop: &watch::Receiver<bool>,
 ) -> Result<bool, TransferError> {
     let shown = String::from_utf8_lossy(&item.remote).into_owned();
+    let _permit = pool.permit().await?;
     let mut attempt = 0;
     loop {
         let conn = connect_with_retries(pool, stop).await?;
@@ -1423,9 +1437,7 @@ async fn worker(
     let mut conn: Option<Conn> = None;
     // One permit for this connection's whole life keeps the job within its
     // connection limit.
-    let Ok(_permit) = pool.permits.clone().acquire_owned().await else {
-        return Err(err(TransferErrorKind::Stopped, "stopped"));
-    };
+    let _permit = pool.permit().await?;
     let result = loop {
         // Carry on with this slot's range, or take a new one.
         let current = ctx.plan(|p| p.active.get(slot).copied().flatten())?;

@@ -1039,6 +1039,43 @@ async fn unreadable_remote_file_is_a_permission_error() {
     assert!(err.kind.is_retryable());
 }
 
+/// The checks before and after a file (is this partial really that file, did
+/// the seedbox copy change) connect too, and must count towards the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn connection_limit_holds_for_checks_too() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let mut c = SshClient::new(s.target());
+    let q = seedsync_remote::ssh::shell_quote(&f.remote_root);
+    sh(
+        &mut c,
+        &format!(
+            "cd {q} && mkdir many && for i in 1 2 3 4 5 6 7 8; do \
+             head -c 3000000 /dev/urandom > many/$i.bin; done"
+        ),
+    )
+    .await;
+    c.close().await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(5);
+    let mut job = f.job("many", true);
+    job.connections_per_file = 3;
+    job.parallel_files = 4;
+    job.connection_limit = 3;
+    SftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port))
+        .start(&job)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(
+        proxy.peak_connections() <= 3,
+        "{} connections open with a limit of 3",
+        proxy.peak_connections()
+    );
+}
+
 /// Not run by default: how each engine scales with connections. Run with
 /// `--ignored --nocapture connection_scaling`. By default the link caps
 /// every connection (as many seedboxes do); SEEDSYNC_SCALING_DIRECT=1 uses
