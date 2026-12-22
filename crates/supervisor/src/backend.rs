@@ -4,7 +4,7 @@
 use seedsync_core::TransferEngine;
 use seedsync_core::{ScannedFile, Settings};
 use seedsync_extract::{ExtractError, Extractor};
-use seedsync_remote::{RemoteError, RemoteScanner, SshClient, SshTarget};
+use seedsync_remote::{RemoteDigest, RemoteError, RemoteScanner, SshClient, SshTarget};
 use seedsync_transfer::{AnyEngine, Engine, LftpConfig, LftpEngine, SftpConfig, SftpEngine};
 use std::future::Future;
 use std::path::PathBuf;
@@ -41,12 +41,12 @@ pub trait RemoteLister: Send + 'static {
     fn delete(&mut self, name: &str) -> impl Future<Output = Result<(), RemoteError>> + Send;
 
     /// The SHA-256 of a file under the seedbox folder (`rel` uses `/`),
-    /// worked out on the seedbox. `None` if the seedbox has no tool for it.
-    fn sha256(
+    /// worked out on the seedbox, with its size and date before and after.
+    fn digest(
         &mut self,
         rel: &str,
         timeout: std::time::Duration,
-    ) -> impl Future<Output = Result<Option<[u8; 32]>, RemoteError>> + Send;
+    ) -> impl Future<Output = Result<RemoteDigest, RemoteError>> + Send;
 }
 
 impl RemoteLister for RemoteScanner {
@@ -77,12 +77,12 @@ impl RemoteLister for RemoteScanner {
         self.delete_entry(name).await
     }
 
-    async fn sha256(
+    async fn digest(
         &mut self,
         rel: &str,
         timeout: std::time::Duration,
-    ) -> Result<Option<[u8; 32]>, RemoteError> {
-        RemoteScanner::sha256(self, rel, timeout).await
+    ) -> Result<RemoteDigest, RemoteError> {
+        RemoteScanner::digest(self, rel, timeout).await
     }
 }
 

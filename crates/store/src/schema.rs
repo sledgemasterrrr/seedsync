@@ -43,6 +43,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
          position INTEGER NOT NULL,
          attempts INTEGER NOT NULL DEFAULT 0
      ) STRICT;",
+    // 3: downloads compared with the seedbox and found identical
+    "CREATE TABLE checked_files (
+         name            TEXT PRIMARY KEY NOT NULL,
+         remote_size     INTEGER NOT NULL,
+         remote_modified INTEGER,
+         recorded_at     INTEGER NOT NULL
+     ) STRICT;",
 ];
 
 /// The schema version this build writes.

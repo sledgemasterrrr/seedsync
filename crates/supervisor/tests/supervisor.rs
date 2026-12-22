@@ -5,14 +5,14 @@
 
 use seedsync_core::{AutoQueuePattern, Command, FileState, ScannedFile, Settings, TransferEngine};
 use seedsync_extract::ExtractError;
-use seedsync_remote::RemoteError;
+use seedsync_remote::{RemoteDigest, RemoteError};
 use seedsync_store::Store;
 use seedsync_supervisor::{
     Backend, BackendFactory, FixAction, Listing, PinnedHostKey, ProblemId, ProgressFn,
     RemoteLister, RemoteState, Snapshot, SupervisorConfig, SupervisorHandle, Unpacker, spawn,
 };
 use seedsync_transfer::{
-    Engine, StopHandle, Transfer, TransferError, TransferErrorKind as K, TransferJob,
+    Engine, StopHandle, Transfer, TransferError, TransferErrorKind as K, TransferJob, partial,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -81,6 +81,9 @@ struct World {
     /// The seedbox has no sha256sum.
     no_sum_tool: bool,
     sums_asked: Vec<String>,
+    /// Files whose seedbox copy changes while it is checked, each used
+    /// once.
+    changing: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,12 +155,9 @@ impl RemoteLister for FakeLister {
         });
         Ok(())
     }
-    async fn sha256(&mut self, rel: &str, _: Duration) -> Result<Option<[u8; 32]>, RemoteError> {
+    async fn digest(&mut self, rel: &str, _: Duration) -> Result<RemoteDigest, RemoteError> {
         self.0.with(|w| {
             w.sums_asked.push(rel.to_owned());
-            if w.no_sum_tool {
-                return Ok(None);
-            }
             // The fake engine writes zeros of the listed size.
             let mut parts = rel.split('/');
             let top = parts.next().unwrap_or_default();
@@ -165,15 +165,33 @@ impl RemoteLister for FakeLister {
             for p in parts {
                 node = node.and_then(|n| n.children.iter().find(|c| c.name == p));
             }
-            let size = node.map_or(1, |n| n.size) as usize;
-            let mut sum: [u8; 32] = Sha256::digest(vec![0u8; size]).into();
+            let Some(node) = node else {
+                return Ok(RemoteDigest {
+                    before: None,
+                    after: None,
+                    sha256: None,
+                });
+            };
+            let stat = Some((node.size, node.modified));
+            let mut after = stat;
+            if let Some(left) = w.changing.get_mut(rel)
+                && *left > 0
+            {
+                *left -= 1;
+                after = Some((node.size, node.modified.map(|t| t + 1)));
+            }
+            let mut sum: [u8; 32] = Sha256::digest(vec![0u8; node.size as usize]).into();
             if let Some(left) = w.bad_sums.get_mut(rel)
                 && *left > 0
             {
                 *left -= 1;
                 sum[0] ^= 1;
             }
-            Ok(Some(sum))
+            Ok(RemoteDigest {
+                before: stat,
+                after,
+                sha256: (!w.no_sum_tool).then_some(sum),
+            })
         })
     }
 }
@@ -243,6 +261,11 @@ struct FakeTransfer {
 impl Engine for FakeEngine {
     type Running = FakeTransfer;
     async fn start(&self, job: &TransferJob) -> Result<FakeTransfer, TransferError> {
+        // Like the real engines: claim the target, never write over
+        // something that isn't SeedSync's.
+        if let Err(e) = partial::take(&job.local_dir, &job.name, job.is_dir).unwrap() {
+            return Err(TransferError::new(K::LocalExists, e.to_string()));
+        }
         let plan = self.0.with(|w| {
             w.started.push(job.name.clone());
             w.engines_used.push(self.1);
@@ -1591,21 +1614,204 @@ async fn finished_files_that_differ_from_the_seedbox_are_fetched_again() {
     h.shutdown().await;
 }
 
+/// dot's review: with no way to compare, a download is Unchecked, not
+/// Downloaded: usable and not fetched again, but not trusted for deleting
+/// the seedbox copy or for extracting on its own.
 #[tokio::test]
 async fn a_seedbox_without_sha256sum_is_reported_not_retried_forever() {
     let env = Env::new();
-    env.fake.set_remote(vec![file("a.mkv", 10)]);
+    env.fake
+        .set_remote(vec![file("a.mkv", 10), file("b.zip", 5)]);
     env.fake.with(|w| w.no_sum_tool = true);
+    let h = env.start();
+    let snap = wait_for(&h, "unchecked", |s| {
+        state(s, "a.mkv") == Some(FileState::Unchecked)
+            && state(s, "b.zip") == Some(FileState::Unchecked)
+    })
+    .await;
+    assert!(snap.notices.iter().any(|n| {
+        n.text
+            .contains("Downloaded 'a.mkv', but couldn't check it against the seedbox")
+    }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.fake.started("a.mkv"), 1, "not downloaded again");
+    assert_eq!(env.fake.unpacked("b.zip"), 0, "not extracted on its own");
+    let err = h.command("a.mkv", Command::DeleteRemote).await.unwrap_err();
+    assert!(err.contains("hasn't been checked"), "{err}");
+    assert!(env.fake.with(|w| w.deleted_remote.is_empty()));
+    // The user can still extract it by hand.
+    h.command("b.zip", Command::Extract).await.unwrap();
+    wait_for(&h, "extracted by hand", |_| env.fake.unpacked("b.zip") == 1).await;
+    h.shutdown().await;
+}
+
+/// dot's review: a file of the right size that was already here is never
+/// trusted on its size alone, never deleted or changed by a check, and
+/// becomes Downloaded only when a Check finds it identical.
+#[tokio::test]
+async fn a_copy_that_was_already_here_is_unchecked_until_checked() {
+    let env = Env::new();
+    env.fake
+        .set_remote(vec![file("same.mkv", 10), file("other.mkv", 10)]);
+    std::fs::write(env.local.join("same.mkv"), vec![0u8; 10]).unwrap();
+    std::fs::write(env.local.join("other.mkv"), vec![7u8; 10]).unwrap();
+    let h = env.start();
+    wait_for(&h, "both unchecked", |s| {
+        state(s, "same.mkv") == Some(FileState::Unchecked)
+            && state(s, "other.mkv") == Some(FileState::Unchecked)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(env.fake.started("same.mkv"), 0);
+    assert_eq!(env.fake.started("other.mkv"), 0);
+
+    h.command("same.mkv", Command::Check).await.unwrap();
+    wait_for(&h, "checked", |s| {
+        state(s, "same.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    h.command("other.mkv", Command::Check).await.unwrap();
+    let snap = wait_for(&h, "found different", |s| {
+        s.notices.iter().any(|n| {
+            n.text
+                .contains("'other.mkv' here is different from the seedbox's")
+        })
+    })
+    .await;
+    assert_eq!(state(&snap, "other.mkv"), Some(FileState::Unchecked));
+    assert_eq!(
+        std::fs::read(env.local.join("other.mkv")).unwrap(),
+        vec![7u8; 10]
+    );
+
+    // The check is remembered across a restart.
+    h.shutdown().await;
+    let h = env.start();
+    wait_for(&h, "still checked", |s| {
+        state(s, "same.mkv") == Some(FileState::Downloaded)
+            && state(s, "other.mkv") == Some(FileState::Unchecked)
+    })
+    .await;
+    h.shutdown().await;
+}
+
+/// dot's review: something of the same name that isn't SeedSync's is left
+/// exactly as it is while the seedbox's copy downloads beside it, and is
+/// replaced only by a copy that checked out, also when tries fail the check.
+#[tokio::test]
+async fn a_download_over_something_already_here_goes_beside_it_until_checked() {
+    let env = Env::new();
+    env.fake.set_remote(vec![
+        file("a.mkv", 10),
+        ScannedFile::dir("Show", Some(1), vec![file("e1", 4), file("e2", 5)]),
+    ]);
+    std::fs::write(env.local.join("a.mkv"), b"mine").unwrap();
+    std::fs::create_dir(env.local.join("Show")).unwrap();
+    std::fs::write(env.local.join("Show/e1"), b"old").unwrap();
+    std::fs::write(env.local.join("Show/notes.txt"), b"keep me").unwrap();
+    env.fake.plan("a.mkv", &[Plan::Hang]);
+    env.fake.with(|w| {
+        w.bad_sums.insert("Show/e2".into(), 1);
+    });
+    let h = env.start();
+    wait_for(&h, "downloading", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloading)
+    })
+    .await;
+    assert_eq!(std::fs::read(env.local.join("a.mkv")).unwrap(), b"mine");
+    h.command("a.mkv", Command::Stop).await.unwrap();
+    wait_for(&h, "stopped", |s| {
+        state(s, "a.mkv") != Some(FileState::Downloading)
+    })
+    .await;
+    assert_eq!(std::fs::read(env.local.join("a.mkv")).unwrap(), b"mine");
+
+    let snap = wait_for(&h, "Show swapped in", |s| {
+        state(s, "Show") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(env.fake.started("Show"), 2, "the bad try was fetched again");
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.contains("'Show/e2' did not match the seedbox"))
+    );
+    assert_eq!(
+        std::fs::read(env.local.join("Show/e1")).unwrap(),
+        vec![0u8; 4]
+    );
+    assert_eq!(
+        std::fs::read(env.local.join("Show/e2")).unwrap(),
+        vec![0u8; 5]
+    );
+    assert_eq!(
+        std::fs::read(env.local.join("Show/notes.txt")).unwrap(),
+        b"keep me"
+    );
+
+    h.command("a.mkv", Command::Queue).await.unwrap();
+    wait_for(&h, "a.mkv swapped in", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(
+        std::fs::read(env.local.join("a.mkv")).unwrap(),
+        vec![0u8; 10]
+    );
+    assert!(
+        !env.local.join(seedsync_core::FETCH_DIR).exists(),
+        "nothing left behind"
+    );
+    assert!(!env.local.join(seedsync_core::JOBS_DIR).exists());
+    h.shutdown().await;
+}
+
+/// dot's review: a download that keeps differing from the seedbox stops
+/// after a few tries with a clear problem, and what the user had stays.
+#[tokio::test]
+async fn downloads_that_keep_differing_stop_and_leave_the_users_file() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a.mkv", 10)]);
+    std::fs::write(env.local.join("a.mkv"), b"mine").unwrap();
+    env.fake.with(|w| {
+        w.bad_sums.insert("a.mkv".into(), 100);
+    });
+    let h = env.start();
+    let snap = wait_for(&h, "gave up", |s| {
+        s.problems.iter().any(|p| {
+            p.title
+                .contains("didn't match the seedbox after 3 downloads")
+        })
+    })
+    .await;
+    assert!(snap.queue.is_empty());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.fake.started("a.mkv"), 3);
+    assert_eq!(std::fs::read(env.local.join("a.mkv")).unwrap(), b"mine");
+    h.shutdown().await;
+}
+
+/// dot's review: a seedbox file that changes while it is checked is a new
+/// version, not a broken download: fetched again, not counted as a
+/// mismatch.
+#[tokio::test]
+async fn a_seedbox_file_changing_during_the_check_is_fetched_again() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a.mkv", 10)]);
+    env.fake.with(|w| {
+        w.changing.insert("a.mkv".into(), 1);
+    });
     let h = env.start();
     let snap = wait_for(&h, "downloaded", |s| {
         state(s, "a.mkv") == Some(FileState::Downloaded)
     })
     .await;
-    assert_eq!(env.fake.started("a.mkv"), 1);
+    assert_eq!(env.fake.started("a.mkv"), 2);
     assert!(snap.notices.iter().any(|n| {
         n.text
-            .contains("Couldn't check 'a.mkv' against the seedbox")
+            .contains("changed on the seedbox while it was checked")
     }));
+    assert!(snap.problems.is_empty(), "{:?}", snap.problems);
     h.shutdown().await;
 }
 

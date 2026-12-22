@@ -15,7 +15,7 @@ pub mod settings;
 pub use autoqueue::{Decision, DownloadHistory};
 pub use backoff::Backoff;
 pub use file::{Command, CommandError, FileState, ModelError, ModelFile};
-pub use model::{ActiveTransfer, ModelInputs, build_model, is_archive_name};
+pub use model::{ActiveTransfer, CheckedCopy, ModelInputs, build_model, is_archive_name};
 pub use pattern::{AutoQueuePattern, PatternError};
 pub use scan::{FlatEntry, ScannedFile, build_tree};
 pub use settings::{Secret, SettingError, Settings, TransferEngine};
@@ -29,6 +29,17 @@ pub const APP_NAME: &str = "SeedSync Revamped";
 /// Hidden folders that extractions are unpacked into before being moved
 /// into place. Local scans and extraction planning skip them.
 pub const STAGING_PREFIX: &str = ".seedsync-extract-";
+
+/// A hidden folder in the download folder with one empty file per item
+/// SeedSync is downloading there. Only an item with a marker (or with a
+/// download record of its own) is SeedSync's to resume, cut back or
+/// replace; anything else already there is left exactly as it is.
+pub const JOBS_DIR: &str = ".seedsync-jobs";
+
+/// A hidden folder in the download folder where an item is downloaded when
+/// something of the same name is already there and isn't SeedSync's. The new
+/// copy is moved into place only once it matches the seedbox.
+pub const FETCH_DIR: &str = ".seedsync-fetch";
 
 #[cfg(test)]
 mod tests {

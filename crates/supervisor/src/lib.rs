@@ -8,6 +8,7 @@
 //! [`FixAction`] buttons.
 
 pub mod backend;
+mod fetch;
 pub mod problem;
 pub mod snapshot;
 mod supervisor;

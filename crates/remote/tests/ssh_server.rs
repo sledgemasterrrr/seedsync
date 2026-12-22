@@ -342,3 +342,45 @@ async fn delete_entry_removes_only_the_named_item() {
     let err = missing.delete_entry("x").await.unwrap_err();
     assert!(matches!(err, RemoteError::RemotePathMissing(_)), "{err}");
 }
+
+#[tokio::test]
+async fn digest_reads_the_seedbox_copy_with_odd_names() {
+    let Some(s) = server() else { return };
+    let mut c = SshClient::new(s.target());
+    let dir = RemoteDir::new(&mut c).await;
+    let p = seedsync_remote::ssh::shell_quote(&dir.path);
+    sh(
+        &mut c,
+        &format!("cd {p} && mkdir -p \"it's\" && printf abc > \"it's/-n x.bin\""),
+    )
+    .await;
+    let mut scanner = RemoteScanner::new(c, &dir.path);
+    let d = scanner
+        .digest("it's/-n x.bin", Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(d.steady());
+    assert_eq!(d.before.unwrap().0, 3);
+    assert!(d.before.unwrap().1.is_some());
+    let hex: String = d
+        .sha256
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        hex,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let gone = scanner
+        .digest("it's/gone", Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(gone.before.is_none() && gone.sha256.is_none() && !gone.steady());
+    for bad in ["../x", "/etc/passwd", "", "a//b", "./a"] {
+        assert!(
+            scanner.digest(bad, Duration::from_secs(5)).await.is_err(),
+            "{bad:?}"
+        );
+    }
+}

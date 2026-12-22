@@ -52,13 +52,32 @@ Fixes from a security and reliability review of 1.0.0.
   to the part that was really written, and lftp saves its progress every
   second.
 - **Every finished download is checked against the seedbox.** Before a file
-  counts as Downloaded, its SHA-256 is compared with the seedbox copy's
-  (`sha256sum` or `shasum` on the seedbox). A mismatch deletes the copy and
-  downloads it again. A seedbox with neither tool gets a notice and the
-  check is skipped.
+  counts as Downloaded, its SHA-256 is compared with the seedbox copy's.
+  The seedbox can use `sha256sum`, `shasum`, `openssl`, `python3` or
+  `perl`. The size and date are read before and after, so a file that
+  changed on the seedbox in the meantime is fetched again rather than
+  called different. A copy that doesn't match is fetched again; after
+  three tries SeedSync stops, shows a problem, and leaves the files alone.
+- **New "Not checked" state.** A copy that was already in the download
+  folder, or that the seedbox had no tool to check, is shown as Not
+  checked. You can use it, and it is never downloaded again on its own.
+  It isn't extracted automatically, and deleting it on the seedbox asks
+  for confirmation. The new **Check** button compares it with the seedbox
+  without changing anything.
+- **SeedSync never overwrites a file it didn't download.** Each download
+  claims its target first, in a hidden `.seedsync-jobs` folder. If
+  something else is already there, the new copy is downloaded into a
+  hidden `.seedsync-fetch` folder. It replaces the old one only once it
+  has been checked.
+- **Finished downloads are saved to disk before they count.** Downloaded
+  files are flushed to disk before the check. The built-in SFTP
+  downloader also flushes its data before each progress save, so a power
+  cut can't leave a progress file that is ahead of the data.
+- **A restart during the check no longer leaves a download half-done.** The
+  download is resumed and checked again.
 - **Downloaded means the exact size.** A local copy bigger than the seedbox
   copy is no longer shown as Downloaded.
-- **Deleting on the seedbox needs a finished copy here.** Without one, the
+- **Deleting on the seedbox needs a checked copy here.** Without one, the
   UI asks you to confirm with "Delete it anyway".
 - **Seedbox permission errors are retried** instead of being dropped.
 - **SSH key login works with lftp** using the same key files as the scan,

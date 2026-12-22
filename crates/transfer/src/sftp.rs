@@ -114,6 +114,7 @@ impl SftpEngine {
     pub async fn start(&self, job: &TransferJob) -> Result<SftpTransfer, TransferError> {
         validate_name(&job.name)?;
         check_free_space(job).await?;
+        crate::partial::take_for(job).await?;
         let (stop, stop_rx) = StopHandle::new();
         let config = self.config.clone();
         let job = job.clone();
@@ -715,11 +716,32 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 
 /// Saves the status file atomically: a reader never sees half of it. The
 /// temporary name also ends in the status suffix, so scans hide it.
-fn save_status(status: &Path, size: u64, missing: &[Span]) -> std::io::Result<()> {
+///
+/// The data in `file` is flushed to disk first, and the record itself is
+/// written whole before it replaces the old one, so after a crash or power
+/// loss the record never claims bytes that didn't reach the disk.
+fn save_status(
+    file: &std::fs::File,
+    status: &Path,
+    size: u64,
+    missing: &[Span],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    file.sync_data()?;
     let name = status.file_name().unwrap_or_default().to_string_lossy();
     let tmp = status.with_file_name(format!(".seedsync-tmp-{name}"));
-    std::fs::write(&tmp, format_status(size, missing))?;
-    std::fs::rename(&tmp, status)
+    let mut out = std::fs::File::create(&tmp)?;
+    out.write_all(format_status(size, missing).as_bytes())?;
+    out.sync_all()?;
+    drop(out);
+    std::fs::rename(&tmp, status)?;
+    // The rename itself survives a crash only once the folder is synced.
+    if let Some(dir) = status.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// Which seedbox file a partial download belongs to: its size and date.
@@ -1117,7 +1139,7 @@ async fn fetch_file(
             // Recorded before any byte is written, so a resume can always
             // tell which seedbox file these bytes came from.
             save_source(&source2, source)?;
-            save_status(&status2, size, &missing)?;
+            save_status(&f, &status2, size, &missing)?;
         }
         Ok((Arc::new(f), missing))
     })
@@ -1150,6 +1172,7 @@ async fn fetch_file(
         let (saver_stop, mut saver_rx) = watch::channel(false);
         let saver = {
             let (plan, status, every) = (plan.clone(), status.clone(), pool.config.status_every);
+            let file = file.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(every);
                 tick.tick().await;
@@ -1162,8 +1185,8 @@ async fn fetch_file(
                     if missing.is_empty() {
                         break;
                     }
-                    let status = status.clone();
-                    let _ = blocking(move || save_status(&status, size, &missing)).await;
+                    let (status, file) = (status.clone(), file.clone());
+                    let _ = blocking(move || save_status(&file, &status, size, &missing)).await;
                 }
             })
         };
@@ -1196,8 +1219,8 @@ async fn fetch_file(
 
         let missing = plan.lock().map(|p| p.missing()).unwrap_or_default();
         if !missing.is_empty() {
-            let status = status.clone();
-            let _ = blocking(move || save_status(&status, size, &missing)).await;
+            let (status, file) = (status.clone(), file.clone());
+            let _ = blocking(move || save_status(&file, &status, size, &missing)).await;
             return Err(result.err().unwrap_or_else(|| {
                 err(
                     TransferErrorKind::Temporary,

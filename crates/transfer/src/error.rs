@@ -26,6 +26,13 @@ pub enum TransferErrorKind {
     Stopped,
     /// lftp could not be started (not installed, wrong path).
     EngineMissing,
+    /// Something of the same name is already in the download folder and
+    /// isn't SeedSync's, so the engine won't write over it. The download
+    /// goes beside it instead.
+    LocalExists,
+    /// The finished download doesn't match the seedbox's file. Fetched
+    /// again a few times, then reported.
+    Mismatch,
 }
 
 impl TransferErrorKind {
@@ -37,6 +44,8 @@ impl TransferErrorKind {
             TransferErrorKind::Temporary
                 | TransferErrorKind::DiskFull
                 | TransferErrorKind::RemotePermission
+                | TransferErrorKind::LocalExists
+                | TransferErrorKind::Mismatch
         )
     }
 }
@@ -51,7 +60,8 @@ pub struct TransferError {
 }
 
 impl TransferError {
-    pub(crate) fn new(kind: TransferErrorKind, message: impl Into<String>) -> Self {
+    /// An error of `kind` with a message for the user.
+    pub fn new(kind: TransferErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),

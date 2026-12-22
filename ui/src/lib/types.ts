@@ -8,7 +8,8 @@ export type FileState =
   | "downloaded"
   | "deleted"
   | "extracting"
-  | "extracted";
+  | "extracted"
+  | "unchecked";
 
 export interface ModelFile {
   name: string;
@@ -132,4 +133,5 @@ export type FileCommand =
   | "delete-local"
   | "delete-remote"
   | "delete-remote-anyway"
+  | "check"
   | "download-again";
