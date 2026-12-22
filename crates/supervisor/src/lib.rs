@@ -8,6 +8,7 @@
 //! [`FixAction`] buttons.
 
 pub mod backend;
+mod naming;
 pub mod problem;
 pub mod snapshot;
 mod supervisor;
@@ -16,7 +17,7 @@ pub use backend::{
     Backend, BackendFactory, LftpBackend, Listing, PinnedHostKey, ProgressFn, RemoteLister,
     SevenZipUnpacker, Unpacker,
 };
-pub use problem::{FixAction, Problem, ProblemId};
+pub use problem::{FixAction, Problem, ProblemId, setting_name};
 pub use snapshot::{
     Activity, ExtractView, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot,
 };

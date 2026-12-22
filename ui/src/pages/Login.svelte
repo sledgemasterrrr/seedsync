@@ -14,7 +14,7 @@
     try {
       const r = await api.login(password);
       password = "";
-      loggedIn(r.temporary);
+      loggedIn(r);
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
     }

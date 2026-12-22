@@ -35,7 +35,7 @@ impl HostCheck {
     pub fn set(&self, setting: &str) {
         let names = setting
             .split([',', ' ', '\t', '\n'])
-            .map(|n| n.trim().trim_end_matches('.').to_ascii_lowercase())
+            .map(host_name)
             .filter(|n| !n.is_empty())
             .collect();
         if let Ok(mut v) = self.0.write() {
@@ -69,6 +69,15 @@ impl HostCheck {
                     .is_some_and(|domain| name.ends_with(&format!(".{domain}")))
         })
     }
+}
+
+/// The name in one entry of the setting. A pasted `https://name:port/path`
+/// counts as `name`, since only the name is compared.
+fn host_name(entry: &str) -> String {
+    let entry = entry.trim();
+    let rest = entry.split_once("://").map_or(entry, |(_, rest)| rest);
+    let host = rest.split('/').next().unwrap_or(rest);
+    strip_port(host).trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// `host`, `host:port`, `[v6]` or `[v6]:port` → the name or address.

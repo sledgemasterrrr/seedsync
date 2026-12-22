@@ -107,6 +107,8 @@
         </div>
       {:else if files.length === 0 && snap.remote.state === "connecting"}
         <div class="empty"><span class="spinner"></span>Scanning your seedbox…</div>
+      {:else if files.length === 0 && snap.remote.state !== "connected"}
+        <div class="empty">Can't list the seedbox right now. The files show up here once it's connected.</div>
       {:else if files.length === 0}
         <div class="empty">The seedbox folder and the download folder are both empty.</div>
       {:else if shown.length === 0}

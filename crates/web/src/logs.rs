@@ -44,10 +44,16 @@ impl LogBuffer {
     /// A buffer that keeps the last `capacity` lines.
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(256);
+        // Ids go on rising across restarts (microseconds since 1970, which
+        // JavaScript numbers still hold exactly), so a page left open
+        // doesn't mistake the new process's lines for ones it already has.
+        let first_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |d| d.as_micros() as u64);
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 lines: VecDeque::with_capacity(capacity.min(4096)),
-                next_id: 1,
+                next_id: first_id,
             })),
             capacity: capacity.max(1),
             tx,
@@ -100,6 +106,32 @@ impl LogBuffer {
         LogLayer {
             buffer: self.clone(),
         }
+    }
+}
+
+type SetDebug = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Turns debug log lines on or off while running. The default does nothing.
+#[derive(Clone, Default)]
+pub struct DebugSwitch(Option<SetDebug>);
+
+impl DebugSwitch {
+    /// A switch that calls `set`.
+    pub fn new(set: impl Fn(bool) + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(set)))
+    }
+
+    /// Switches debug lines on or off.
+    pub fn set(&self, on: bool) {
+        if let Some(set) = &self.0 {
+            set(on);
+        }
+    }
+}
+
+impl std::fmt::Debug for DebugSwitch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DebugSwitch")
     }
 }
 

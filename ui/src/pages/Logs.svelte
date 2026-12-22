@@ -1,13 +1,15 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { clock } from "../lib/format";
-  import { live } from "../lib/state.svelte";
+  import { live, toast } from "../lib/state.svelte";
 
   const LEVELS = ["ERROR", "WARN", "INFO", "DEBUG"] as const;
   let level = $state<(typeof LEVELS)[number]>("INFO");
   let search = $state("");
   let follow = $state(true);
   let box: HTMLDivElement | undefined = $state();
+  let width = $state(0);
+  let height = $state(0);
 
   const shown = $derived.by(() => {
     const max = LEVELS.indexOf(level);
@@ -21,18 +23,42 @@
   });
 
   $effect(() => {
-    void shown.length;
+    // The newest line, not the count: that stops changing at the maximum.
+    void shown[shown.length - 1]?.id;
+    // Turning a phone or resizing the window wraps the lines differently.
+    void [width, height];
     if (follow && box) void tick().then(() => box && (box.scrollTop = box.scrollHeight));
   });
 
   function onScroll() {
-    if (!box) return;
+    // Moved by a new size, not by the user: the effect above scrolls it back.
+    if (!box || box.clientWidth !== width || box.clientHeight !== height) return;
     follow = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   }
 
-  function copy() {
+  async function copyText(text: string) {
+    // Browsers only offer navigator.clipboard over HTTPS or on localhost,
+    // and SeedSync is usually opened as http://<address>:8800.
+    if (navigator.clipboard) return navigator.clipboard.writeText(text);
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    const done = document.execCommand("copy");
+    area.remove();
+    if (!done) throw new Error("copy refused");
+  }
+
+  async function copy() {
     const text = shown.map((l) => `${new Date(l.at_ms).toISOString()} ${l.level} ${l.message}`).join("\n");
-    void navigator.clipboard?.writeText(text);
+    try {
+      await copyText(text);
+      toast("ok", `Copied ${shown.length} ${shown.length === 1 ? "line" : "lines"}`);
+    } catch {
+      toast("error", "Your browser didn't allow copying. Select the lines and copy them by hand.");
+    }
   }
 </script>
 
@@ -51,7 +77,7 @@
     </label>
     <button class="small" onclick={copy}>Copy</button>
   </div>
-  <div class="log" bind:this={box} onscroll={onScroll} role="log" aria-live="off">
+  <div class="log" bind:this={box} bind:clientWidth={width} bind:clientHeight={height} onscroll={onScroll} role="log" aria-live="off">
     {#each shown as l (l.id)}
       <div class="line {l.level.toLowerCase()}">
         <span class="t">{clock(l.at_ms)}</span>
