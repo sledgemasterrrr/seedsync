@@ -7,6 +7,7 @@
 
 use crate::probe::{cpu_time, open_connections};
 use seedsync_core::{ScannedFile, Settings, TransferEngine};
+use seedsync_remote::ssh::shell_quote;
 use seedsync_store::Store;
 use seedsync_supervisor::{
     BackendFactory, HOST_KEY, HOST_PUBLIC_KEY, LftpBackend, PinnedHostKey, RemoteLister,
@@ -20,6 +21,7 @@ use std::io::Read;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 pub const HELP: &str = "\
 Usage:
@@ -31,16 +33,21 @@ Usage:
 Downloads every <NAME> (a file or folder in the seedbox folder from Settings)
 as a queue, with lftp and with SeedSync's own downloader, once per run for
 each combination of settings. It prints the time, the total speed, the CPU
-time and the most SSH connections open for every run, then the median of each
-combination and the fastest one. Every copy is checked to be identical to the
-first one and then deleted.
+time and the most SSH connections seen for every run, then the median of each
+combination and the fastest one. Every copy is checked against the first one
+and deleted. At the end the first copies are checked against checksums made
+on the seedbox (if it has sha256sum or shasum).
+
+With several names and no --parallel or --connections, a short test runs: one
+at a time and up to 4 at once, with 4 and 16 connections per file, 2 runs.
 
 Two speeds are shown. \"On disk\" counts until every file is really written to
 the disk and is the one to compare: lftp ends while part of a file is still in
 memory, SeedSync's own downloader does not. \"Transfer\" stops when the engine
 says it is done. Each run starts after the disk has caught up.
 
-  --runs <N>            runs of each combination (default 3)
+  --runs <N>            runs of each combination (default 3, or 2 for
+                        the short test)
   --parallel <LIST>     how many of the names download at the same time, e.g.
                         1,2,4 (default 1); needs at least that many names
   --connections <LIST>  connections per file to try, e.g. 4,8,16 (default:
@@ -52,17 +59,24 @@ says it is done. Each run starts after the disk has caught up.
                         refuse or ban too many connections, so raise it in
                         steps
   --engines <LIST>      lftp, native or lftp,native (default both)
-  --max-gb <N>          refuse to start if the whole test would download
-                        more than this many GB (default 100)
+  --max-gb <N>          refuse to start if the files of the whole test add
+                        up to more than this many GB (default 50). SSH
+                        itself and retries after a dropped connection come
+                        on top
   --dir <DIR>           where the copies go while the test runs (default:
                         the system temp folder); it needs room for one copy
                         of all the names
 
+Connections are counted 4 times a second, so a very short peak can be missed.
 Stop other downloads first, or they share the speed. The first run can be
 slower while the seedbox reads from its own disk, which the median smooths
 out. Ctrl+C stops the test and deletes its files. Your download folder and
 SeedSync's history are not touched.";
 
+/// The error when the test is cancelled.
+const STOPPED: &str = "stopped before the test was done";
+/// Size and SHA-256 (hex) by path inside an item.
+type Sums = BTreeMap<String, (u64, String)>;
 /// The total connection limit when the settings have none.
 const SAFE_LIMIT: u32 = 32;
 /// Room left free on the disk on top of the copies.
@@ -108,24 +122,20 @@ fn numbers(arg: &str, value: &str, max: u32) -> Result<Vec<u32>, String> {
 
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut names: Vec<String> = Vec::new();
-    let mut runs = 3;
+    let mut runs = None;
     let mut dir = std::env::temp_dir();
     let mut config_dir = None;
     let mut connections = Vec::new();
-    let mut parallel = vec![1];
+    let mut parallel = Vec::new();
     let mut engines = vec![Which::Lftp, Which::Native];
     let mut limit = None;
-    let mut max_gb = 100;
+    let mut max_gb = 50;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--runs" => {
-                runs = value()?
-                    .parse()
-                    .ok()
-                    .filter(|n| (1..=100).contains(n))
-                    .ok_or("--runs must be a number from 1 to 100")?;
+                runs = Some(number(arg, value()?, 100)?);
             }
             "--dir" => dir = value()?.into(),
             "--config-dir" => config_dir = Some(value()?.into()),
@@ -161,6 +171,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if names.is_empty() {
         return Err("give the name of a file or folder on the seedbox to download".into());
     }
+    let short = names.len() > 1 && parallel.is_empty() && connections.is_empty();
+    if short {
+        connections = vec![4, 16];
+        parallel = vec![1, names.len().min(4) as u32];
+    } else if parallel.is_empty() {
+        parallel = vec![1];
+    }
     if let Some(p) = parallel.iter().find(|p| **p as usize > names.len()) {
         return Err(format!(
             "--parallel {p} needs at least {p} names to download at once (got {})",
@@ -169,7 +186,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     Ok(Options {
         names,
-        runs,
+        runs: runs.unwrap_or(if short { 2 } else { 3 }),
         dir,
         config_dir,
         connections,
@@ -192,7 +209,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             config_dir.display()
         ));
     }
-    let loaded = Store::open(&config_dir).and_then(|(store, _)| {
+    let loaded = Store::open_read_only(&config_dir).and_then(|store| {
         let (settings, _) = store.load_settings()?;
         let pinned = PinnedHostKey {
             fingerprint: store.value(HOST_KEY)?,
@@ -216,7 +233,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("could not start: {e}"))?;
-    runtime.block_on(run(opts, config_dir, settings, pinned))
+    runtime.block_on(run(opts, settings, pinned))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,8 +281,10 @@ struct Bench {
     items: Vec<ScannedFile>,
     /// Total connections allowed.
     limit: u32,
-    /// Where the copies go.
+    /// Where the copies go: a new folder only this test uses.
     root: PathBuf,
+    /// Turns true when the test should stop.
+    stop: watch::Receiver<bool>,
 }
 
 /// A combination that worked, with the time of each of its runs.
@@ -285,16 +304,24 @@ struct Results {
     samples: Vec<Sample>,
     /// Combinations that failed. They are not tried again.
     failed: Vec<(Combo, String)>,
+    /// The copies match checksums made on the seedbox. False when it has no
+    /// tool for that.
+    seedbox_checked: bool,
 }
 
 async fn run(
     opts: Options,
-    config_dir: PathBuf,
     mut settings: Settings,
     mut pinned: PinnedHostKey,
 ) -> Result<(), String> {
+    // lftp's ssh needs the seedbox key in a file. SeedSync's own file is
+    // left alone; this private copy is deleted at the end.
+    let state = tempfile::Builder::new()
+        .prefix("seedsync-benchmark-")
+        .tempdir()
+        .map_err(|e| format!("could not create a temporary folder: {e}"))?;
     let factory = LftpBackend {
-        known_hosts: config_dir.join("known_hosts"),
+        known_hosts: state.path().join("known_hosts"),
     };
 
     // Find the items, which also proves the login and the pinned key work.
@@ -307,8 +334,9 @@ async fn run(
     if pinned.public_key.is_none() {
         pinned.public_key = RemoteLister::host_public_key(&mut lister);
     }
-    RemoteLister::disconnect(&mut lister).await;
     let items = find_items(&opts.names, &scan.files, &settings.lftp.remote_path)?;
+    refuse_links(&mut lister, &items, &settings.lftp.remote_path).await?;
+    RemoteLister::disconnect(&mut lister).await;
 
     let l = &mut settings.lftp;
     let saved_limit = l.num_max_total_connections;
@@ -344,15 +372,15 @@ async fn run(
     );
 
     let total: u64 = items.iter().map(|i| i.size).sum();
-    let bench = Bench {
+    let (stop_tx, stop) = watch::channel(false);
+    let mut bench = Bench {
         settings,
         factory,
         pinned,
         items,
         limit,
-        root: opts
-            .dir
-            .join(format!("seedsync-benchmark-{}", std::process::id())),
+        root: PathBuf::new(),
+        stop,
     };
     let (combos, same) = combinations(&bench, &opts);
     for (c, first) in &same {
@@ -365,7 +393,7 @@ async fn run(
     let passes = combos.len() as u64 * u64::from(opts.runs);
     let traffic = total.saturating_mul(passes);
     println!(
-        "Each run downloads {} item(s), {:.1} MB. {passes} runs, {:.1} GB of traffic in all",
+        "Each run downloads {} item(s), {:.1} MB. {passes} runs, {:.1} GB of files in all",
         bench.items.len(),
         total as f64 / 1e6,
         traffic as f64 / 1e9
@@ -378,21 +406,39 @@ async fn run(
     }
 
     let made_dir = !opts.dir.exists();
-    std::fs::create_dir_all(&bench.root)
-        .map_err(|e| format!("could not create {}: {e}", bench.root.display()))?;
-    let result = tokio::select! {
-        r = timed_runs(&bench, &combos, opts.runs) => r,
-        () = interrupted() => {
-            println!("Stopping and cleaning up...");
-            Err("stopped before the test was done".to_owned())
-        }
-    };
-    clean_up(&bench.root).await;
+    let no_folder = |e| format!("could not create a folder in {}: {e}", opts.dir.display());
+    std::fs::create_dir_all(&opts.dir).map_err(no_folder)?;
+    // Always a new folder with a random name, so what is deleted at the end
+    // is only ever what this test made.
+    let root = tempfile::Builder::new()
+        .prefix("seedsync-benchmark-")
+        .tempdir_in(&opts.dir)
+        .map_err(no_folder)?;
+    bench.root = root.path().to_owned();
+    tokio::spawn(async move {
+        interrupted().await;
+        println!("Stopping and cleaning up...");
+        stop_tx.send_replace(true);
+        // Kept, so waiting for a stop goes on working.
+        std::future::pending::<()>().await;
+    });
+    let result = timed_runs(&bench, &combos, opts.runs).await;
+    let cleaned = root.close().map_err(|e| {
+        format!(
+            "could not delete the test folder {}: {e}. Please delete it yourself",
+            bench.root.display()
+        )
+    });
     if made_dir {
         // Only removed when empty, so nothing else is ever deleted.
         let _ = std::fs::remove_dir(&opts.dir);
     }
-    report(&result?, &combos, total)
+    let result = result.and_then(|r| report(&r, &combos, total));
+    match (result, cleaned) {
+        (Err(a), Err(b)) => Err(format!("{a}\nerror: {b}")),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 /// Ctrl+C, or being asked to end (`docker stop`).
@@ -410,22 +456,6 @@ async fn interrupted() {
         r = tokio::signal::ctrl_c() => if r.is_err() { std::future::pending().await },
         () = term => {}
     }
-}
-
-/// Deletes the test's own folder. A download that was just cut off can
-/// still be writing its last block, so it is tried a few times.
-async fn clean_up(root: &Path) {
-    for _ in 0..20 {
-        let _ = std::fs::remove_dir_all(root);
-        if !root.exists() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if !root.exists() {
-                return;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    println!("Could not delete {}, please delete it", root.display());
 }
 
 fn find_items(
@@ -447,6 +477,34 @@ fn find_items(
             }
         })
         .collect()
+}
+
+/// Refuses folders with links in them: lftp copies a link as a link and the
+/// native engine skips it, so the two would not do the same work.
+async fn refuse_links(
+    lister: &mut <LftpBackend as BackendFactory>::Lister,
+    items: &[ScannedFile],
+    remote_path: &str,
+) -> Result<(), String> {
+    let root = remote_path.trim_end_matches('/');
+    for item in items.iter().filter(|i| i.is_dir) {
+        let folder = format!("{root}/{}/", item.name);
+        let out = lister
+            .client()
+            .exec(
+                &format!("find {} -type l", shell_quote(&folder)),
+                Duration::from_secs(60),
+            )
+            .await
+            .map_err(|e| format!("could not look inside {}: {e}", item.name))?;
+        if !out.stdout.is_empty() {
+            return Err(format!(
+                "{} has links in it, which the two engines treat differently. Pick another folder or single files",
+                item.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Every combination to time, and those left out because the connection
@@ -496,6 +554,14 @@ fn combinations(bench: &Bench, opts: &Options) -> (Vec<Combo>, Vec<(Combo, Combo
 }
 
 impl Bench {
+    fn check_stop(&self) -> Result<(), String> {
+        if *self.stop.borrow() {
+            Err(STOPPED.into())
+        } else {
+            Ok(())
+        }
+    }
+
     /// The saved settings, changed to this combination.
     fn settings_for(&self, combo: Combo) -> Settings {
         let mut s = self.settings.clone();
@@ -540,7 +606,8 @@ async fn timed_runs(bench: &Bench, combos: &[Combo], runs: u32) -> Result<Result
         ));
     }
     // The first copy of each item is what every later copy must match.
-    let mut reference: BTreeMap<String, BTreeMap<PathBuf, [u8; 32]>> = BTreeMap::new();
+    let mut reference: BTreeMap<String, Sums> = BTreeMap::new();
+    let mut count = 0u32;
     let mut results = Results::default();
     for run in 1..=runs {
         // Swap the order each run so no setting always gets the seedbox's
@@ -553,13 +620,17 @@ async fn timed_runs(bench: &Bench, combos: &[Combo], runs: u32) -> Result<Result
             if results.failed.iter().any(|(c, _)| *c == combo) {
                 continue;
             }
-            let dir = bench.root.join("copy");
-            std::fs::create_dir_all(&dir)
+            bench.check_stop()?;
+            // A new folder every time: nothing left from one run can reach
+            // the next.
+            count += 1;
+            let dir = bench.root.join(format!("run-{count}"));
+            std::fs::create_dir(&dir)
                 .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
             match one_run(bench, combo, &dir).await {
                 Ok((sample, cpu)) => {
                     println!(
-                        "run {run}  {}  {:>7.1} s  {:>7.1} MB/s on disk  {:>7.1} MB/s transfer  cpu {:>6.1} s  {:>3} connections open",
+                        "run {run}  {}  {:>7.1} s  {:>7.1} MB/s on disk  {:>7.1} MB/s transfer  cpu {:>6.1} s  {:>3} connections seen",
                         combo.describe(),
                         sample.on_disk.as_secs_f64(),
                         mb_per_s(total, sample.on_disk),
@@ -576,10 +647,24 @@ async fn timed_runs(bench: &Bench, combos: &[Combo], runs: u32) -> Result<Result
                     println!("run {run}  {}  failed: {e}", combo.describe());
                     results.failed.push((combo, e.to_string()));
                 }
+                Err(e) if e.kind == TransferErrorKind::Stopped => return Err(STOPPED.into()),
                 Err(e) => return Err(format!("{} failed: {e}", combo.which.label())),
             }
-            clean_up(&dir).await;
+            // Copies that pile up would fill the disk, so this ends the test.
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| format!("could not delete {}: {e}", dir.display()))?;
         }
+    }
+    bench.check_stop()?;
+    if !reference.is_empty() {
+        println!("\nChecking against the seedbox's own checksums...");
+        let mut stop = bench.stop.clone();
+        // Done last, so the seedbox reading the files doesn't speed up the
+        // first run.
+        results.seedbox_checked = tokio::select! {
+            r = check_with_seedbox(bench, &reference) => r?,
+            _ = stop.wait_for(|s| *s) => return Err(STOPPED.into()),
+        };
     }
     Ok(results)
 }
@@ -610,7 +695,7 @@ async fn one_run(
     let cpu_before = cpu_time();
     let start = Instant::now();
     {
-        let downloads = download_all(&engine, &jobs, combo.parallel as usize);
+        let downloads = download_all(&engine, &jobs, combo.parallel as usize, bench.stop.clone());
         tokio::pin!(downloads);
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -644,35 +729,45 @@ async fn one_run(
 
 /// Waits until every file under `path` is on the disk.
 fn flush_tree(path: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(path)?.is_dir() {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
         for entry in std::fs::read_dir(path)? {
             flush_tree(&entry?.path())?;
         }
         Ok(())
-    } else {
+    } else if meta.is_file() {
         std::fs::File::open(path)?.sync_all()
+    } else {
+        Ok(())
     }
 }
 
-/// Compares every downloaded copy with the first one of that item.
+/// Checks every downloaded copy: the files and sizes the scan listed, and
+/// the same content as the first copy of that item.
 async fn check_copies(
     bench: &Bench,
     combo: Combo,
     dir: &Path,
-    reference: &mut BTreeMap<String, BTreeMap<PathBuf, [u8; 32]>>,
+    reference: &mut BTreeMap<String, Sums>,
 ) -> Result<(), String> {
     for item in &bench.items {
         let copy = dir.join(&item.name);
-        let sums = tokio::task::spawn_blocking(move || tree_hash(&copy))
+        let sums = tokio::task::spawn_blocking(move || tree_sums(&copy))
             .await
             .map_err(|e| e.to_string())??;
-        if *reference
-            .entry(item.name.clone())
-            .or_insert_with(|| sums.clone())
-            != sums
-        {
+        if let Some(what) = difference(item, &sums) {
             return Err(format!(
-                "{}: {} differs from the first copy. Nothing was changed in your download folder; please report this",
+                "{}: {}: {what}. Either it changed on the seedbox during the test, or the download is wrong; if it didn't change, please report this",
+                combo.describe(),
+                item.name
+            ));
+        }
+        let first = reference
+            .entry(item.name.clone())
+            .or_insert_with(|| sums.clone());
+        if *first != sums {
+            return Err(format!(
+                "{}: {} differs from the first copy. Nothing was changed in your download folder. If the file didn't change on the seedbox during the test, please report this",
                 combo.describe(),
                 item.name
             ));
@@ -681,35 +776,160 @@ async fn check_copies(
     Ok(())
 }
 
+/// What is wrong with a copy compared with the seedbox scan, if anything:
+/// a missing, extra or wrongly sized file.
+fn difference(item: &ScannedFile, sums: &Sums) -> Option<String> {
+    fn add(item: &ScannedFile, path: &str, out: &mut BTreeMap<String, u64>) {
+        if item.is_dir {
+            for c in &item.children {
+                let sub = if path.is_empty() {
+                    c.name.clone()
+                } else {
+                    format!("{path}/{}", c.name)
+                };
+                add(c, &sub, out);
+            }
+        } else {
+            out.insert(path.to_owned(), item.size);
+        }
+    }
+    let mut want = BTreeMap::new();
+    add(item, "", &mut want);
+    for (path, size) in &want {
+        match sums.get(path) {
+            None => return Some(format!("'{path}' is missing")),
+            Some((have, _)) if have != size => {
+                return Some(format!("'{path}' has {have} bytes instead of {size}"));
+            }
+            Some(_) => {}
+        }
+    }
+    sums.keys()
+        .find(|p| !want.contains_key(*p))
+        .map(|p| format!("'{p}' is not in the seedbox listing"))
+}
+
+/// Compares the first copies with checksums made on the seedbox. False if
+/// it has no tool to make them.
+async fn check_with_seedbox(
+    bench: &Bench,
+    reference: &BTreeMap<String, Sums>,
+) -> Result<bool, String> {
+    const NO_TOOL: u32 = 97;
+    let mut lister = bench.factory.build(&bench.settings, &bench.pinned).lister;
+    let root = bench.settings.lftp.remote_path.trim_end_matches('/');
+    for (name, sums) in reference {
+        for (rel, (size, sum)) in sums {
+            let path = if rel.is_empty() {
+                format!("{root}/{name}")
+            } else {
+                format!("{root}/{name}/{rel}")
+            };
+            // Reading through a redirect keeps odd names out of the output.
+            let command = format!(
+                "f={}; if command -v sha256sum >/dev/null 2>&1; then sha256sum < \"$f\"; \
+                 elif command -v shasum >/dev/null 2>&1; then shasum -a 256 < \"$f\"; \
+                 else exit {NO_TOOL}; fi",
+                shell_quote(&path)
+            );
+            // Allows for a slow, busy disk: 5 MB/s.
+            let timeout = Duration::from_secs(60 + size / 5_000_000);
+            let out = lister
+                .client()
+                .exec(&command, timeout)
+                .await
+                .map_err(|e| format!("could not make checksums on the seedbox: {e}"))?;
+            if out.exit_status == Some(NO_TOOL) {
+                RemoteLister::disconnect(&mut lister).await;
+                return Ok(false);
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let theirs = text.split_whitespace().next().unwrap_or("");
+            if !out.success() || theirs.len() != 64 {
+                return Err(format!(
+                    "could not make a checksum of {path} on the seedbox: {}",
+                    out.stderr_text()
+                ));
+            }
+            if !theirs.eq_ignore_ascii_case(sum) {
+                return Err(format!(
+                    "the downloads of {path} differ from the file on the seedbox. Nothing was changed in your download folder; if the file didn't change during the test, please report this"
+                ));
+            }
+        }
+    }
+    RemoteLister::disconnect(&mut lister).await;
+    Ok(true)
+}
+
 /// Downloads every job, `at_once` at a time, like the queue does. When one
-/// fails the others are stopped.
+/// fails, or `stop` turns true, the others are stopped. Returns only when
+/// every download has ended.
 async fn download_all(
     engine: &AnyEngine,
     jobs: &[TransferJob],
     at_once: usize,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<(), TransferError> {
+    let (halt_tx, halt) = watch::channel(false);
     let mut pending = jobs.iter().cloned();
     let mut running = tokio::task::JoinSet::new();
-    let result = loop {
-        while running.len() < at_once.max(1) {
+    let mut result = Ok(());
+    loop {
+        while result.is_ok() && running.len() < at_once.max(1) {
             let Some(job) = pending.next() else { break };
-            let engine = engine.clone();
-            running.spawn(async move { engine.start(&job).await?.wait().await });
+            let (engine, halt) = (engine.clone(), halt.clone());
+            running.spawn(async move { download(&engine, &job, halt).await });
         }
-        match running.join_next().await {
-            None => break Ok(()),
-            Some(Ok(Ok(()))) => {}
-            Some(Ok(Err(e))) => break Err(e),
-            Some(Err(e)) => {
-                break Err(TransferError {
-                    kind: TransferErrorKind::Temporary,
-                    message: format!("a download task ended unexpectedly: {e}"),
-                });
+        let halted = *halt_tx.borrow();
+        let ended = tokio::select! {
+            ended = running.join_next() => ended,
+            _ = stop.wait_for(|s| *s), if !halted => {
+                if result.is_ok() {
+                    result = Err(TransferError {
+                        kind: TransferErrorKind::Stopped,
+                        message: STOPPED.into(),
+                    });
+                }
+                halt_tx.send_replace(true);
+                continue;
             }
+        };
+        let error = match ended {
+            None => return result,
+            Some(Ok(Ok(()))) => continue,
+            Some(Ok(Err(e))) => e,
+            Some(Err(e)) => TransferError {
+                kind: TransferErrorKind::Temporary,
+                message: format!("a download task ended unexpectedly: {e}"),
+            },
+        };
+        if result.is_ok() {
+            result = Err(error);
         }
+        halt_tx.send_replace(true);
+    }
+}
+
+/// One download, stopped properly when `halt` turns true.
+async fn download(
+    engine: &AnyEngine,
+    job: &TransferJob,
+    mut halt: watch::Receiver<bool>,
+) -> Result<(), TransferError> {
+    let transfer = engine.start(job).await?;
+    let handle = transfer.stop_handle();
+    let done = transfer.wait();
+    tokio::pin!(done);
+    let ended = tokio::select! {
+        r = &mut done => Some(r),
+        _ = halt.wait_for(|h| *h) => None,
     };
-    running.shutdown().await;
-    result
+    if let Some(r) = ended {
+        return r;
+    }
+    handle.stop();
+    done.await
 }
 
 /// The middle value, or the mean of the middle two.
@@ -744,7 +964,7 @@ fn report(results: &Results, combos: &[Combo], total: u64) -> Result<(), String>
         };
         let speed = mb_per_s(total, mid);
         println!(
-            "{}  {speed:>7.1} MB/s  ({:.1} to {:.1})  transfer {:>7.1} MB/s  {peak:>3} connections open",
+            "{}  {speed:>7.1} MB/s  ({:.1} to {:.1})  transfer {:>7.1} MB/s  {peak:>3} connections seen",
             combo.describe(),
             mb_per_s(total, *slow),
             mb_per_s(total, *fast),
@@ -758,7 +978,14 @@ fn report(results: &Results, combos: &[Combo], total: u64) -> Result<(), String>
         for (c, s) in speeds.iter().skip(1).filter(|(_, s)| *s >= speed * 0.9) {
             println!("Close (within 10%): {}  {s:.1} MB/s", c.describe());
         }
-        println!("Every download matched the first copy byte for byte.");
+        println!(
+            "{}",
+            if results.seedbox_checked {
+                "Every download matched the seedbox's checksums."
+            } else {
+                "Every download matched the first copy byte for byte. The seedbox has no sha256sum or shasum, so the first copy itself could only be checked for missing files and sizes."
+            }
+        );
     }
     match results.failed.len() {
         0 => Ok(()),
@@ -770,9 +997,11 @@ fn mb_per_s(bytes: u64, took: Duration) -> f64 {
     bytes as f64 / 1e6 / took.as_secs_f64().max(1e-9)
 }
 
-/// SHA-256 of every file under `path` (or of `path` itself), by relative name.
-fn tree_hash(path: &Path) -> Result<BTreeMap<PathBuf, [u8; 32]>, String> {
-    let mut out = BTreeMap::new();
+/// Size and SHA-256 of every file under `path`, or of `path` itself (then
+/// the name is empty), by relative name. Links are left out, as the seedbox
+/// scan leaves them out: lftp copies them and the native engine doesn't.
+fn tree_sums(path: &Path) -> Result<Sums, String> {
+    let mut out = Sums::new();
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         let full = if rel.as_os_str().is_empty() {
@@ -780,35 +1009,41 @@ fn tree_hash(path: &Path) -> Result<BTreeMap<PathBuf, [u8; 32]>, String> {
         } else {
             path.join(&rel)
         };
-        let meta = std::fs::symlink_metadata(&full)
-            .map_err(|e| format!("could not read {}: {e}", full.display()))?;
+        let err = |e: std::io::Error| format!("could not read {}: {e}", full.display());
+        let meta = std::fs::symlink_metadata(&full).map_err(err)?;
         if meta.is_dir() {
-            let entries = std::fs::read_dir(&full)
-                .map_err(|e| format!("could not read {}: {e}", full.display()))?;
-            for entry in entries {
-                let entry = entry.map_err(|e| format!("could not read {}: {e}", full.display()))?;
-                stack.push(rel.join(entry.file_name()));
+            for entry in std::fs::read_dir(&full).map_err(err)? {
+                stack.push(rel.join(entry.map_err(err)?.file_name()));
             }
-        } else {
-            out.insert(rel, file_hash(&full)?);
+        } else if meta.is_file() {
+            out.insert(
+                rel.to_string_lossy().into_owned(),
+                file_sum(&full).map_err(err)?,
+            );
         }
     }
     Ok(out)
 }
 
-fn file_hash(path: &Path) -> Result<[u8; 32], String> {
-    let err = |e: std::io::Error| format!("could not read {}: {e}", path.display());
-    let mut file = std::fs::File::open(path).map_err(err)?;
+fn file_sum(path: &Path) -> std::io::Result<(u64, String)> {
+    let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
+    let mut size = 0;
     loop {
-        let n = file.read(&mut buf).map_err(err)?;
+        let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
+        size += n as u64;
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().into())
+    let hex = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((size, hex))
 }
 
 #[cfg(test)]
@@ -869,9 +1104,42 @@ mod tests {
         let o = parse(&args(&["a", "--limit", "64", "--max-gb", "250"])).unwrap();
         assert_eq!((o.limit, o.max_gb), (Some(64), 250));
         let o = parse(&args(&["a"])).unwrap();
-        assert_eq!((o.limit, o.max_gb), (None, 100));
+        assert_eq!((o.limit, o.max_gb), (None, 50));
         assert!(parse(&args(&["a", "--limit", "0"])).is_err());
         assert!(parse(&args(&["a", "--limit", "1000"])).is_err());
+    }
+
+    #[test]
+    fn several_names_alone_give_the_short_test() {
+        let o = parse(&args(&["a", "b", "c", "d", "e"])).unwrap();
+        assert_eq!(o.parallel, [1, 4]);
+        assert_eq!(o.connections, [4, 16]);
+        assert_eq!(o.runs, 2);
+        let o = parse(&args(&["a", "b", "--runs", "5"])).unwrap();
+        assert_eq!((o.parallel, o.runs), (vec![1, 2], 5));
+        let o = parse(&args(&["a", "b", "--connections", "8"])).unwrap();
+        assert_eq!((o.parallel, o.runs), (vec![1], 3));
+    }
+
+    #[test]
+    fn missing_extra_and_short_files_are_found() {
+        let file = |name: &str, size| ScannedFile::file(name, size, None);
+        let subs = ScannedFile::dir("Subs", None, vec![file("en", 4)]);
+        let item = ScannedFile::dir("Show", None, vec![file("e1", 3), subs]);
+        let sums = |list: &[(&str, u64)]| -> Sums {
+            list.iter()
+                .map(|(n, s)| ((*n).to_owned(), (*s, String::new())))
+                .collect()
+        };
+        assert_eq!(difference(&item, &sums(&[("e1", 3), ("Subs/en", 4)])), None);
+        for bad in [
+            &[("e1", 3)][..],
+            &[("e1", 3), ("Subs/en", 5)],
+            &[("e1", 3), ("Subs/en", 4), ("new", 1)],
+        ] {
+            assert!(difference(&item, &sums(bad)).is_some(), "{bad:?}");
+        }
+        assert_eq!(difference(&file("film", 9), &sums(&[("", 9)])), None);
     }
 
     #[test]
@@ -902,6 +1170,7 @@ mod tests {
             items: vec![item("film.mkv", false), item("Show S01", true)],
             limit,
             root: PathBuf::from("/nowhere"),
+            stop: watch::channel(false).1,
         }
     }
 
@@ -942,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_hash_spots_a_difference() {
+    fn tree_sums_spot_a_difference() {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
         for d in [a.path(), b.path()] {
@@ -951,19 +1220,19 @@ mod tests {
             std::fs::write(d.join("x/two"), b"also same").unwrap();
         }
         assert_eq!(
-            tree_hash(&a.path().join("x")).unwrap(),
-            tree_hash(&b.path().join("x")).unwrap()
+            tree_sums(&a.path().join("x")).unwrap(),
+            tree_sums(&b.path().join("x")).unwrap()
         );
         std::fs::write(b.path().join("x/two"), b"also samE").unwrap();
         assert_ne!(
-            tree_hash(&a.path().join("x")).unwrap(),
-            tree_hash(&b.path().join("x")).unwrap()
+            tree_sums(&a.path().join("x")).unwrap(),
+            tree_sums(&b.path().join("x")).unwrap()
         );
         std::fs::write(b.path().join("x/two"), b"also same").unwrap();
         std::fs::write(b.path().join("x/extra"), b"").unwrap();
         assert_ne!(
-            tree_hash(&a.path().join("x")).unwrap(),
-            tree_hash(&b.path().join("x")).unwrap()
+            tree_sums(&a.path().join("x")).unwrap(),
+            tree_sums(&b.path().join("x")).unwrap()
         );
     }
 }

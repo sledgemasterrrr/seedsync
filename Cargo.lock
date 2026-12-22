@@ -1977,6 +1977,7 @@ version = "1.0.0"
 dependencies = [
  "rustix",
  "seedsync-core",
+ "seedsync-remote",
  "seedsync-store",
  "seedsync-supervisor",
  "seedsync-transfer",

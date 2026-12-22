@@ -1070,6 +1070,26 @@ async fn parallel_limit_is_respected() {
     h.shutdown().await;
 }
 
+/// Every download needs a connection, so a total limit below the number of
+/// downloads at once means fewer downloads at once.
+#[tokio::test]
+async fn connection_limit_below_the_slots_is_kept() {
+    let env = Env::new();
+    let h = env.start();
+    let mut s = settings(&env.local);
+    s.lftp.num_max_parallel_downloads = nz(4);
+    s.lftp.num_max_total_connections = 1;
+    h.update_settings(s).await.unwrap();
+    env.fake
+        .set_remote((0..6).map(|i| file(&format!("f{i}"), 3)).collect());
+    wait_for(&h, "all done", |s| {
+        s.files.len() == 6 && s.files.iter().all(|f| f.state == FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(env.fake.with(|w| w.max_running), 1);
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn patterns_only_and_disabled_auto_queue() {
     let env = Env::new();

@@ -48,15 +48,16 @@ Fixes from a security and reliability review of 1.0.0.
 - **The connection limit now works with lftp.** lftp 4.9 ignores its own
   limit setting, so one folder could open 64 connections with the limit at
   32. SeedSync now starts fewer files or connections per file so the limit
-  holds.
+  holds, also when it is lower than the number of downloads at once.
 
 ### Added
 
 - **`seedsync benchmark` tests several downloads at once.** Give it several
   names and lists for `--parallel`, `--connections` and `--limit`, and it
   times every combination with both engines, counting until the files are
-  really on disk. It shows the traffic first and refuses more than 100 GB
-  unless `--max-gb` allows it.
+  really on disk. Copies are checked against checksums made on the seedbox.
+  It shows the size of the test first and refuses more than 50 GB unless
+  `--max-gb` allows it.
 
 ## [1.0.0] - 2026-12-21
 
