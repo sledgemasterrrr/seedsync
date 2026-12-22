@@ -585,11 +585,14 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
     // undo the other, or remove the folder another is staged in), so it is
     // refused even when replacing is on, before anything moves.
     let mut clashes = Vec::new();
-    if let Err(e) = batch_clashes(staged, &mut clashes) {
-        discard(staged);
-        let first = &staged[0];
-        return Err(classify_io(&first.name, &first.out_dir, &e));
-    }
+    let layout = match batch_clashes(staged, &mut clashes) {
+        Ok(l) => l,
+        Err(e) => {
+            discard(staged);
+            let first = &staged[0];
+            return Err(classify_io(&first.name, &first.out_dir, &e));
+        }
+    };
     if !clashes.is_empty() {
         discard(staged);
         clashes.sort();
@@ -639,7 +642,7 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
         });
     }
     for s in staged {
-        if let Err(e) = move_tree(&s.staging, &s.out_dir, overwrite) {
+        if let Err(e) = move_tree(&s.staging, &s.out_dir, &layout, overwrite) {
             discard(staged);
             return Err(classify_io(&s.name, &s.out_dir, &e));
         }
@@ -671,17 +674,39 @@ fn drop_outward_links(s: &Staged) -> Result<(), ExtractError> {
     Ok(())
 }
 
+/// What fills a final path.
+struct Seen {
+    staged: PathBuf,
+    to: PathBuf,
+    is_dir: bool,
+}
+
+/// Everything a batch puts in place, by [`names::key`]: the first archive's
+/// spelling of each path.
+struct Layout {
+    seen: std::collections::HashMap<Vec<u8>, Seen>,
+    ignore_case: bool,
+}
+
+impl Layout {
+    /// Where `name` goes in `dst`: spelled as the first archive that has it
+    /// did. `Show` and `show` are one folder where case is ignored, but a
+    /// network share can go on saying for a second that `show` isn't there
+    /// after `Show` was made, so the disk can't be asked.
+    fn target(&self, dst: &Path, name: &std::ffi::OsStr) -> PathBuf {
+        let to = dst.join(name);
+        match self.seen.get(&names::key(&to, self.ignore_case)) {
+            Some(s) => dst.join(s.to.file_name().unwrap_or(name)),
+            None => to,
+        }
+    }
+}
+
 /// Final paths that two staged trees of one batch would both fill with
 /// different things (different files, or a file and a folder), each with
 /// the other archive's path for it. Folders merge; identical files don't
 /// count. If any of the output folders ignores case, so does the comparison.
-fn batch_clashes(staged: &[Staged], out: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
-    /// What fills a final path.
-    struct Seen {
-        staged: PathBuf,
-        to: PathBuf,
-        is_dir: bool,
-    }
+fn batch_clashes(staged: &[Staged], out: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<Layout> {
     fn walk(
         src: &Path,
         dst: &Path,
@@ -736,7 +761,7 @@ fn batch_clashes(staged: &[Staged], out: &mut Vec<(PathBuf, PathBuf)>) -> std::i
     for s in staged {
         walk(&s.staging, &s.out_dir, ignore_case, &mut seen, out)?;
     }
-    Ok(())
+    Ok(Layout { seen, ignore_case })
 }
 
 /// Paths (relative to the output folder) that exist and differ from what
@@ -768,19 +793,19 @@ fn find_conflicts(
 /// left as they are; different ones are replaced (only reached with
 /// overwrite on, or when nothing conflicts). Merged folders and identical
 /// files stay behind in `src`, for the caller to remove.
-fn move_tree(src: &Path, dst: &Path, overwrite: bool) -> std::io::Result<()> {
+fn move_tree(src: &Path, dst: &Path, layout: &Layout, overwrite: bool) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     // Listed in full first: moving files out of a folder while listing it
     // can make a network share skip some.
     let entries = std::fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
     for entry in entries {
         let from = entry.path();
-        let to = dst.join(entry.file_name());
+        let to = layout.target(dst, &entry.file_name());
         let kind = entry.file_type()?;
         match symlink_meta(&to)? {
             None => std::fs::rename(&from, &to)?,
             Some(m) if kind.is_dir() && m.is_dir() => {
-                move_tree(&from, &to, overwrite)?;
+                move_tree(&from, &to, layout, overwrite)?;
             }
             Some(_) if same_entry(&from, &to)? => {}
             Some(_) if !overwrite => {
@@ -995,6 +1020,30 @@ mod tests {
             "{err}"
         );
         assert!(!out.exists(), "nothing may move in");
+    }
+
+    /// On a normal disk `show` really isn't there after `Show` was made,
+    /// which is what a network share can claim for a moment.
+    #[test]
+    fn folders_that_differ_by_case_merge_without_asking_the_disk() {
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("out");
+        let staged = [("one", "Show/Sub/a"), ("two", "show/sub/b")].map(|(name, file)| {
+            let staging = work.path().join(name);
+            let file = staging.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, name).unwrap();
+            Staged {
+                staging,
+                out_dir: out.clone(),
+                name: name.to_owned(),
+                ignores_case: true,
+            }
+        });
+        commit(&staged, false).unwrap();
+        assert_eq!(std::fs::read(out.join("Show/Sub/a")).unwrap(), b"one");
+        assert_eq!(std::fs::read(out.join("Show/Sub/b")).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
     }
 
     #[test]
