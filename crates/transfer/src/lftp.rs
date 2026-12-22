@@ -602,12 +602,7 @@ fn has_line_break(s: &str) -> bool {
 /// Makes partial files safe for lftp to resume (see [`partial`]).
 async fn prepare_resume(job: &TransferJob) -> Result<partial::Start, TransferError> {
     let (target, is_dir, temp) = (job.local_path(), job.is_dir, job.use_temp_file);
-    // Over one connection, `mirror` neither needs nor removes a status file.
-    let files = if is_dir && job.connections_per_file > 1 {
-        job.files.clone()
-    } else {
-        Vec::new()
-    };
+    let (files, connections) = (job.files.clone(), job.connections_per_file);
     let shown = target.display().to_string();
     let failed = |kind, e: String| {
         TransferError::new(
@@ -615,7 +610,10 @@ async fn prepare_resume(job: &TransferJob) -> Result<partial::Start, TransferErr
             format!("could not check the partial download {shown}: {e}"),
         )
     };
-    match tokio::task::spawn_blocking(move || partial::prepare(&target, is_dir, &files, temp)).await
+    match tokio::task::spawn_blocking(move || {
+        partial::prepare(&target, is_dir, &files, temp, connections)
+    })
+    .await
     {
         Ok(Ok(start)) => Ok(start),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {

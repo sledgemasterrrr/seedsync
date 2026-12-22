@@ -57,12 +57,15 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 ///
 /// `target` is the local file or folder. For a folder, `files` lists the
 /// seedbox size of every file in it by path relative to the folder; it isn't
-/// used for a single file. `temp` is whether lftp downloads to `name.lftp`.
+/// used for a single file. `temp` is whether lftp downloads to `name.lftp`,
+/// `connections` how many it uses per file. Over one, it fetches plainly from
+/// start to end: that needs no status file, and lftp would leave one behind.
 pub fn prepare(
     target: &Path,
     is_dir: bool,
     files: &[(PathBuf, u64)],
     temp: bool,
+    connections: u32,
 ) -> io::Result<Start> {
     // The path lftp writes to, which is also the one its status belongs to.
     let working = |p: PathBuf| {
@@ -79,10 +82,15 @@ pub fn prepare(
             // claims; without `-c`, lftp removes it.
             Some(0) | None => Start::Fresh,
             Some(len) => {
-                ensure_status(&path, len)?;
+                if connections > 1 {
+                    ensure_status(&path, len)?;
+                }
                 Start::Continue
             }
         });
+    }
+    if connections < 2 {
+        return Ok(Start::Continue);
     }
     for (rel, size) in files {
         if *size < MIRROR_PGET_MIN {
@@ -148,15 +156,24 @@ mod tests {
     fn nothing_on_disk_starts_fresh() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("new.bin");
-        assert_eq!(prepare(&p, false, &one(MIB), false).unwrap(), Start::Fresh);
+        assert_eq!(
+            prepare(&p, false, &one(MIB), false, 4).unwrap(),
+            Start::Fresh
+        );
         // An empty file is what a stop right after lftp opened it leaves.
         std::fs::write(&p, b"").unwrap();
-        assert_eq!(prepare(&p, false, &one(MIB), false).unwrap(), Start::Fresh);
+        assert_eq!(
+            prepare(&p, false, &one(MIB), false, 4).unwrap(),
+            Start::Fresh
+        );
         assert!(!status_path(&p).exists());
         // A status file whose data is gone proves nothing.
         std::fs::remove_file(&p).unwrap();
         std::fs::write(status_path(&p), "size=9\n0.pos=9\n0.limit=9\n").unwrap();
-        assert_eq!(prepare(&p, false, &one(MIB), false).unwrap(), Start::Fresh);
+        assert_eq!(
+            prepare(&p, false, &one(MIB), false, 4).unwrap(),
+            Start::Fresh
+        );
     }
 
     #[test]
@@ -165,13 +182,24 @@ mod tests {
         let p = d.path().join("seq.bin");
         std::fs::write(&p, vec![5u8; 700_000]).unwrap();
         assert_eq!(
-            prepare(&p, false, &one(10 * MIB), false).unwrap(),
+            prepare(&p, false, &one(10 * MIB), false, 4).unwrap(),
             Start::Continue
         );
         assert_eq!(
             std::fs::read_to_string(status_path(&p)).unwrap(),
             "size=700000\n0.pos=700000\n0.limit=700000\n"
         );
+    }
+
+    #[test]
+    fn one_connection_gets_no_status() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("seq.bin");
+        std::fs::write(&p, vec![5u8; 700_000]).unwrap();
+        prepare(&p, false, &one(10 * MIB), false, 1).unwrap();
+        let files = [(PathBuf::from("seq.bin"), 10 * MIB)];
+        prepare(d.path(), true, &files, false, 1).unwrap();
+        assert!(!status_path(&p).exists());
     }
 
     #[test]
@@ -182,7 +210,7 @@ mod tests {
         std::fs::write(&p, vec![1u8; 1000]).unwrap();
         std::fs::write(status_path(&p), status).unwrap();
         assert_eq!(
-            prepare(&p, false, &one(1000), false).unwrap(),
+            prepare(&p, false, &one(1000), false, 4).unwrap(),
             Start::Continue
         );
         assert_eq!(std::fs::read_to_string(status_path(&p)).unwrap(), status);
@@ -193,11 +221,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("m.mkv");
         std::fs::write(&p, b"the user's own").unwrap();
-        assert_eq!(prepare(&p, false, &one(MIB), true).unwrap(), Start::Fresh);
+        assert_eq!(
+            prepare(&p, false, &one(MIB), true, 4).unwrap(),
+            Start::Fresh
+        );
         let temp = with_suffix(&p, LFTP_TEMP_SUFFIX);
         std::fs::write(&temp, b"part").unwrap();
         assert_eq!(
-            prepare(&p, false, &one(MIB), true).unwrap(),
+            prepare(&p, false, &one(MIB), true, 4).unwrap(),
             Start::Continue
         );
         assert!(status_path(&temp).exists());
@@ -220,7 +251,7 @@ mod tests {
             (PathBuf::from("small.nfo"), 100),
             (PathBuf::from("not-yet.mkv"), MIB),
         ];
-        prepare(&dir, true, &files, false).unwrap();
+        prepare(&dir, true, &files, false, 4).unwrap();
         assert!(status_path(&dir.join("Sub/e01.mkv")).exists());
         assert!(status_path(&dir.join("empty.mkv")).exists());
         for name in ["done.mkv", "small.nfo", "not-yet.mkv"] {
@@ -257,9 +288,9 @@ mod tests {
         let before = state();
         for size in [0, 1000, MIB, 16 * MIB, 20 * MIB] {
             for temp in [false, true] {
-                prepare(&p, false, &one(size), temp).unwrap();
+                prepare(&p, false, &one(size), temp, 4).unwrap();
                 let files = [(PathBuf::from("disk.img"), size)];
-                prepare(&dir, true, &files, temp).unwrap();
+                prepare(&dir, true, &files, temp, 4).unwrap();
                 assert!(state() == before, "changed for seedbox size {size}");
             }
         }

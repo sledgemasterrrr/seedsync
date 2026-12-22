@@ -720,3 +720,34 @@ async fn a_users_own_file_with_holes_is_left_alone() {
     assert_eq!(sha256(&own), before, "the user's file was changed");
     assert!(!f.downloads().join("big.bin.lftp-pget-status").exists());
 }
+
+/// Over one connection lftp neither reads nor removes a status file, so a
+/// resumed download must not leave one: SeedSync would take the finished
+/// file for a partial one.
+#[tokio::test]
+async fn one_connection_resumes_without_leaving_a_status_file() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(5);
+    let slow = LftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port));
+    let mut job = f.job("big.bin", false);
+    job.connections_per_file = 1;
+    assert!(run_and_stop(&slow, &job, Duration::from_millis(1500)).await);
+    let have = std::fs::metadata(f.downloads().join("big.bin"))
+        .unwrap()
+        .len();
+    assert!(have > 0, "stopped too early to test resume");
+    LftpEngine::new(f.config(&s))
+        .start(&job)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    f.assert_matches("big.bin");
+    assert_eq!(
+        progress::local_bytes(&f.downloads(), "big.bin", false),
+        BIG_MB * 1024 * 1024
+    );
+}
