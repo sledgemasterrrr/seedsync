@@ -122,10 +122,22 @@ pub fn exists(local_dir: &Path, name: &str) -> bool {
 /// A marker records which file it belongs to (see [`stamp`]): if what is
 /// there now is another file (the user deleted SeedSync's and put their
 /// own under that name), it isn't SeedSync's, whatever else is around.
+///
+/// On a network or FUSE share (an Unraid user share) the device and inode
+/// numbers can change with a remount, a restart or the mover, so a file
+/// whose numbers differ still counts as SeedSync's if it is unchanged since
+/// the stamp: same size, modification time and first and last bytes (for
+/// a folder, the same files with the same sizes and times).
 pub fn owns(local_dir: &Path, name: &str, is_dir: bool) -> bool {
-    match marker_identity(local_dir, name) {
+    match marker_stamp(local_dir, name) {
         Some(Some(stamped)) => {
-            return identity(local_dir, name).is_none_or(|now| now == stamped);
+            let Some(now) = identity(local_dir, name) else {
+                return true;
+            };
+            return now == stamped.id
+                || stamped
+                    .proof
+                    .is_some_and(|p| content_proof(local_dir, name) == Some(p));
         }
         Some(None) => return true,
         None => {}
@@ -170,23 +182,128 @@ fn file_id(m: &std::fs::Metadata) -> FileId {
     (0, 0, born(m))
 }
 
+/// What a marker records about the file it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    id: FileId,
+    /// [`content_proof`] at the time; absent in older markers.
+    proof: Option<[u8; 32]>,
+}
+
 /// `None`: no marker. `Some(None)`: a marker that names no file yet (or
-/// can't be read). `Some(Some(id))`: the file it belongs to.
-fn marker_identity(local_dir: &Path, name: &str) -> Option<Option<FileId>> {
+/// can't be read). `Some(Some(stamp))`: the file it belongs to.
+fn marker_stamp(local_dir: &Path, name: &str) -> Option<Option<Stamp>> {
     let path = marker(local_dir, name);
     if !path.is_file() {
         return None;
     }
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    let mut parts = text.split_whitespace();
+    let mut lines = text.lines();
+    let mut parts = lines.next().unwrap_or_default().split_whitespace();
     let mut num = || parts.next().and_then(|p| p.parse::<u128>().ok());
-    Some(match (num(), num(), num()) {
+    let id = match (num(), num(), num()) {
         (Some(dev), Some(ino), Some(born)) => u64::try_from(dev)
             .ok()
             .zip(u64::try_from(ino).ok())
             .map(|(dev, ino)| (dev, ino, born)),
         _ => None,
-    })
+    };
+    let proof = lines
+        .next()
+        .and_then(|l| l.strip_prefix("proof "))
+        .and_then(from_hex);
+    Some(id.map(|id| Stamp { id, proof }))
+}
+
+fn marker_identity(local_dir: &Path, name: &str) -> Option<Option<FileId>> {
+    marker_stamp(local_dir, name).map(|s| s.map(|s| s.id))
+}
+
+fn to_hex(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn from_hex(text: &str) -> Option<[u8; 32]> {
+    let text = text.trim();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Bytes read from each end of a file for [`content_proof`].
+const PROOF_EDGE: u64 = 64 * 1024;
+
+/// What `local_dir/name` (or its lftp temp file) holds, independent of
+/// device and inode numbers: for a file its size, modification time and
+/// first and last 64 KiB; for a folder every file in it by path, with its
+/// size and modification time. `None` if it can't be read, and for an
+/// empty folder.
+fn content_proof(local_dir: &Path, name: &str) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let target = local_dir.join(name);
+    let path = [target.clone(), with_suffix(&target, LFTP_TEMP_SUFFIX)]
+        .into_iter()
+        .find(|p| std::fs::symlink_metadata(p).is_ok())?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    let mut h = Sha256::new();
+    let stamp = |h: &mut Sha256, m: &std::fs::Metadata| {
+        h.update(m.len().to_le_bytes());
+        let t = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        h.update(t.to_le_bytes());
+    };
+    if meta.is_dir() {
+        h.update(b"dir\0");
+        let mut files = Vec::new();
+        let mut todo = vec![PathBuf::new()];
+        while let Some(rel) = todo.pop() {
+            for e in std::fs::read_dir(path.join(&rel)).ok()? {
+                let e = e.ok()?;
+                let m = std::fs::symlink_metadata(e.path()).ok()?;
+                let r = rel.join(e.file_name());
+                if m.is_dir() {
+                    todo.push(r);
+                } else {
+                    files.push((r, m));
+                }
+            }
+        }
+        // An empty folder proves nothing: anyone could have made it.
+        if files.is_empty() {
+            return None;
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, m) in files {
+            h.update(rel.as_os_str().as_encoded_bytes());
+            h.update(b"\0");
+            stamp(&mut h, &m);
+        }
+    } else {
+        use std::io::{Read, Seek, SeekFrom};
+        h.update(b"file\0");
+        stamp(&mut h, &meta);
+        let mut f = File::open(&path).ok()?;
+        let len = meta.len();
+        let mut buf = Vec::new();
+        f.by_ref().take(PROOF_EDGE).read_to_end(&mut buf).ok()?;
+        if len > PROOF_EDGE {
+            f.seek(SeekFrom::Start(
+                len.saturating_sub(PROOF_EDGE).max(PROOF_EDGE),
+            ))
+            .ok()?;
+            f.take(PROOF_EDGE).read_to_end(&mut buf).ok()?;
+        }
+        h.update(&buf);
+    }
+    Some(h.finalize().into())
 }
 
 /// Records in SeedSync's marker which file `local_dir/name` is now, so a
@@ -202,11 +319,14 @@ pub fn stamp(local_dir: &Path, name: &str) -> io::Result<()> {
     let Some((dev, ino, born)) = identity(local_dir, name) else {
         return Ok(());
     };
+    let proof = content_proof(local_dir, name)
+        .map(|p| format!("proof {}\n", to_hex(&p)))
+        .unwrap_or_default();
     let path = marker(local_dir, name);
     let tmp = with_suffix(&path, STAMP_TMP);
     {
         let mut f = File::create(&tmp)?;
-        io::Write::write_all(&mut f, format!("{dev} {ino} {born}\n").as_bytes())?;
+        io::Write::write_all(&mut f, format!("{dev} {ino} {born}\n{proof}").as_bytes())?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
@@ -641,6 +761,87 @@ mod tests {
         assert_eq!(std::fs::metadata(&big).unwrap().len(), 600_000);
         assert!(!status_path(&big).exists());
         assert_eq!(std::fs::metadata(&whole).unwrap().len(), 1000);
+    }
+
+    /// Copies `from` to a new file at `to` with the same modification time,
+    /// as Unraid's mover does between cache and array (new inode).
+    fn move_like_the_mover(from: &Path, to: &Path) {
+        let t = std::fs::metadata(from).unwrap().modified().unwrap();
+        let tmp = with_suffix(to, ".moving");
+        std::fs::copy(from, &tmp).unwrap();
+        File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        std::fs::rename(&tmp, to).unwrap();
+    }
+
+    /// The coordinator's question: on an Unraid user share the device and
+    /// inode numbers change with a remount, a restart or the mover. A file
+    /// unchanged since the stamp is still SeedSync's; a different one with
+    /// the same size isn't.
+    #[test]
+    fn a_file_with_new_numbers_but_unchanged_is_still_seedsyncs() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+        let mut data = vec![3u8; 300_000];
+        data[299_999] = 9;
+        std::fs::write(dir.join("a"), &data).unwrap();
+        stamp(dir, "a").unwrap();
+        let before = identity(dir, "a").unwrap();
+        move_like_the_mover(&dir.join("a"), &dir.join("a"));
+        assert_ne!(identity(dir, "a").unwrap(), before, "new inode");
+        assert!(owns(dir, "a", false));
+        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+        // Restamped with the new numbers.
+        assert_eq!(
+            marker_identity(dir, "a"),
+            Some(Some(identity(dir, "a").unwrap()))
+        );
+
+        // Someone else's file of the same size and date: not SeedSync's.
+        let t = std::fs::metadata(dir.join("a"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let mut other = data.clone();
+        other[299_999] = 8;
+        let tmp = dir.join("other");
+        std::fs::write(&tmp, &other).unwrap();
+        File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        std::fs::rename(&tmp, dir.join("a")).unwrap();
+        assert!(!owns(dir, "a", false));
+        assert!(take(dir, "a", false).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_folder_with_new_numbers_but_unchanged_is_still_seedsyncs() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        assert_eq!(take(dir, "Show", true).unwrap(), Ok(()));
+        std::fs::create_dir_all(dir.join("Show/Sub")).unwrap();
+        std::fs::write(dir.join("Show/e1"), b"one").unwrap();
+        std::fs::write(dir.join("Show/Sub/e2"), b"two").unwrap();
+        stamp(dir, "Show").unwrap();
+        // Moved as a whole: a new folder with the same files and dates.
+        std::fs::create_dir(dir.join("keep")).unwrap();
+        std::fs::create_dir_all(dir.join("Show2/Sub")).unwrap();
+        move_like_the_mover(&dir.join("Show/e1"), &dir.join("Show2/e1"));
+        move_like_the_mover(&dir.join("Show/Sub/e2"), &dir.join("Show2/Sub/e2"));
+        std::fs::remove_dir_all(dir.join("Show")).unwrap();
+        std::fs::rename(dir.join("Show2"), dir.join("Show")).unwrap();
+        assert!(owns(dir, "Show", true));
+        // A file added by someone else: no longer provably SeedSync's.
+        std::fs::write(dir.join("Show/extra"), b"x").unwrap();
+        assert!(!owns(dir, "Show", true));
     }
 
     #[test]

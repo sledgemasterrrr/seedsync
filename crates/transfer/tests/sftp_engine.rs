@@ -1143,3 +1143,67 @@ async fn something_already_here_is_never_touched_by_either_engine() {
     f.clear("big.bin");
     f.clear("Show S01");
 }
+
+/// The coordinator's question: on an Unraid user share (FUSE) the device
+/// and inode numbers can change with a remount. A download stopped half way
+/// is still SeedSync's afterwards and is resumed, not fetched again beside
+/// it. Needs root and bindfs: set SEEDSYNC_TEST_FUSE=1.
+#[tokio::test]
+async fn a_download_on_a_remounted_fuse_share_is_resumed() {
+    if std::env::var_os("SEEDSYNC_TEST_FUSE").is_none() {
+        return;
+    }
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let under = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let run = |cmd: &[&str]| {
+        let st = std::process::Command::new(cmd[0])
+            .args(&cmd[1..])
+            .status()
+            .unwrap();
+        assert!(st.success(), "{cmd:?}");
+    };
+    let dl = f.downloads();
+    let (u, d, sc) = (
+        under.path().to_str().unwrap().to_owned(),
+        dl.to_str().unwrap().to_owned(),
+        scratch.path().to_str().unwrap().to_owned(),
+    );
+    run(&["bindfs", &u, &d]);
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(30);
+    let job = f.real_job("big.bin");
+    let t = SftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port))
+        .start(&job)
+        .await
+        .unwrap();
+    let stop = t.stop_handle();
+    let waiter = tokio::spawn(t.wait());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    stop.stop();
+    let _ = waiter.await.unwrap();
+    // What the supervisor does when an engine run ends.
+    seedsync_transfer::partial::stamp(&dl, "big.bin").unwrap();
+    let dev = |p: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).unwrap().dev()
+    };
+    let before = dev(&dl.join("big.bin"));
+    // Remounted after another mount appeared: a new device number.
+    run(&["umount", &d]);
+    run(&["mount", "-t", "tmpfs", "none", &sc]);
+    run(&["bindfs", &u, &d]);
+    let after = dev(&dl.join("big.bin"));
+    let done = match SftpEngine::new(f.config(&s)).start(&job).await {
+        Ok(t) => t.wait().await,
+        Err(e) => Err(e),
+    };
+    if done.is_ok() {
+        f.assert_matches("big.bin");
+    }
+    let _ = std::process::Command::new("umount").arg(&d).status();
+    let _ = std::process::Command::new("umount").arg(&sc).status();
+    assert_ne!(before, after, "the remount should change the device number");
+    done.expect("the half download is SeedSync's after the remount");
+}
