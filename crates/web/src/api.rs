@@ -531,7 +531,16 @@ async fn test_connection(
             "host_key": fingerprint,
         }),
         Err(e) => {
-            json!({ "ok": false, "step": format!("{:?}", e.class()).to_lowercase(), "message": e.to_string() })
+            let message = match &e {
+                // Its own text names the shell command, which helps nobody here.
+                seedsync_remote::RemoteError::CommandTimeout { after, .. } => format!(
+                    "Logged in, but the seedbox didn't finish listing the folder within {} seconds. \
+                     Try again, or pick a smaller seedbox folder.",
+                    after.as_secs()
+                ),
+                e => e.to_string(),
+            };
+            json!({ "ok": false, "step": format!("{:?}", e.class()).to_lowercase(), "message": message })
         }
     };
     Ok(Json(body).into_response())
