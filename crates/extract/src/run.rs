@@ -1,8 +1,10 @@
 //! Running 7-Zip or tar, with progress, stop and plain-English errors.
 
 use crate::links::remove_outward_links;
-use crate::names::{self, Member};
+use crate::moves::Moves;
+use crate::names::{self, CaseRules, Member};
 use crate::plan::Job;
+use crate::staging::{make_staging, remove_abandoned, remove_tree};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use tokio::io::AsyncReadExt;
@@ -119,14 +121,13 @@ impl ExtractError {
     }
 }
 
-use seedsync_core::STAGING_PREFIX;
-
 /// Runs extractions with the programs found on this machine.
 ///
 /// Every archive is unpacked into a hidden staging folder next to its
 /// output first. Only when all archives of a request unpacked cleanly is
 /// anything moved into place, so a failure or stop never leaves half an
-/// extraction behind. Files that already exist are never replaced unless
+/// extraction behind. If moving itself fails or is stopped, what was moved
+/// goes back. Files that already exist are never replaced unless
 /// [`Extractor::overwrite`] is on (identical files don't count). Links that
 /// lead outside the output folder are left out.
 #[derive(Debug, Clone)]
@@ -202,7 +203,7 @@ impl Extractor {
         let mut cleaned = std::collections::HashSet::new();
         for job in jobs {
             if cleaned.insert(job.out_dir.clone()) {
-                remove_abandoned_staging(&job.out_dir);
+                remove_abandoned(&job.out_dir);
             }
         }
         for job in jobs {
@@ -244,8 +245,9 @@ impl Extractor {
             progress(u8::try_from((done * 100 / total).min(99)).unwrap_or(99));
         }
         let overwrite = self.overwrite;
+        let stopping = stop.clone();
         let outcome = tokio::task::spawn_blocking(move || match result {
-            Ok(()) => commit(&staged, overwrite),
+            Ok(()) => commit(&staged, overwrite, &|| *stopping.borrow()),
             Err(e) => {
                 discard(&staged);
                 Err(e)
@@ -377,6 +379,23 @@ impl Extractor {
         let ok = status.success()
             || (!is_tar && (status.code() == Some(1) || only_skipped_links(&stderr_text)));
         if ok {
+            let said = tidy(&stderr_text);
+            if !stderr_text.trim().is_empty() {
+                tracing::warn!(archive = %name, %said, "the extractor left something out");
+            }
+            let empty = std::fs::read_dir(staging)
+                .map_err(|e| ExtractError::io(staging, &e))?
+                .next()
+                .is_none();
+            if empty && !stderr_text.trim().is_empty() {
+                return Err(ExtractError::Failed {
+                    name,
+                    detail: format!("nothing in it could be extracted. {said}"),
+                });
+            }
+            if empty {
+                tracing::warn!(archive = %name, "the archive has nothing in it");
+            }
             progress(100);
             return Ok(());
         }
@@ -491,81 +510,22 @@ struct Staged {
     ignores_case: bool,
 }
 
-/// Removes staging folders left in `out_dir` by a process that is gone
-/// (a crash or a kill mid-extraction). Folders of this process, and of any
-/// process still running, are live work and stay.
-fn remove_abandoned_staging(out_dir: &Path) {
-    let Ok(dir) = std::fs::read_dir(out_dir) else {
-        return;
-    };
-    for entry in dir.flatten() {
-        let name = entry.file_name();
-        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(STAGING_PREFIX)) else {
-            continue;
-        };
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let owner = rest.split('-').next().and_then(|p| p.parse::<u32>().ok());
-        let abandoned = match owner {
-            Some(pid) => pid != std::process::id() && !process_alive(pid),
-            // Not a name we make; leave it alone.
-            None => false,
-        };
-        if abandoned {
-            tracing::info!(path = %entry.path().display(), "removing an abandoned staging folder");
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-/// True if a process with this id exists (Linux: /proc; elsewhere we
-/// can't tell, so assume it does and keep its folder).
-fn process_alive(pid: u32) -> bool {
-    let proc = Path::new("/proc");
-    !proc.is_dir() || proc.join(pid.to_string()).exists()
-}
-
-/// Creates a fresh, empty staging folder inside `out_dir` (same file
-/// system, so moving into place is a rename).
-fn make_staging(out_dir: &Path) -> std::io::Result<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    std::fs::create_dir_all(out_dir)?;
-    loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = out_dir.join(format!("{STAGING_PREFIX}{}-{n}", std::process::id()));
-        match std::fs::create_dir(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            other => return other.map(|()| path),
-        }
-    }
-}
-
-/// Removes the staging folders. Tries for a while: on a network share a
-/// deleted file can linger until the server has closed it, and its folder
-/// can't be removed before that.
 fn discard(staged: &[Staged]) {
-    const TRIES: u32 = 15;
     for s in staged {
-        for attempt in 1..=TRIES {
-            match std::fs::remove_dir_all(&s.staging) {
-                Ok(()) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) if attempt == TRIES => {
-                    tracing::warn!(path = %s.staging.display(), error = %e, "could not remove a staging folder");
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
-            }
-        }
+        remove_tree(&s.staging);
     }
 }
 
 /// Moves every staged tree into place. First removes links that lead outside
 /// the output folder, then checks all of them for files
 /// that would be replaced; unless `overwrite` is on, any such file stops
-/// the whole extraction before anything moves.
-fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
+/// the whole extraction before anything moves. A failure while moving, or
+/// `stopped` turning true, takes back every move.
+fn commit(
+    staged: &[Staged],
+    overwrite: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(), ExtractError> {
     for s in staged {
         if let Err(e) = drop_outward_links(s) {
             discard(staged);
@@ -614,7 +574,7 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
         };
         let (path, other) = &clashes[0];
         let mut path_text = show(path);
-        if names::key(path, false) != names::key(other, false) {
+        if path != other {
             path_text = format!(
                 "{path_text} (the same as {} in a folder that ignores upper and lower case)",
                 show(other)
@@ -641,14 +601,37 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
             more,
         });
     }
+    let mut mover = Mover {
+        layout,
+        overwrite,
+        stopped,
+        moves: Moves::default(),
+    };
     for s in staged {
-        if let Err(e) = move_tree(&s.staging, &s.out_dir, &layout, overwrite) {
+        if let Err(e) = mover.move_tree(&s.staging, &s.out_dir, &s.out_dir) {
+            let error = if stopped() {
+                ExtractError::Stopped
+            } else {
+                classify_io(&s.name, &s.out_dir, &e)
+            };
+            let undone = mover.moves.undo();
             discard(staged);
-            return Err(classify_io(&s.name, &s.out_dir, &e));
+            if undone {
+                return Err(error);
+            }
+            return Err(ExtractError::Failed {
+                name: s.name.clone(),
+                detail: format!(
+                    "{error}. Some files that were already moved couldn't be put back; the log \
+                     says which"
+                ),
+            });
         }
     }
-    // Only emptied folders and copies of files already in place are left.
-    // Everything has landed, so trouble removing them isn't a failure.
+    // Everything has landed, so trouble cleaning up isn't a failure. Only
+    // emptied folders, copies of files already in place and replaced files
+    // are left.
+    mover.moves.finish();
     discard(staged);
     Ok(())
 }
@@ -657,7 +640,7 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
 /// which). An archive with nothing else in it is an error, not a success.
 fn drop_outward_links(s: &Staged) -> Result<(), ExtractError> {
     let io = |e: std::io::Error| classify_io(&s.name, &s.out_dir, &e);
-    let removed = remove_outward_links(&s.staging).map_err(io)?;
+    let removed = remove_outward_links(&s.staging, &s.out_dir).map_err(io)?;
     let Some(first) = removed.first() else {
         return Ok(());
     };
@@ -685,7 +668,7 @@ struct Seen {
 /// spelling of each path.
 struct Layout {
     seen: std::collections::HashMap<Vec<u8>, Seen>,
-    ignore_case: bool,
+    rules: CaseRules,
 }
 
 impl Layout {
@@ -695,7 +678,7 @@ impl Layout {
     /// after `Show` was made, so the disk can't be asked.
     fn target(&self, dst: &Path, name: &std::ffi::OsStr) -> PathBuf {
         let to = dst.join(name);
-        match self.seen.get(&names::key(&to, self.ignore_case)) {
+        match self.seen.get(&self.rules.key(&to)) {
             Some(s) => dst.join(s.to.file_name().unwrap_or(name)),
             None => to,
         }
@@ -705,12 +688,12 @@ impl Layout {
 /// Final paths that two staged trees of one batch would both fill with
 /// different things (different files, or a file and a folder), each with
 /// the other archive's path for it. Folders merge; identical files don't
-/// count. If any of the output folders ignores case, so does the comparison.
+/// count. Names are compared the way the disk they go to does.
 fn batch_clashes(staged: &[Staged], out: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<Layout> {
     fn walk(
         src: &Path,
         dst: &Path,
-        ignore_case: bool,
+        rules: &CaseRules,
         seen: &mut std::collections::HashMap<Vec<u8>, Seen>,
         out: &mut Vec<(PathBuf, PathBuf)>,
     ) -> std::io::Result<()> {
@@ -719,7 +702,7 @@ fn batch_clashes(staged: &[Staged], out: &mut Vec<(PathBuf, PathBuf)>) -> std::i
             let from = entry.path();
             let to = dst.join(entry.file_name());
             let is_dir = entry.file_type()?.is_dir();
-            let key = names::key(&to, ignore_case);
+            let key = rules.key(&to);
             match seen.get(&key) {
                 None => {
                     seen.insert(
@@ -736,12 +719,12 @@ fn batch_clashes(staged: &[Staged], out: &mut Vec<(PathBuf, PathBuf)>) -> std::i
                 Some(s) => out.push((to.clone(), s.to.clone())),
             }
             if is_dir {
-                walk(&from, &to, ignore_case, seen, out)?;
+                walk(&from, &to, rules, seen, out)?;
             }
         }
         Ok(())
     }
-    let ignore_case = staged.iter().any(|s| s.ignores_case);
+    let rules = CaseRules::new(staged.iter().map(|s| (s.out_dir.as_path(), s.ignores_case)));
     let mut seen = std::collections::HashMap::new();
     // Every output folder (and the folders above it) must stay a folder:
     // a file from another archive there would replace the folder this
@@ -749,7 +732,7 @@ fn batch_clashes(staged: &[Staged], out: &mut Vec<(PathBuf, PathBuf)>) -> std::i
     for s in staged {
         for dir in s.out_dir.ancestors() {
             seen.insert(
-                names::key(dir, ignore_case),
+                rules.key(dir),
                 Seen {
                     staged: s.staging.clone(),
                     to: dir.to_path_buf(),
@@ -759,9 +742,9 @@ fn batch_clashes(staged: &[Staged], out: &mut Vec<(PathBuf, PathBuf)>) -> std::i
         }
     }
     for s in staged {
-        walk(&s.staging, &s.out_dir, ignore_case, &mut seen, out)?;
+        walk(&s.staging, &s.out_dir, &rules, &mut seen, out)?;
     }
-    Ok(Layout { seen, ignore_case })
+    Ok(Layout { seen, rules })
 }
 
 /// Paths (relative to the output folder) that exist and differ from what
@@ -789,44 +772,48 @@ fn find_conflicts(
     Ok(())
 }
 
-/// Moves `src`'s contents into `dst`, merging folders. Identical files are
-/// left as they are; different ones are replaced (only reached with
-/// overwrite on, or when nothing conflicts). Merged folders and identical
-/// files stay behind in `src`, for the caller to remove.
-fn move_tree(src: &Path, dst: &Path, layout: &Layout, overwrite: bool) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    // Listed in full first: moving files out of a folder while listing it
-    // can make a network share skip some.
-    let entries = std::fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
-    for entry in entries {
-        let from = entry.path();
-        let to = layout.target(dst, &entry.file_name());
-        let kind = entry.file_type()?;
-        match symlink_meta(&to)? {
-            None => std::fs::rename(&from, &to)?,
-            Some(m) if kind.is_dir() && m.is_dir() => {
-                move_tree(&from, &to, layout, overwrite)?;
+/// Moves staged trees into place, keeping track so it can be undone.
+struct Mover<'a> {
+    layout: Layout,
+    overwrite: bool,
+    stopped: &'a dyn Fn() -> bool,
+    moves: Moves,
+}
+
+impl Mover<'_> {
+    /// Moves `src`'s contents into the folder `dst`, merging folders.
+    /// Identical files are left as they are; different ones are replaced
+    /// (only reached with overwrite on, or when nothing conflicts). Merged
+    /// folders and identical files stay behind in `src`, for the caller to
+    /// remove. `out_dir` is where replaced files are kept.
+    fn move_tree(&mut self, src: &Path, dst: &Path, out_dir: &Path) -> std::io::Result<()> {
+        // Listed in full first: moving files out of a folder while listing
+        // it can make a network share skip some.
+        let entries = std::fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
+        for entry in entries {
+            if (self.stopped)() {
+                return Err(std::io::Error::other("stopped"));
             }
-            Some(_) if same_entry(&from, &to)? => {}
-            Some(_) if !overwrite => {
-                // Appeared after the check: never replace it silently.
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("{} already exists", to.display()),
-                ));
-            }
-            Some(m) => {
-                if m.is_dir() {
-                    std::fs::remove_dir_all(&to)?;
-                } else if kind.is_dir() {
-                    std::fs::remove_file(&to)?;
+            let from = entry.path();
+            let to = self.layout.target(dst, &entry.file_name());
+            match symlink_meta(&to)? {
+                None => self.moves.place(&from, &to)?,
+                Some(m) if entry.file_type()?.is_dir() && m.is_dir() => {
+                    self.move_tree(&from, &to, out_dir)?;
                 }
-                // A file replaces a file in one step.
-                std::fs::rename(&from, &to)?;
+                Some(_) if same_entry(&from, &to)? => {}
+                // Appeared after the check: never replace it unasked.
+                Some(_) if !self.overwrite => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("{} already exists", to.display()),
+                    ));
+                }
+                Some(_) => self.moves.replace(&from, &to, out_dir)?,
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn symlink_meta(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
@@ -998,6 +985,7 @@ mod tests {
                 let staging = work.path().join(name);
                 std::fs::create_dir_all(&staging).unwrap();
                 std::fs::write(staging.join(file), name).unwrap();
+                std::fs::create_dir_all(out.join(dir)).unwrap();
                 Staged {
                     staging,
                     out_dir: out.join(dir),
@@ -1014,12 +1002,17 @@ mod tests {
         assert_eq!(clashes(false), []);
         let pair = (out.join("cd1/INFO.txt"), out.join("CD1/Info.txt"));
         assert_eq!(clashes(true), [pair]);
-        let err = commit(&staged(true), true).unwrap_err().to_string();
+        let err = commit(&staged(true), true, &|| false)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("INFO.txt (the same as Info.txt in a folder that ignores"),
             "{err}"
         );
-        assert!(!out.exists(), "nothing may move in");
+        assert!(
+            tree(&out).values().all(Option::is_none),
+            "nothing may move in"
+        );
     }
 
     /// On a normal disk `show` really isn't there after `Show` was made,
@@ -1028,6 +1021,7 @@ mod tests {
     fn folders_that_differ_by_case_merge_without_asking_the_disk() {
         let work = tempfile::tempdir().unwrap();
         let out = work.path().join("out");
+        std::fs::create_dir(&out).unwrap();
         let staged = [("one", "Show/Sub/a"), ("two", "show/sub/b")].map(|(name, file)| {
             let staging = work.path().join(name);
             let file = staging.join(file);
@@ -1040,10 +1034,99 @@ mod tests {
                 ignores_case: true,
             }
         });
-        commit(&staged, false).unwrap();
+        commit(&staged, false, &|| false).unwrap();
         assert_eq!(std::fs::read(out.join("Show/Sub/a")).unwrap(), b"one");
         assert_eq!(std::fs::read(out.join("Show/Sub/b")).unwrap(), b"two");
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    }
+
+    /// Every path under `dir`, with a file's contents.
+    fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut all = std::collections::BTreeMap::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let is_dir = e.file_type().unwrap().is_dir();
+                all.insert(
+                    e.path(),
+                    (!is_dir).then(|| std::fs::read(e.path()).unwrap()),
+                );
+                if is_dir {
+                    stack.push(e.path());
+                }
+            }
+        }
+        all
+    }
+
+    /// Stopped before each move in turn, with files, folders and a link
+    /// being replaced: the output folder is as it was every time.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_at_any_point_of_the_move_changes_nothing() {
+        for steps in 0.. {
+            let work = tempfile::tempdir().unwrap();
+            let out = work.path().join("out");
+            let write = |p: PathBuf, text: &str| {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, text).unwrap();
+            };
+            for (file, text) in [
+                ("same", "same"),
+                ("old.txt", "old"),
+                ("was-a-folder/deep/x", "x"),
+                ("was-a-file", "file"),
+                ("Show/kept", "kept"),
+            ] {
+                write(out.join(file), text);
+            }
+            std::os::unix::fs::symlink("same", out.join("was-a-link")).unwrap();
+            let before = tree(&out);
+            let staged = [
+                ("one", vec!["same", "old.txt", "was-a-folder", "Show/new"]),
+                ("two", vec!["was-a-file/y", "was-a-link", "Show/more/z"]),
+            ]
+            .map(|(name, files)| {
+                let staging = make_staging(&out).unwrap();
+                for f in files {
+                    write(staging.join(f), if f == "same" { "same" } else { "new" });
+                }
+                Staged {
+                    staging,
+                    out_dir: out.clone(),
+                    name: name.to_owned(),
+                    ignores_case: false,
+                }
+            });
+            let left = std::cell::Cell::new(steps);
+            let stopped = || {
+                left.set(left.get() - 1);
+                left.get() < 0
+            };
+            match commit(&staged, true, &stopped) {
+                Err(e) => {
+                    assert!(matches!(e, ExtractError::Stopped), "{e}");
+                    assert_eq!(tree(&out), before, "stopped after {steps} steps");
+                    assert!(out.join("was-a-link").is_symlink());
+                }
+                Ok(()) => {
+                    assert!(steps > 6, "every move must have been tried");
+                    let read = |f: &str| std::fs::read_to_string(out.join(f)).unwrap();
+                    for f in ["old.txt", "was-a-folder", "was-a-file/y", "Show/more/z"] {
+                        assert_eq!(read(f), "new", "{f}");
+                    }
+                    assert_eq!(read("same"), "same");
+                    assert_eq!(read("Show/kept"), "kept");
+                    let names = tree(&out);
+                    assert!(
+                        !names
+                            .keys()
+                            .any(|p| p.to_string_lossy().contains(".seedsync"))
+                    );
+                    return;
+                }
+            }
+        }
     }
 
     #[test]

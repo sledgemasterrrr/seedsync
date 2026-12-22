@@ -434,30 +434,62 @@ async fn archives_that_clash_with_each_other_are_refused() {
     assert!(err.to_string().contains("same.txt"), "{err}");
 }
 
-/// Staging left by a process that died is cleaned up; staging of a
-/// process that is still running is not touched.
+/// Told to stop when everything is unpacked but nothing is moved yet (99%).
 #[tokio::test]
-async fn only_abandoned_staging_is_removed() {
+async fn a_stop_just_before_the_move_publishes_nothing() {
     let Some(e) = extractor() else { return };
     let work = tempfile::tempdir().unwrap();
     let w = work.path();
     source(w);
-    let local = w.join("local");
-    std::fs::create_dir(&local).unwrap();
+    std::fs::create_dir(w.join("local")).unwrap();
     seven(w, &["a", "-tzip", "local/pack.zip", "src"]);
     let out = w.join("out");
-    // Above the kernel's largest process id: never alive.
-    let dead = out.join(".seedsync-extract-4194399-0");
-    // Process 1 always runs.
-    let live = out.join(".seedsync-extract-1-0");
-    for d in [&dead, &live] {
-        std::fs::create_dir_all(d).unwrap();
-        std::fs::write(d.join("work"), b"x").unwrap();
+    let jobs = plan(&w.join("local"), "pack.zip", &out).unwrap();
+    let (tx, mut rx) = stop();
+    let on_progress = move |p| {
+        if p == 99 {
+            let _ = tx.send(true);
+        }
+    };
+    let err = e
+        .extract_all(&jobs, on_progress, &mut rx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::Stopped), "{err}");
+    assert_eq!(entries(&out), Vec::<String>::new());
+}
+
+/// The second archive can't be moved in (no permission): the first one's
+/// files are taken back out.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failure_while_moving_takes_everything_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let local = w.join("local");
+    std::fs::create_dir_all(local.join("Pack")).unwrap();
+    pack(
+        &local.join("Pack/a.zip"),
+        &[("first.txt", "new"), ("old.txt", "new")],
+    );
+    pack(&local.join("Pack/b.zip"), &[("locked/x.txt", "new")]);
+    let out = w.join("out");
+    let locked = out.join("Pack/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(out.join("Pack/old.txt"), b"old").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(locked.join("probe"), b"").is_ok() {
+        eprintln!("skipping: root ignores permissions");
+        return;
     }
-    extract(&e, &local, "pack.zip", &out).await.unwrap();
-    same_tree(&w.join("src"), &out.join("src"));
-    assert!(!dead.exists(), "abandoned staging must go");
-    assert!(live.join("work").exists(), "live staging must stay");
+    let before = snapshot(&out);
+    let err = extract(&e.overwrite(true), &local, "Pack", &out)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::Permission(_)), "{err}");
+    assert_eq!(snapshot(&out), before);
 }
 
 /// dot's review: archives whose output folders nest (Pack and Pack/sub)
@@ -734,6 +766,13 @@ async fn links_that_lead_outside_are_left_out() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("point outside"), "{err}");
+    assert_eq!(entries(&out), Vec::<String>::new());
+    // The same when 7-Zip is the one leaving it out.
+    run(&src, "tar", &["-cf", "../local/only.tar", "relative"]);
+    let err = extract(&e, &w.join("local"), "only.tar", &out)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::Failed { .. }), "{err}");
     assert_eq!(entries(&out), Vec::<String>::new());
 }
 

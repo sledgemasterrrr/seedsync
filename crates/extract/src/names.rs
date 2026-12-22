@@ -5,6 +5,7 @@
 //! disk they are two files and must stay so.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 /// True if the folder holding `probe` ignores case. `probe` must exist and
@@ -18,19 +19,91 @@ pub(crate) fn ignores_case(probe: &Path) -> bool {
     std::fs::symlink_metadata(probe.with_file_name(name.to_uppercase())).is_ok()
 }
 
-/// What to compare a path by: the path itself, or, when `ignore_case`, a
-/// form that is equal for names differing only by case.
-pub(crate) fn key(path: &Path, ignore_case: bool) -> Vec<u8> {
+/// What to compare a path by when case is ignored: equal for paths that
+/// differ only by case.
+fn folded(path: &Path) -> Vec<u8> {
     // Rebuilt from its parts, so "a//b" and "a/b" are equal.
     let path: PathBuf = path.components().collect();
-    let bytes = path.as_os_str().as_encoded_bytes();
-    if !ignore_case {
-        return bytes.to_vec();
-    }
+    fold_name(path.as_os_str())
+}
+
+fn fold_name(name: &OsStr) -> Vec<u8> {
+    let bytes = name.as_encoded_bytes();
     match std::str::from_utf8(bytes) {
         Ok(s) => s.chars().map(fold).collect::<String>().into_bytes(),
         Err(_) => bytes.to_ascii_lowercase(),
     }
+}
+
+/// Which folders ignore case, for the output folders of one batch. They can
+/// be on different disks, one inside another.
+#[derive(Default)]
+pub(crate) struct CaseRules {
+    /// By the folder's own key. Folders below follow the nearest one here.
+    ignores: HashMap<Vec<u8>, bool>,
+}
+
+impl CaseRules {
+    /// From the output folders and whether each ignores case. The folders
+    /// above one on the same disk are taken to be like it.
+    pub fn new<'a>(out_dirs: impl Iterator<Item = (&'a Path, bool)>) -> Self {
+        let mut by_path: HashMap<PathBuf, (bool, bool)> = HashMap::new();
+        for (out_dir, ignores) in out_dirs {
+            for dir in out_dir.ancestors() {
+                let own = dir == out_dir;
+                let ignores = ignores && (own || same_disk(dir, out_dir));
+                let known = by_path.entry(dir.to_path_buf()).or_insert((own, ignores));
+                if own {
+                    *known = (true, ignores);
+                } else if !known.0 {
+                    known.1 |= ignores;
+                }
+            }
+        }
+        // From the top down: a folder's key needs the rules above it.
+        let mut dirs: Vec<_> = by_path.into_iter().collect();
+        dirs.sort_by_key(|(p, _)| p.components().count());
+        let mut rules = Self::default();
+        for (dir, (_, ignores)) in dirs {
+            let key = rules.key(&dir);
+            *rules.ignores.entry(key).or_insert(false) |= ignores;
+        }
+        rules
+    }
+
+    /// What to compare a path by: equal for two paths exactly when they
+    /// are the same place on disk.
+    pub fn key(&self, path: &Path) -> Vec<u8> {
+        let mut key = Vec::new();
+        let mut ignores = false;
+        for part in path.components() {
+            // The rule of the folder this part is in.
+            ignores = self.ignores.get(&key).copied().unwrap_or(ignores);
+            if !key.is_empty() && key != b"/" {
+                key.push(b'/');
+            }
+            if ignores {
+                key.extend(fold_name(part.as_os_str()));
+            } else {
+                key.extend(part.as_os_str().as_encoded_bytes());
+            }
+        }
+        key
+    }
+}
+
+#[cfg(unix)]
+fn same_disk(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_disk(_: &Path, _: &Path) -> bool {
+    true
 }
 
 /// One character for one, as file servers do it ("ß" is not "ss").
@@ -68,9 +141,9 @@ pub(crate) fn case_clash(members: &[Member]) -> Option<(PathBuf, PathBuf)> {
         for (i, part) in parts.iter().enumerate() {
             path.push(part);
             let is_dir = m.is_dir || i + 1 < parts.len();
-            match seen.get(&key(&path, true)) {
+            match seen.get(&folded(&path)) {
                 None => {
-                    seen.insert(key(&path, true), (path.clone(), is_dir));
+                    seen.insert(folded(&path), (path.clone(), is_dir));
                 }
                 Some((other, other_dir)) => {
                     if !(is_dir && *other_dir) && *other != path {
@@ -166,10 +239,23 @@ mod tests {
     }
 
     #[test]
-    fn keys_only_fold_case_when_asked() {
-        let (a, b) = (Path::new("/x//Pack/ÀB"), Path::new("/x/pack/àb"));
-        assert_ne!(key(a, false), key(b, false));
-        assert_eq!(key(a, true), key(b, true));
-        assert_eq!(key(a, false), key(Path::new("/x/Pack/ÀB"), false));
+    fn paths_compare_by_the_rules_of_their_disk() {
+        let same = |rules: &CaseRules, a: &str, b: &str| {
+            rules.key(Path::new(a)) == rules.key(Path::new(b))
+        };
+        // A normal disk with a share mounted inside, and the reverse. None
+        // of these exist, so nothing above them is taken to be like them.
+        let outer = Path::new("/none/Pack");
+        let inner = Path::new("/none/Pack/Sub");
+        let r = CaseRules::new([(outer, false), (inner, true)].into_iter());
+        assert!(!same(&r, "/none/Pack/a", "/none/Pack/A"));
+        assert!(!same(&r, "/none/Pack/Sub", "/none/Pack/sub"));
+        assert!(same(&r, "/none//Pack/Sub/ÀB/c", "/none/Pack/Sub/àb/C"));
+        let r = CaseRules::new([(inner, false), (outer, true)].into_iter());
+        assert!(same(&r, "/none/Pack/a", "/none/Pack/A"));
+        // Another spelling of the inner folder is still that folder.
+        assert!(same(&r, "/none/Pack/Sub/x", "/none/Pack/sUB/x"));
+        assert!(!same(&r, "/none/Pack/Sub/x", "/none/Pack/Sub/X"));
+        assert!(!same(&r, "/none/pack", "/none/Pack"));
     }
 }

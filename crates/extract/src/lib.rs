@@ -14,9 +14,11 @@
 //! archive is opened; 7-Zip reads the other parts from it.
 
 mod links;
+mod moves;
 mod names;
 mod plan;
 mod run;
+mod staging;
 
 pub use plan::{Job, is_archive_path, plan};
 pub use run::{ExtractError, Extractor};

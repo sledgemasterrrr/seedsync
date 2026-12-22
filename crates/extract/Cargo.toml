@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 seedsync-core.workspace = true
 thiserror = "2.0.21"
+rustix = { version = "1.1.6", features = ["fs"] }
 tokio = { version = "1.54.2", features = ["process", "io-util", "sync", "time", "macros", "rt"] }
 tracing = "0.1.45"
 

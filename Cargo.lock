@@ -2002,6 +2002,7 @@ name = "seedsync-extract"
 version = "1.0.0"
 dependencies = [
  "proptest",
+ "rustix",
  "seedsync-core",
  "tempfile",
  "thiserror",

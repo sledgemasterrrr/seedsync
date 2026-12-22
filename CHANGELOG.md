@@ -39,7 +39,8 @@ Fixes from a security and reliability review of 1.0.0.
   checks the file didn't change on the seedbox while downloading.
 - **Extraction never leaves half-written or silently replaced files.**
   Archives unpack into a hidden work folder and are moved in only when
-  complete. Existing files with different contents stop the extraction with
+  complete; if that last step fails or is stopped, everything goes back to
+  how it was. Existing files with different contents stop the extraction with
   a clear message, unless the new **Replace existing files when extracting**
   setting is on.
 - **Extracting to a folder that ignores upper and lower case loses
