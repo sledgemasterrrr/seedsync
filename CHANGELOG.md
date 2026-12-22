@@ -34,25 +34,29 @@ SeedSync never overwrites or deletes a file it didn't download.
   on the seedbox afterwards (a new date, even at the same size, or one
   file inside a folder), the copy is Not checked again. Files extracted
   next to it don't count. A new download forgets the old check.
-- **SeedSync never overwrites a file it didn't download.** Each download
-  claims its target first, in a hidden `.seedsync-jobs` folder. If
-  something else is already there, the new copy is downloaded into a
-  hidden `.seedsync-fetch` folder. It replaces the old one only once it
-  has been checked, and only the files that were checked are moved; one
-  that couldn't be checked never replaces it (and doesn't count as
-  downloaded). Before the first move, a list of every move is saved to
-  disk. If moving stops part way (an error, a crash, a power cut), nothing
-  is put back or overwritten: every file is kept, the message says where,
-  and the next try finishes from the list. The old files are let go only
-  once every new one is in place and saved to disk, and has been read
-  again and matches the checked copy (all of them: if one changed, every
-  old file stays), and only if nobody changed them meanwhile. A claim
-  remembers which file it is, so a file you put there yourself later is
-  never taken for SeedSync's, and claims whose download is gone are
-  forgotten. A download that is only probably SeedSync's (stopped by a
-  crash before it was named, moved by the Unraid mover, or left by an
-  older version's lftp) is never written to: it is copied once into the
-  fetch folder, holes and dates kept, and continued there.
+- **SeedSync never overwrites a file it didn't download.** Every download
+  is written into a hidden `.seedsync-fetch` folder inside the download
+  folder, and nothing in the download folder itself is written to while
+  it downloads. Apps watching the folder only ever see finished files.
+  The new copy goes into place only once it has been checked, and only
+  the files that were checked are moved. A copy that couldn't be checked
+  goes into place only if nothing is in its way; otherwise what is there
+  is kept (and the new copy doesn't count as downloaded). Before the
+  first move, a list of every move is saved to disk. If moving stops part
+  way (an error, a crash, a power cut), nothing is put back or
+  overwritten: every file is kept, the message says where, and the next
+  try finishes from the list. Old files are let go only once every new
+  one is in place, saved to disk, read again and matching the checked
+  copy (all of them: if one changed, every old file stays), and only if
+  nobody changed them meanwhile. A partial download an older version
+  left (lftp's file or its `.lftp` temporary file, or a whole folder) is
+  never written to: it is copied once into the fetch folder, holes and
+  dates kept, and continued there. Stop ends that copy at once, a copy
+  cut off by a crash is removed at the next start, and if the original
+  changes during the copy or after it, that version is kept rather than
+  replaced. A `.lftp` file is only replaced as an old partial when
+  temporary names are on and lftp's record of it is next to it; any
+  other file with that ending is left alone.
 - **Folders holding the only copy of a file are kept.** Deleting an item
   or extracting over a folder stops with a message if old files a
   download replaced are still kept inside it.

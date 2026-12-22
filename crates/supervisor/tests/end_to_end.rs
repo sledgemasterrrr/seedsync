@@ -167,8 +167,13 @@ async fn syncs_restarts_mid_download_and_protects_moved_files() {
     h.shutdown().await;
     // lftp reserves the whole file up front, so what is done is in its
     // status file, not the file's length.
-    let status = std::fs::read_to_string(e.local.join("big.bin.lftp-pget-status"))
-        .expect("a stopped lftp download keeps its status file");
+    // Downloads are written in the fetch folder.
+    let status = std::fs::read_to_string(
+        e.local
+            .join(seedsync_core::FETCH_DIR)
+            .join("big.bin.lftp-pget-status"),
+    )
+    .expect("a stopped lftp download keeps its status file");
     let partial = seedsync_remote::local_scan::pget_status_size(&status);
     assert!(partial < BIG, "restart must land mid-download");
 
@@ -331,11 +336,13 @@ async fn resumes_whole_with_one_connection(use_temp_file: bool) {
     slow.lftp.use_temp_file = use_temp_file;
     let h = e.start(&slow);
     let working = |name: &str| {
-        e.local.join(if use_temp_file {
-            format!("{name}.lftp")
-        } else {
-            name.to_owned()
-        })
+        e.local
+            .join(seedsync_core::FETCH_DIR)
+            .join(if use_temp_file {
+                format!("{name}.lftp")
+            } else {
+                name.to_owned()
+            })
     };
     let begun = [working("big.bin"), working("Pack/a.bin")];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -491,11 +498,21 @@ async fn an_older_versions_download_carries_on(temp: bool) {
     })
     .await;
     h.shutdown().await;
-    let big = e.local.join(if temp { "big.bin.lftp" } else { "big.bin" });
+    // As the older version left it: in the download folder, with lftp's
+    // records, no claims.
+    let part = if temp { "big.bin.lftp" } else { "big.bin" };
+    let fetch = e.local.join(seedsync_core::FETCH_DIR);
+    let big = e.local.join(part);
     let status = seedsync_transfer::partial::status_path(&big);
+    std::fs::rename(fetch.join(part), &big).unwrap();
+    std::fs::rename(
+        seedsync_transfer::partial::status_path(&fetch.join(part)),
+        &status,
+    )
+    .unwrap();
     assert!(status.exists(), "stopped half way");
-    // As the older version left it: no claims.
-    std::fs::remove_dir_all(e.local.join(seedsync_core::JOBS_DIR)).unwrap();
+    std::fs::remove_dir_all(&fetch).unwrap();
+    let _ = std::fs::remove_dir_all(e.local.join(seedsync_core::JOBS_DIR));
     assert_eq!(
         seedsync_transfer::partial::ownership(&e.local, "big.bin", false),
         seedsync_transfer::partial::Ownership::Adopted

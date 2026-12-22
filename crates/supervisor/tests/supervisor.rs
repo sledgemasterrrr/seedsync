@@ -74,6 +74,8 @@ struct World {
     engines_used: Vec<TransferEngine>,
     /// Each start, and whether it was told to use a temporary name.
     temp_names: Vec<(String, bool)>,
+    /// The folder each start was given, in order.
+    dirs: Vec<PathBuf>,
     /// The host key the fake seedbox shows (`SHA256:fake` when unset).
     host_key: Option<String>,
     /// Its public key line, if any.
@@ -310,6 +312,7 @@ impl Engine for FakeEngine {
         let plan = self.0.with(|w| {
             w.started.push(job.name.clone());
             w.temp_names.push((job.name.clone(), job.use_temp_file));
+            w.dirs.push(job.local_dir.clone());
             w.engines_used.push(self.1);
             w.running_now += 1;
             w.max_running = w.max_running.max(w.running_now);
@@ -1045,6 +1048,86 @@ async fn stalled_download_is_restarted() {
             .iter()
             .any(|n| n.text.contains("stopped making progress"))
     );
+    h.shutdown().await;
+}
+
+/// dot's sixth review, point 2: a file put in the download folder under
+/// the item's name while it downloads is never claimed, named as
+/// SeedSync's, or written to. Every try writes in the fetch folder; what
+/// is in the download folder is replaced only by a checked copy.
+#[tokio::test]
+async fn a_file_put_there_during_a_download_is_never_taken_over() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 50)]);
+    env.fake.plan("a", &[Plan::Hang]);
+    let h = env.start();
+    wait_for(&h, "running", |s| s.queue.iter().any(|q| q.running)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while env.fake.started("a") == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    std::fs::write(env.local.join("a"), "the user's").unwrap();
+    h.command("a", Command::Stop).await.unwrap();
+    wait_for(&h, "stopped", |s| s.queue.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        std::fs::read_to_string(env.local.join("a")).unwrap(),
+        "the user's"
+    );
+    assert!(
+        !env.local.join(".seedsync-jobs").exists(),
+        "nothing in the download folder is claimed"
+    );
+    assert!(!partial::owns(&env.local, "a", false));
+    // The next try neither writes to it nor deletes it: it is replaced
+    // only by the copy checked against the seedbox.
+    env.fake.plan("a", &[Plan::Hang]);
+    h.command("a", Command::Queue).await.unwrap();
+    wait_for(&h, "running again", |s| s.queue.iter().any(|q| q.running)).await;
+    assert_eq!(
+        std::fs::read_to_string(env.local.join("a")).unwrap(),
+        "the user's"
+    );
+    let fetch = env.local.join(".seedsync-fetch");
+    assert!(env.fake.with(|w| w.dirs.iter().all(|d| *d == fetch)));
+    h.shutdown().await;
+}
+
+/// A stopped download, kept in the fetch folder, still shows how far it got
+/// (as when downloads were written in place), and deleting the local copy
+/// removes it.
+#[tokio::test]
+async fn a_stopped_download_shows_its_progress_and_can_be_deleted() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 50)]);
+    env.fake.plan("a", &[Plan::Hang]);
+    let h = env.start();
+    wait_for(&h, "running", |s| s.queue.iter().any(|q| q.running)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while env.fake.started("a") == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let fetch = env.local.join(".seedsync-fetch");
+    std::fs::write(fetch.join("a"), vec![1u8; 20]).unwrap();
+    h.command("a", Command::Stop).await.unwrap();
+    wait_for(&h, "stopped with its progress", |s| {
+        s.queue.is_empty()
+            && s.files
+                .iter()
+                .any(|f| f.name == "a" && f.local_size == Some(20) && f.state == FileState::Default)
+    })
+    .await;
+    h.command("a", Command::DeleteLocal).await.unwrap();
+    wait_for(&h, "deleted", |s| {
+        s.files
+            .iter()
+            .any(|f| f.name == "a" && f.local_size.is_none())
+    })
+    .await;
+    assert!(!fetch.join("a").exists());
+    assert!(!env.local.join("a").exists());
     h.shutdown().await;
 }
 

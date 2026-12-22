@@ -426,6 +426,12 @@ pub fn stamp(local_dir: &Path, name: &str) -> io::Result<()> {
             adopted, copied, ..
         } => (adopted, copied),
     };
+    // Outside SeedSync's own fetch folder, a marker naming another file
+    // than the one there now is never moved over to it: that file isn't
+    // SeedSync's, and stays so.
+    if !in_fetch_folder(local_dir) && ownership(local_dir, name, false) == Ownership::No {
+        return Ok(());
+    }
     write_stamp(local_dir, name, adopted, copied)
 }
 
@@ -445,6 +451,22 @@ pub fn was_copied(local_dir: &Path, name: &str, is_dir: bool) -> bool {
         read_marker(local_dir, name),
         Marker::Stamped { copied: true, .. }
     ) && ownership(local_dir, name, is_dir) != Ownership::No
+}
+
+/// True if `local_dir/name` was copied into the fetch folder (see
+/// [`mark_copied`]) and has been changed since: what is there now is a
+/// version SeedSync never saw, so it is kept rather than replaced.
+pub fn changed_since_copied(local_dir: &Path, name: &str) -> bool {
+    match read_marker(local_dir, name) {
+        Marker::Stamped {
+            copied: true,
+            stamp,
+            ..
+        } => stamp
+            .proof
+            .is_none_or(|p| content_proof(local_dir, name) != Some(p)),
+        _ => false,
+    }
 }
 
 /// Writes the marker of `local_dir/name` naming the file there now.
@@ -974,6 +996,26 @@ mod tests {
         assert!(!owns(dir, "a", false));
         assert!(take(dir, "a", false).unwrap().is_err());
         assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"mine");
+    }
+
+    /// dot's sixth review, point 2: a stamp (as at the end of a download,
+    /// also a stopped or failed one) never moves a marker over to another
+    /// file put in place of SeedSync's: that file stays not SeedSync's.
+    #[test]
+    fn a_stamp_never_takes_over_a_file_put_in_place_of_seedsyncs() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
+        std::fs::write(dir.join("a"), b"partial").unwrap();
+        stamp(dir, "a").unwrap();
+        std::fs::remove_file(dir.join("a")).unwrap();
+        std::fs::write(dir.join("hold"), b"x").unwrap(); // so the inode isn't reused
+        std::fs::write(dir.join("a"), b"the user's, longer").unwrap();
+        assert_eq!(ownership(dir, "a", false), Ownership::No);
+        stamp(dir, "a").unwrap();
+        assert_eq!(ownership(dir, "a", false), Ownership::No);
+        assert!(take(dir, "a", false).unwrap().is_err());
+        assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"the user's, longer");
     }
 
     /// dot's fourth review: a marker that can't be read, or makes no
