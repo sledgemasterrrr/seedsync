@@ -56,6 +56,14 @@ pub enum StoreError {
          or FAT/exFAT drive), or log in with an SSH key instead of a password"
     )]
     NotPrivate { path: PathBuf, detail: String },
+    /// The database needs upgrading, but a copy of it as it was couldn't
+    /// be saved first, so it was left unchanged.
+    #[error(
+        "the database at {path} must be upgraded for this version, but a copy of it couldn't be saved \
+         first ({detail}), so nothing was changed. Free some space in the config folder or fix its \
+         permissions, then start SeedSync again"
+    )]
+    BackupFailed { path: PathBuf, detail: String },
 }
 
 /// What happened while opening the store.
@@ -855,6 +863,82 @@ mod tests {
         let (store, _) = Store::open(dir.path()).unwrap();
         assert_eq!(store.download_history().unwrap().get("kept"), Some(&None));
         assert!(store.queue().unwrap().is_empty());
+    }
+
+    /// The coordinator's ask: 1.0.0 refuses a newer database, so the one
+    /// before an upgrade is saved beside it, private, and going back to it
+    /// works. If it can't be saved, nothing is upgraded.
+    #[test]
+    fn an_upgrade_saves_the_old_database_first() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        let make_v2 = || {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            for sql in &schema::MIGRATIONS[..2] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute(
+                "INSERT INTO downloaded_files (name, recorded_at) VALUES ('kept', 1)",
+                [],
+            )
+            .unwrap();
+            // Left open: the row is still only in the WAL when the copy
+            // is made.
+            conn
+        };
+        let open_v2 = make_v2();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        schema::FAIL_BACKUP.with(|f| f.set(true));
+        let err = Store::open(dir.path()).unwrap_err();
+        schema::FAIL_BACKUP.with(|f| f.set(false));
+        assert!(matches!(err, StoreError::BackupFailed { .. }), "{err}");
+        assert!(err.to_string().contains("nothing was changed"), "{err}");
+        {
+            let c = Connection::open(&path).unwrap();
+            let v: i64 = c
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 2, "not upgraded without a copy");
+        }
+
+        let (store, _) = Store::open(dir.path()).unwrap();
+        drop(open_v2);
+        let copy = dir.path().join("seedsync.db.v2-backup");
+        let m = std::fs::metadata(&copy).unwrap();
+        let db = std::fs::metadata(&path).unwrap();
+        assert_eq!(m.mode() & 0o777, 0o600);
+        assert_eq!((m.uid(), m.gid()), (db.uid(), db.gid()));
+        assert_eq!(store.download_history().unwrap().get("kept"), Some(&None));
+        drop(store);
+
+        // Going back: the copy is a whole version 2 database with the row
+        // that was only in the WAL.
+        for side in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{side}", path.display()));
+        }
+        std::fs::copy(&copy, &path).unwrap();
+        let c = Connection::open(&path).unwrap();
+        let v: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 2);
+        let n: i64 = c
+            .query_row(
+                "SELECT count(*) FROM downloaded_files WHERE name = 'kept'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(c);
+        // A second upgrade never overwrites the first copy.
+        drop(Store::open(dir.path()).unwrap());
+        assert!(dir.path().join("seedsync.db.v2-backup.2").exists());
+        assert_eq!(std::fs::read(&copy).unwrap().len() as u64, m.len());
     }
 
     #[test]

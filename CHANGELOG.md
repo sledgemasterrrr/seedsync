@@ -139,6 +139,13 @@ Fixes from a security and reliability review of 1.0.0.
   deleted (and folders left empty): nothing is deleted if anything
   doesn't match or changed meanwhile, and a file that arrives just then
   stays.
+- **The database is saved before it is upgraded.** This version adds to
+  the database, and 1.0.0 won't open the newer one. So before upgrading,
+  SeedSync saves the old one as `seedsync.db.v2-backup` next to it
+  (private, like the database). To go back to 1.0.0, stop SeedSync and
+  put that file back as `seedsync.db` (delete `seedsync.db-wal` and
+  `seedsync.db-shm`). If the copy can't be saved, nothing is upgraded and
+  SeedSync says why.
 - **Seedbox permission errors are retried** instead of being dropped.
 - **SSH key login works with lftp** using the same key files as the scan,
   including when the container runs as root (`PUID=0`).
