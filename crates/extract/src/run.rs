@@ -441,21 +441,19 @@ fn discard(staged: &[Staged]) {
 /// the whole extraction before anything moves.
 fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
     let mut conflicts = Vec::new();
-    for (i, s) in staged.iter().enumerate() {
+    for s in staged {
         if let Err(e) = find_conflicts(&s.staging, &s.out_dir, Path::new(""), &mut conflicts) {
             discard(staged);
             return Err(classify_io(&s.name, &s.out_dir, &e));
         }
-        // Archives unpacking into the same folder must not clash either:
-        // the later one would replace the earlier one's file.
-        for earlier in staged[..i].iter().filter(|e| e.out_dir == s.out_dir) {
-            if let Err(e) =
-                find_conflicts(&s.staging, &earlier.staging, Path::new(""), &mut conflicts)
-            {
-                discard(staged);
-                return Err(classify_io(&s.name, &s.out_dir, &e));
-            }
-        }
+    }
+    // The archives must not clash with each other either, wherever their
+    // output folders are (the same one, or one inside another): a later
+    // one would replace an earlier one's file after it was published.
+    if let Err(e) = batch_clashes(staged, &mut conflicts) {
+        discard(staged);
+        let first = &staged[0];
+        return Err(classify_io(&first.name, &first.out_dir, &e));
     }
     conflicts.sort();
     conflicts.dedup();
@@ -479,6 +477,42 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
             discard(staged);
             return Err(classify_io(&s.name, &s.out_dir, &e));
         }
+    }
+    Ok(())
+}
+
+/// Final paths that two staged trees of one batch would both fill with
+/// different things (different files, or a file and a folder). Folders
+/// merge; identical files don't count.
+fn batch_clashes(staged: &[Staged], out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    fn walk(
+        src: &Path,
+        dst: &Path,
+        seen: &mut std::collections::HashMap<PathBuf, (PathBuf, bool)>,
+        out: &mut Vec<PathBuf>,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            let is_dir = entry.file_type()?.is_dir();
+            match seen.get(&to) {
+                None => {
+                    seen.insert(to.clone(), (from.clone(), is_dir));
+                }
+                Some((_, true)) if is_dir => {}
+                Some((other, false)) if !is_dir && same_content(other, &from)? => {}
+                Some(_) => out.push(to.clone()),
+            }
+            if is_dir {
+                walk(&from, &to, seen, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut seen = std::collections::HashMap::new();
+    for s in staged {
+        walk(&s.staging, &s.out_dir, &mut seen, out)?;
     }
     Ok(())
 }
