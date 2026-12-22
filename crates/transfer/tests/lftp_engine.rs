@@ -155,10 +155,58 @@ fn sha256(path: &Path) -> String {
         .collect()
 }
 
-/// True if no process in lftp's group is left (lftp and its ssh).
+/// True once no live process is left in lftp's process group. The engine
+/// SIGKILLs the group as it returns; a killed process can take a moment to
+/// be gone and, until its new parent reaps it, stays as a zombie that
+/// `kill(-pgid, 0)` still finds. Zombies are dead, so they don't count;
+/// anything still running after 5 s is listed in the failure.
 fn group_gone(pid: u32) -> bool {
-    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-    rustix::process::test_kill_process_group(pid).is_err()
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let live = live_in_group(pid);
+        if live.is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() > deadline {
+            eprintln!("still running in lftp's process group {pid}: {live:?}");
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Processes in process group `pgid` that aren't zombies, as
+/// "pid state command".
+fn live_in_group(pgid: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in dir.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((head, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        // Fields after the name: state, ppid, pgrp.
+        let (Some(state), Some(group)) = (f.first(), f.get(2)) else {
+            continue;
+        };
+        if group.parse::<u32>().ok() == Some(pgid) && *state != "Z" && *state != "X" {
+            let name = head.split_once('(').map_or("", |(_, n)| n);
+            out.push(format!("{pid} {state} {name}"));
+        }
+    }
+    out
 }
 
 async fn wait_for_bytes(dir: &Path, name: &str, min: u64) {
