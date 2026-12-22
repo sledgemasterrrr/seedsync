@@ -828,6 +828,7 @@ impl<F: BackendFactory> Supervisor<F> {
                     Ok((files, unfinished)) => {
                         self.local = files;
                         self.unfinished = unfinished;
+                        self.drop_stale_claims();
                         self.local_scanned = true;
                         self.clear_problem(&ProblemId::LocalFolder);
                     }
@@ -1954,6 +1955,41 @@ impl<F: BackendFactory> Supervisor<F> {
             .binary_search_by(|f| f.name.as_str().cmp(name))
             .ok()
             .map(|i| &self.model[i])
+    }
+
+    /// Forgets claims whose download is gone from disk (deleted or moved
+    /// away by the user) and that nothing is running for. Otherwise a file
+    /// the user later puts there under the same name would look like
+    /// SeedSync's own unfinished download.
+    fn drop_stale_claims(&mut self) {
+        let local = PathBuf::from(&self.settings.lftp.local_path);
+        let fetch = fetch::fetch_dir(&local);
+        let stale: Vec<String> = self
+            .unfinished
+            .iter()
+            .filter(|n| !self.running.contains_key(*n))
+            .cloned()
+            .collect();
+        for name in stale {
+            let mut still_claimed = false;
+            for dir in [&local, &fetch] {
+                if !seedsync_transfer::partial::exists(dir, &name) {
+                    if let Err(e) = seedsync_transfer::partial::release(dir, &name) {
+                        warn!(%name, error = %e, "could not forget a stale claim");
+                        still_claimed = true;
+                    }
+                } else if seedsync_transfer::partial::owns(dir, &name, true)
+                    || seedsync_transfer::partial::owns(dir, &name, false)
+                {
+                    still_claimed = true;
+                }
+            }
+            if !still_claimed {
+                info!(%name, "forgot the claim of a download that is gone");
+                self.unfinished.remove(&name);
+                let _ = std::fs::remove_dir(&fetch);
+            }
+        }
     }
 
     fn record_checked(&mut self, name: &str, copy: CheckedCopy) {

@@ -316,6 +316,13 @@ impl Transfer for FakeTransfer {
                     )
                     .unwrap(),
                 }
+                // Like lftp and the native engine: a finished file has no
+                // progress file.
+                let _ = std::fs::remove_file(
+                    self.job
+                        .local_dir
+                        .join(format!("{}.lftp-pget-status", self.job.name)),
+                );
                 Ok(())
             }
             Plan::Fail(kind) => Err(TransferError {
@@ -1796,6 +1803,127 @@ async fn downloads_that_keep_differing_stop_and_leave_the_users_file() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(env.fake.started("a.mkv"), 3);
     assert_eq!(std::fs::read(env.local.join("a.mkv")).unwrap(), b"mine");
+    h.shutdown().await;
+}
+
+/// Upgrading from 1.0.0 with a half-finished single file: it has lftp's
+/// status file but no claim. It is still SeedSync's, so it resumes in
+/// place and is checked.
+#[tokio::test]
+async fn a_half_download_from_1_0_0_is_resumed_in_place() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a.mkv", 10)]);
+    std::fs::write(env.local.join("a.mkv"), b"12345").unwrap();
+    std::fs::write(
+        env.local.join("a.mkv.lftp-pget-status"),
+        "size=10\n0.pos=5\n0.limit=10\n",
+    )
+    .unwrap();
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(env.fake.started("a.mkv"), 1);
+    assert!(
+        !env.local.join(seedsync_core::FETCH_DIR).exists(),
+        "not fetched beside"
+    );
+    assert!(
+        !env.local
+            .join(seedsync_core::JOBS_DIR)
+            .join("a.mkv")
+            .exists(),
+        "the claim is released"
+    );
+    h.shutdown().await;
+}
+
+/// Upgrading from 1.0.0 with a half-finished folder: nothing marks it as
+/// SeedSync's, so it is fetched beside it and swapped in once checked.
+#[tokio::test]
+async fn a_half_folder_from_1_0_0_is_fetched_beside_and_swapped_in() {
+    let env = Env::new();
+    env.fake.set_remote(vec![ScannedFile::dir(
+        "Show",
+        Some(1),
+        vec![file("e1", 4), file("e2", 4)],
+    )]);
+    std::fs::create_dir_all(env.local.join("Show")).unwrap();
+    std::fs::write(env.local.join("Show/e1"), b"ab").unwrap();
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "Show") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(
+        std::fs::metadata(env.local.join("Show/e1")).unwrap().len(),
+        4
+    );
+    assert_eq!(
+        std::fs::metadata(env.local.join("Show/e2")).unwrap().len(),
+        4
+    );
+    assert!(!env.local.join(seedsync_core::FETCH_DIR).exists());
+    h.shutdown().await;
+}
+
+/// A crash in the middle of a swap: part of the new copy is in place, the
+/// rest still in the fetch folder with SeedSync's claim. On restart it is
+/// not trusted or left half-swapped: it is fetched there again, checked
+/// and swapped in.
+#[tokio::test]
+async fn a_crash_during_the_swap_is_finished_after_a_restart() {
+    let env = Env::new();
+    env.fake.set_remote(vec![ScannedFile::dir(
+        "Show",
+        Some(1),
+        vec![file("e1", 4), file("e2", 4)],
+    )]);
+    std::fs::create_dir_all(env.local.join("Show")).unwrap();
+    std::fs::write(env.local.join("Show/e1"), [0u8; 4]).unwrap();
+    std::fs::write(env.local.join("Show/e2"), b"old!").unwrap();
+    let fetch = env.local.join(seedsync_core::FETCH_DIR);
+    partial::claim(&fetch, "Show").unwrap();
+    std::fs::create_dir_all(fetch.join("Show")).unwrap();
+    std::fs::write(fetch.join("Show/e2"), [0u8; 4]).unwrap();
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "Show") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(env.fake.started("Show"), 1);
+    assert_eq!(std::fs::read(env.local.join("Show/e2")).unwrap(), [0u8; 4]);
+    assert!(!fetch.exists());
+    h.shutdown().await;
+}
+
+/// A claim left behind by a download the user then deleted is forgotten,
+/// so a file the user puts there later under that name isn't taken for
+/// SeedSync's own and written over.
+#[tokio::test]
+async fn a_claim_whose_download_is_gone_is_forgotten() {
+    let env = Env::new();
+    let mut s = settings(&env.local);
+    s.autoqueue.enabled = false;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    env.fake.set_remote(vec![file("a.mkv", 10)]);
+    partial::claim(&env.local, "a.mkv").unwrap();
+    let h = env.start();
+    let marker = env.local.join(seedsync_core::JOBS_DIR).join("a.mkv");
+    for _ in 0..100 {
+        if !marker.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!marker.exists(), "stale claim kept");
+    // Now the user's own file there is left alone.
+    std::fs::write(env.local.join("a.mkv"), b"mine").unwrap();
+    assert!(!partial::owns(&env.local, "a.mkv", false));
     h.shutdown().await;
 }
 

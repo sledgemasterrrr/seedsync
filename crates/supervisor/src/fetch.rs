@@ -286,6 +286,29 @@ mod tests {
         assert!(!fetch.exists());
     }
 
+    /// A swap cut off half-way (a crash between two renames) finishes on
+    /// the next try: what was moved stays, the rest follows.
+    #[test]
+    fn an_interrupted_swap_finishes_on_the_next_try() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        fs::create_dir_all(local.join("Show/Sub")).unwrap();
+        fs::write(local.join("Show/e1"), "old1").unwrap();
+        fs::write(local.join("Show/Sub/e2"), "old2").unwrap();
+        let fetch = fetch_dir(local);
+        partial::claim(&fetch, "Show").unwrap();
+        fs::create_dir_all(fetch.join("Show/Sub")).unwrap();
+        fs::write(fetch.join("Show/e1"), "new1").unwrap();
+        fs::write(fetch.join("Show/Sub/e2"), "new2").unwrap();
+        // The first rename happened, then the crash.
+        fs::rename(fetch.join("Show/e1"), local.join("Show/e1")).unwrap();
+        assert!(partial::owns(&fetch, "Show", true), "still SeedSync's");
+        swap_in(local, "Show").unwrap();
+        assert_eq!(read(&local.join("Show/e1")), "new1");
+        assert_eq!(read(&local.join("Show/Sub/e2")), "new2");
+        assert!(!fetch.exists());
+    }
+
     #[test]
     fn a_clash_moves_nothing() {
         let d = tempfile::tempdir().unwrap();
