@@ -462,3 +462,59 @@ async fn broken_lftp_leftovers_never_count_as_downloaded() {
         );
     }
 }
+
+/// The upgrade from 1.0.0 or 1.1.0, which kept no claims: a download it
+/// left half done (lftp's records only) is only probably SeedSync's. It is
+/// copied into the fetch folder and carried on there, finishes, checks out
+/// and replaces the leftover; no records are left.
+#[tokio::test]
+async fn a_download_an_older_version_left_carries_on_from_a_copy() {
+    for temp in [true, false] {
+        an_older_versions_download_carries_on(temp).await;
+    }
+}
+
+async fn an_older_versions_download_carries_on(temp: bool) {
+    let Some(s) = server() else { return };
+    let e = env(&s).await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(30);
+    let mut slow = e.settings(&s, "127.0.0.1", proxy.port);
+    slow.lftp.use_temp_file = temp;
+    let h = e.start(&slow);
+    wait_for(&h, "downloading with bytes on disk", 60, |snap| {
+        snap.files.iter().any(|f| {
+            f.name == "big.bin"
+                && f.state == FileState::Downloading
+                && f.local_size.unwrap_or(0) > 0
+        })
+    })
+    .await;
+    h.shutdown().await;
+    let big = e.local.join(if temp { "big.bin.lftp" } else { "big.bin" });
+    let status = seedsync_transfer::partial::status_path(&big);
+    assert!(status.exists(), "stopped half way");
+    // As the older version left it: no claims.
+    std::fs::remove_dir_all(e.local.join(seedsync_core::JOBS_DIR)).unwrap();
+    assert_eq!(
+        seedsync_transfer::partial::ownership(&e.local, "big.bin", false),
+        seedsync_transfer::partial::Ownership::Adopted
+    );
+
+    let mut fast = e.settings(&s, &s.host, s.port);
+    fast.lftp.use_temp_file = temp;
+    let h = e.start(&fast);
+    // Only the big file counts here: a folder the older version finished
+    // but never checked is rightly Not checked.
+    let snap = wait_for(&h, "downloaded", 120, |snap| {
+        state(snap, "big.bin") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert!(snap.problems.is_empty(), "{:?}", snap.problems);
+    h.shutdown().await;
+    e.assert_same(&s, "big.bin").await;
+    assert!(!status.exists(), "no records left");
+    assert!(!e.local.join("big.bin.lftp").exists(), "no partial left");
+    assert!(!e.local.join(seedsync_core::FETCH_DIR).exists());
+    assert!(!e.local.join(seedsync_core::JOBS_DIR).exists());
+}

@@ -123,6 +123,28 @@ pub(crate) fn seed(local_dir: &Path, name: &str, is_dir: bool) -> io::Result<()>
     result
 }
 
+/// A partial download lftp left under its temporary name (`x.lftp`, with
+/// temporary names on; an older version's, or one a crash left) is what is
+/// at `x` as far as the scans go. Put under `x` before the swap is planned,
+/// it is replaced like any file there (moved aside, let go only once the
+/// new one is confirmed), instead of staying next to the new file and
+/// making it look unfinished. Only where nothing is at `x`; a rename,
+/// nothing written. A stop right after it leaves the partial under `x`,
+/// and the next try replaces it the same way.
+fn take_up_lftp_partials(dst: &Path, verified: &[(PathBuf, [u8; 32])]) -> io::Result<()> {
+    for (rel, _) in verified {
+        let to = under(dst, rel);
+        let temp = lftp_temp(&to);
+        if kind_at(&to).is_none() && std::fs::symlink_metadata(&temp).is_ok_and(|m| m.is_file()) {
+            std::fs::rename(&temp, &to)?;
+            if let Some(parent) = to.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `path` with lftp's temporary suffix.
 fn lftp_temp(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
@@ -404,6 +426,7 @@ fn swap_with(
     }
     let fetch = fetch_dir(local_dir);
     let (src, dst) = (fetch.join(name), local_dir.join(name));
+    take_up_lftp_partials(&dst, verified)?;
     let mut entries = Vec::new();
     let mut rels: Vec<&(PathBuf, [u8; 32])> = verified.iter().collect();
     rels.sort();
@@ -1109,6 +1132,33 @@ mod tests {
         assert_eq!(read(&f.join("Show/Sub/e1")), "e1");
         assert!(partial::status_path(&f.join("Show/Sub/e1")).exists());
         assert!(local.join("Show/Sub/e1").exists());
+    }
+
+    /// The CI upgrade test from 1.0.0: lftp's partial under its temporary
+    /// name is replaced along with the item, records and all, instead of
+    /// staying next to it (the scans would call the item unfinished).
+    #[test]
+    fn a_partial_under_lftps_temporary_name_is_replaced_too() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        fs::write(local.join("x.lftp"), "half").unwrap();
+        fs::write(partial::status_path(&local.join("x.lftp")), "size=9\n").unwrap();
+        fs::create_dir_all(local.join("Show")).unwrap();
+        fs::write(local.join("Show/e1.lftp"), "").unwrap();
+        let fetch = fetch_dir(local);
+        partial::claim(&fetch, "x").unwrap();
+        fs::write(fetch.join("x"), "whole new").unwrap();
+        partial::claim(&fetch, "Show").unwrap();
+        fs::create_dir_all(fetch.join("Show")).unwrap();
+        fs::write(fetch.join("Show/e1"), "e1").unwrap();
+        swap_in(local, "x", &sums(local, "x", &[""])).unwrap();
+        swap_in(local, "Show", &sums(local, "Show", &["e1"])).unwrap();
+        assert_eq!(read(&local.join("x")), "whole new");
+        assert_eq!(read(&local.join("Show/e1")), "e1");
+        for gone in ["x.lftp", "x.lftp.lftp-pget-status", "Show/e1.lftp"] {
+            assert!(!local.join(gone).exists(), "{gone}");
+        }
+        assert!(!fetch.exists());
     }
 
     /// Several downloads start at once; each copy is put together apart.
