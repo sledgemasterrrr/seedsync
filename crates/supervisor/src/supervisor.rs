@@ -440,6 +440,38 @@ fn merge_partial(previous: Vec<ScannedFile>, fresh: Vec<ScannedFile>) -> Vec<Sca
     merged
 }
 
+/// Store key: which seedbox account and folder the saved queue is for.
+const QUEUE_FOR: &str = "queue_for";
+
+/// The seedbox account and folder a queued name refers to (no secrets).
+fn queue_identity(settings: &Settings) -> String {
+    let l = &settings.lftp;
+    format!(
+        "{}@{}:{}{}",
+        l.remote_username, l.remote_address, l.remote_port, l.remote_path
+    )
+}
+
+/// The saved queue, unless it was saved for another seedbox account or
+/// folder: a name there is not the same file here. (A queue saved before
+/// this was recorded is kept.)
+fn saved_queue(store: &mut Store, settings: &Settings) -> Vec<QueueEntry> {
+    let queue = store.queue().unwrap_or_default();
+    match store.value(QUEUE_FOR) {
+        Ok(Some(saved)) if saved != queue_identity(settings) && !queue.is_empty() => {
+            warn!(
+                items = queue.len(),
+                "the saved queue is for another seedbox or folder; not resuming it"
+            );
+            if let Err(e) = store.save_queue(&[]) {
+                warn!(error = %e, "could not clear the old queue");
+            }
+            Vec::new()
+        }
+        _ => queue,
+    }
+}
+
 /// The seedbox identity saved in the store.
 fn pinned_key(store: &Store) -> PinnedHostKey {
     PinnedHostKey {
@@ -472,6 +504,8 @@ impl<F: BackendFactory> Supervisor<F> {
         for e in bad {
             warn!(error = %e, "ignored a bad stored setting");
         }
+        let mut store = store;
+        let queue = saved_queue(&mut store, &settings);
         let pin = pinned_key(&store);
         let backend = factory.build(&settings, &pin);
         let unpacker = Arc::new(factory.unpacker());
@@ -484,9 +518,7 @@ impl<F: BackendFactory> Supervisor<F> {
             },
             extracted: store.files(FileList::Extracted).unwrap_or_default(),
             patterns: store.patterns().unwrap_or_default(),
-            queue: store
-                .queue()
-                .unwrap_or_default()
+            queue: queue
                 .into_iter()
                 .map(|e| QueueItem {
                     name: e.name,
@@ -1231,6 +1263,8 @@ impl<F: BackendFactory> Supervisor<F> {
         }
         let address_changed = self.settings.lftp.remote_address != settings.lftp.remote_address
             || self.settings.lftp.remote_port != settings.lftp.remote_port;
+        // Queued names mean files of that seedbox account and folder.
+        let queue_scope_changed = queue_identity(&self.settings) != queue_identity(&settings);
         self.settings = settings;
         if address_changed {
             // A different server has a different key.
@@ -1250,6 +1284,14 @@ impl<F: BackendFactory> Supervisor<F> {
                 let _ = x.stop.send(true);
             }
             self.extract_queue.clear();
+            if queue_scope_changed && !self.queue.is_empty() {
+                let n = self.queue.len();
+                self.queue.clear();
+                self.notice(format!(
+                    "Removed {n} queued download(s) for the previous seedbox or folder"
+                ));
+            }
+            self.save_queue();
             self.remote = None;
             self.remote_complete = false;
             self.local.clear();
@@ -1385,7 +1427,11 @@ impl<F: BackendFactory> Supervisor<F> {
                 attempts: q.attempts,
             })
             .collect();
-        match self.store.save_queue(&entries) {
+        let saved = self.store.save_queue(&entries).and_then(|()| {
+            self.store
+                .set_value(QUEUE_FOR, &queue_identity(&self.settings))
+        });
+        match saved {
             Ok(()) => self.clear_problem(&ProblemId::Database),
             Err(e) => {
                 error!(error = %e, "could not save the queue");

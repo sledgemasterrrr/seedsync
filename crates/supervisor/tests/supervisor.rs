@@ -1671,3 +1671,68 @@ async fn seedbox_permission_errors_are_retried_not_dropped() {
     );
     h.shutdown().await;
 }
+
+/// dot's review: queued names belong to one seedbox account and folder.
+/// Pointing at another folder drops them (the same name there is another
+/// file); a new password keeps them; a saved queue for another seedbox is
+/// not resumed on start.
+#[tokio::test]
+async fn queue_is_scoped_to_the_seedbox_and_folder() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 5), file("b", 5)]);
+    // Restarted after each settings change: keep hanging.
+    env.fake.plan("a", &[Plan::Hang, Plan::Hang, Plan::Hang]);
+    env.fake.plan("b", &[Plan::Hang, Plan::Hang, Plan::Hang]);
+    let mut s = settings(&env.local);
+    s.lftp.num_max_parallel_downloads = nz(1);
+    s.autoqueue.enabled = false;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    let h = env.start();
+    wait_for(&h, "listed", |s| state(s, "b").is_some()).await;
+    h.command("a", Command::Queue).await.unwrap();
+    h.command("b", Command::Queue).await.unwrap();
+    wait_for(&h, "both queued", |s| s.queue.len() == 2).await;
+
+    // A new password: same account and folder, the queue stays.
+    s.lftp.remote_password = seedsync_core::Secret::new("new password");
+    h.update_settings(s.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.snapshot().queue.len(), 2);
+
+    // Another folder on the seedbox: the queue is for the old one.
+    s.lftp.remote_path = "/somewhere/else".into();
+    h.update_settings(s.clone()).await.unwrap();
+    let snap = wait_for(&h, "queue cleared", |s| s.queue.is_empty()).await;
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text.contains("Removed 2 queued download(s)")),
+        "{:#?}",
+        snap.notices
+    );
+    h.shutdown().await;
+
+    // A saved queue for another seedbox is not resumed on start.
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store
+            .save_queue(&[seedsync_store::QueueEntry {
+                name: "a".into(),
+                is_dir: false,
+                attempts: 0,
+            }])
+            .unwrap();
+        store
+            .set_value("queue_for", "someone@elsewhere:22/x")
+            .unwrap();
+    }
+    env.fake.plan("a", &[Plan::Hang]);
+    let h = env.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(h.snapshot().queue.is_empty());
+    assert_eq!(env.fake.started("a"), 2, "not started again");
+    h.shutdown().await;
+}
