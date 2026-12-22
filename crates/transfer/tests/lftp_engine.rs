@@ -129,6 +129,7 @@ impl Fixture {
             parallel_files: 2,
             connection_limit: 0,
             use_temp_file: false,
+            files: Vec::new(),
         }
     }
 
@@ -154,10 +155,58 @@ fn sha256(path: &Path) -> String {
         .collect()
 }
 
-/// True if no process in lftp's group is left (lftp and its ssh).
+/// True once no live process is left in lftp's process group. The engine
+/// SIGKILLs the group as it returns; a killed process can take a moment to
+/// be gone and, until its new parent reaps it, stays as a zombie that
+/// `kill(-pgid, 0)` still finds. Zombies are dead, so they don't count;
+/// anything still running after 5 s is listed in the failure.
 fn group_gone(pid: u32) -> bool {
-    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-    rustix::process::test_kill_process_group(pid).is_err()
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let live = live_in_group(pid);
+        if live.is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() > deadline {
+            eprintln!("still running in lftp's process group {pid}: {live:?}");
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Processes in process group `pgid` that aren't zombies, as
+/// "pid state command".
+fn live_in_group(pgid: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in dir.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((head, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        // Fields after the name: state, ppid, pgrp.
+        let (Some(state), Some(group)) = (f.first(), f.get(2)) else {
+            continue;
+        };
+        if group.parse::<u32>().ok() == Some(pgid) && *state != "Z" && *state != "X" {
+            let name = head.split_once('(').map_or("", |(_, n)| n);
+            out.push(format!("{pid} {state} {name}"));
+        }
+    }
+    out
 }
 
 async fn wait_for_bytes(dir: &Path, name: &str, min: u64) {
@@ -413,6 +462,7 @@ async fn no_pinned_key_waits() {
         parallel_files: 1,
         connection_limit: 0,
         use_temp_file: false,
+        files: Vec::new(),
     };
     let err = LftpEngine::new(config).start(&job).await.unwrap_err();
     assert_eq!(err.kind, K::Temporary, "{err}");
@@ -538,7 +588,214 @@ async fn missing_lftp_is_reported() {
         parallel_files: 1,
         connection_limit: 0,
         use_temp_file: false,
+        files: Vec::new(),
     };
     let err = LftpEngine::new(config).start(&job).await.unwrap_err();
     assert_eq!(err.kind, K::EngineMissing, "{err}");
+}
+
+/// Runs a download and stops it after `after`. True if it was stopped,
+/// false if it finished first.
+async fn run_and_stop(engine: &LftpEngine, job: &TransferJob, after: Duration) -> bool {
+    let t = engine.start(job).await.unwrap();
+    let stop = t.stop_handle();
+    let waiter = tokio::spawn(t.wait());
+    tokio::time::sleep(after).await;
+    stop.stop();
+    match waiter.await.unwrap() {
+        Ok(()) => false,
+        Err(e) => {
+            assert_eq!(e.kind, K::Stopped, "{e}");
+            true
+        }
+    }
+}
+
+/// Started with `-c`, lftp saves its resume status only after 10 s, while
+/// its connections already write all over the file. Stopped in between,
+/// `pget -c` used to resume at the file's end and finish with zeros in the
+/// gaps, reporting success. Stops land in that window here, both on a fresh
+/// download and on a resumed one.
+#[tokio::test]
+async fn stopped_before_lftp_saves_its_status_resumes_without_gaps() {
+    let Some(s) = server() else { return };
+    for round in 0..4 {
+        let f = fixture(&s).await;
+        let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+        proxy.set_latency(20 + 10 * (round % 3));
+        let slow = LftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port));
+        let job = f.job("big.bin", false);
+        // Stopped twice, well inside the 10 s: once fresh, once resumed.
+        for after_ms in [700 + 400 * round, 900 + 300 * round] {
+            assert!(
+                run_and_stop(&slow, &job, Duration::from_millis(after_ms)).await,
+                "finished before the stop"
+            );
+        }
+        LftpEngine::new(f.config(&s))
+            .start(&job)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        f.assert_matches("big.bin");
+        assert!(!f.downloads().join("big.bin.lftp-pget-status").exists());
+    }
+}
+
+/// The same at many moments, from before lftp has even connected to well
+/// into the download, with and without temporary names.
+#[tokio::test]
+async fn stopped_at_any_moment_resumes_byte_exact() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(30);
+    let slow = LftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port));
+    let fast = LftpEngine::new(f.config(&s));
+    let want = &f.sums.iter().find(|(p, _)| p == "big.bin").unwrap().1;
+    let moments: Vec<u64> = (0..16).map(|i| 100 + 200 * i).collect();
+    for group in moments.chunks(4) {
+        let mut running = tokio::task::JoinSet::new();
+        for &ms in group {
+            let (slow, fast) = (slow.clone(), fast.clone());
+            let mut job = f.job("big.bin", false);
+            job.local_dir = f.downloads().join(ms.to_string());
+            job.use_temp_file = ms % 400 == 100;
+            std::fs::create_dir(&job.local_dir).unwrap();
+            running.spawn(async move {
+                let mut stops = 0;
+                for after in [ms, 800] {
+                    if !run_and_stop(&slow, &job, Duration::from_millis(after)).await {
+                        break;
+                    }
+                    stops += 1;
+                }
+                assert!(stops > 0, "finished before the stop at {ms} ms");
+                fast.start(&job).await.unwrap().wait().await.unwrap();
+                (ms, job.local_dir)
+            });
+        }
+        while let Some(done) = running.join_next().await {
+            let (ms, dir) = done.unwrap();
+            assert_eq!(sha256(&dir.join("big.bin")), *want, "stopped at {ms} ms");
+            let left = std::fs::read_dir(&dir).unwrap().count();
+            assert_eq!(left, 1, "files left behind after a stop at {ms} ms");
+        }
+    }
+}
+
+/// `mirror -c` continues a file that is already there with `pget -c`, so a
+/// folder download has the same gap when the file has no status yet: one
+/// lftp had only just created, or one a single connection had begun.
+#[tokio::test]
+async fn folder_stopped_early_resumes_without_gaps() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let q = seedsync_remote::ssh::shell_quote(&f.remote_root);
+    let mut c = SshClient::new(s.target());
+    // Older than the local copy, or mirror starts the file over.
+    sh(
+        &mut c,
+        &format!(
+            "cd {q} && mkdir Pack && cp big.bin Pack/a.bin && cp big.bin Pack/b.bin && \
+             touch -d '2020-01-01' Pack/a.bin Pack/b.bin"
+        ),
+    )
+    .await;
+    // The start of the file, the way one connection leaves it.
+    let head = c
+        .exec(&format!("head -c 200000 {q}/big.bin"), T)
+        .await
+        .unwrap()
+        .stdout;
+    c.close().await;
+    let pack = f.downloads().join("Pack");
+    std::fs::create_dir(&pack).unwrap();
+    std::fs::write(pack.join("a.bin"), b"").unwrap();
+    std::fs::write(pack.join("b.bin"), head).unwrap();
+
+    let mut job = f.job("Pack", true);
+    let size = BIG_MB * 1024 * 1024;
+    job.files = vec![("a.bin".into(), size), ("b.bin".into(), size)];
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(30);
+    let slow = LftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port));
+    assert!(run_and_stop(&slow, &job, Duration::from_millis(2500)).await);
+    assert!(
+        std::fs::metadata(pack.join("a.bin")).unwrap().len() > 0,
+        "stopped too early to test resume"
+    );
+    LftpEngine::new(f.config(&s))
+        .start(&job)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let want = &f.sums.iter().find(|(p, _)| p == "big.bin").unwrap().1;
+    for name in ["a.bin", "b.bin"] {
+        assert_eq!(sha256(&pack.join(name)), *want, "{name}");
+    }
+    assert_eq!(std::fs::read_dir(&pack).unwrap().count(), 2, "files left");
+}
+
+/// A finished file of the user's under a seedbox name, with holes like a
+/// disk image, keeps every byte: holes are no proof that lftp left them.
+#[tokio::test]
+async fn a_users_own_file_with_holes_is_left_alone() {
+    use std::os::unix::fs::FileExt;
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let own = f.downloads().join("big.bin");
+    let file = std::fs::File::create(&own).unwrap();
+    file.write_all_at(&[7; 300_000], 0).unwrap();
+    file.write_all_at(&[9; 500_000], 8 * 1024 * 1024).unwrap();
+    file.set_len(BIG_MB * 1024 * 1024).unwrap();
+    drop(file);
+    let before = sha256(&own);
+    let mut job = f.job("big.bin", false);
+    job.expected_size = Some(BIG_MB * 1024 * 1024);
+    job.files = vec![(PathBuf::new(), BIG_MB * 1024 * 1024)];
+    LftpEngine::new(f.config(&s))
+        .start(&job)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(sha256(&own), before, "the user's file was changed");
+    assert!(!f.downloads().join("big.bin.lftp-pget-status").exists());
+}
+
+/// Over one connection lftp neither reads nor removes a status file, so a
+/// resumed download must not leave one: SeedSync would take the finished
+/// file for a partial one.
+#[tokio::test]
+async fn one_connection_resumes_without_leaving_a_status_file() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(5);
+    let slow = LftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port));
+    let mut job = f.job("big.bin", false);
+    job.connections_per_file = 1;
+    assert!(run_and_stop(&slow, &job, Duration::from_millis(1500)).await);
+    let have = std::fs::metadata(f.downloads().join("big.bin"))
+        .unwrap()
+        .len();
+    assert!(have > 0, "stopped too early to test resume");
+    LftpEngine::new(f.config(&s))
+        .start(&job)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    f.assert_matches("big.bin");
+    assert_eq!(
+        progress::local_bytes(&f.downloads(), "big.bin", false),
+        BIG_MB * 1024 * 1024
+    );
 }

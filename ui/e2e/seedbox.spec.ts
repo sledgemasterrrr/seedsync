@@ -50,10 +50,11 @@ test("test connection, then both engines use the speed settings", async ({ page,
   await arrived(server, "one.bin", one);
   await arrived(server, "dir/two.bin", one);
   // Detailed logs took effect without a restart and show lftp's commands.
-  await expect.poll(() => server.output).toContain("pget -c -n 16 ");
+  // A new download starts without -c, so lftp saves its status right away.
+  await expect.poll(() => server.output).toContain("pget -n 16 ");
   await page.getByRole("link", { name: "Logs" }).click();
   await page.getByLabel("Lowest level to show").selectOption("DEBUG");
-  await expect(page.locator(".line", { hasText: "pget -c -n 16 " })).toBeVisible();
+  await expect(page.locator(".line", { hasText: "pget -n 16 " })).toBeVisible();
   await page.getByRole("link", { name: "Settings" }).click();
   expect(server.output).toContain("--parallel=5 --use-pget-n=12 ");
   expect(server.output).toContain("set net:connection-limit 0;");
