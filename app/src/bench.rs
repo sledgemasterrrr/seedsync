@@ -217,7 +217,6 @@ pub fn main(args: &[String]) -> Result<(), String> {
         };
         Ok((settings, pinned))
     });
-    crate::owner::match_config_owner(&config_dir);
     let (settings, pinned) = loaded.map_err(|e| e.to_string())?;
     let missing = settings.missing_required();
     if !missing.is_empty() {
@@ -335,6 +334,9 @@ async fn run(
         pinned.public_key = RemoteLister::host_public_key(&mut lister);
     }
     let items = find_items(&opts.names, &scan.files, &settings.lftp.remote_path)?;
+    if !scan.complete && items.iter().any(|i| i.is_dir) {
+        return Err("the seedbox could not list everything in its folder (some of it can't be read), so a folder can't be checked. Use single files".into());
+    }
     refuse_links(&mut lister, &items, &settings.lftp.remote_path).await?;
     RemoteLister::disconnect(&mut lister).await;
 
@@ -410,11 +412,9 @@ async fn run(
     std::fs::create_dir_all(&opts.dir).map_err(no_folder)?;
     // Always a new folder with a random name, so what is deleted at the end
     // is only ever what this test made.
-    let root = tempfile::Builder::new()
-        .prefix("seedsync-benchmark-")
-        .tempdir_in(&opts.dir)
-        .map_err(no_folder)?;
-    bench.root = root.path().to_owned();
+    let real_dir = opts.dir.canonicalize().map_err(no_folder)?;
+    let folder = TestFolder::new(&real_dir).map_err(no_folder)?;
+    bench.root = folder.path.clone();
     tokio::spawn(async move {
         interrupted().await;
         println!("Stopping and cleaning up...");
@@ -422,8 +422,8 @@ async fn run(
         // Kept, so waiting for a stop goes on working.
         std::future::pending::<()>().await;
     });
-    let result = timed_runs(&bench, &combos, opts.runs).await;
-    let cleaned = root.close().map_err(|e| {
+    let result = timed_runs(&bench, &folder, &combos, opts.runs).await;
+    let cleaned = folder.delete().await.map_err(|e| {
         format!(
             "could not delete the test folder {}: {e}. Please delete it yourself",
             bench.root.display()
@@ -438,6 +438,54 @@ async fn run(
         (Err(a), Err(b)) => Err(format!("{a}\nerror: {b}")),
         (Err(e), _) | (_, Err(e)) => Err(e),
         (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+/// The new folder that holds the copies.
+///
+/// It is emptied through the open folder itself, not through its path. If
+/// something else is put at that path while the test runs, nothing in there
+/// is deleted.
+struct TestFolder {
+    path: PathBuf,
+    open: std::fs::File,
+}
+
+impl TestFolder {
+    fn new(parent: &Path) -> std::io::Result<Self> {
+        let path = tempfile::Builder::new()
+            .prefix("seedsync-benchmark-")
+            .tempdir_in(parent)?
+            .keep();
+        let open = std::fs::File::open(&path)?;
+        Ok(Self { path, open })
+    }
+
+    /// Deletes everything in the folder.
+    fn empty(&self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let inside = PathBuf::from(format!("/proc/self/fd/{}", self.open.as_raw_fd()));
+        for entry in std::fs::read_dir(inside)? {
+            // Only folders are ever made here, one for each run.
+            std::fs::remove_dir_all(entry?.path())?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the folder and everything in it. A write that was under way
+    /// when a download was cut off can still land, so it is tried again for
+    /// a moment.
+    async fn delete(&self) -> std::io::Result<()> {
+        let mut tries = 0;
+        loop {
+            // The last step only works on an empty folder.
+            let result = self.empty().and_then(|()| std::fs::remove_dir(&self.path));
+            tries += 1;
+            if result.is_ok() || tries == 20 {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 }
 
@@ -497,6 +545,13 @@ async fn refuse_links(
             )
             .await
             .map_err(|e| format!("could not look inside {}: {e}", item.name))?;
+        if !out.success() {
+            return Err(format!(
+                "could not look for links in {}: {}",
+                item.name,
+                out.stderr_text()
+            ));
+        }
         if !out.stdout.is_empty() {
             return Err(format!(
                 "{} has links in it, which the two engines treat differently. Pick another folder or single files",
@@ -593,7 +648,12 @@ impl Bench {
     }
 }
 
-async fn timed_runs(bench: &Bench, combos: &[Combo], runs: u32) -> Result<Results, String> {
+async fn timed_runs(
+    bench: &Bench,
+    folder: &TestFolder,
+    combos: &[Combo],
+    runs: u32,
+) -> Result<Results, String> {
     let total: u64 = bench.items.iter().map(|i| i.size).sum();
     if let Ok(free) = seedsync_transfer::progress::free_bytes(&bench.root)
         && free < total.saturating_add(SPARE_BYTES)
@@ -651,7 +711,8 @@ async fn timed_runs(bench: &Bench, combos: &[Combo], runs: u32) -> Result<Result
                 Err(e) => return Err(format!("{} failed: {e}", combo.which.label())),
             }
             // Copies that pile up would fill the disk, so this ends the test.
-            std::fs::remove_dir_all(&dir)
+            folder
+                .empty()
                 .map_err(|e| format!("could not delete {}: {e}", dir.display()))?;
         }
     }
@@ -752,7 +813,8 @@ async fn check_copies(
 ) -> Result<(), String> {
     for item in &bench.items {
         let copy = dir.join(&item.name);
-        let sums = tokio::task::spawn_blocking(move || tree_sums(&copy))
+        let stop = bench.stop.clone();
+        let sums = tokio::task::spawn_blocking(move || tree_sums(&copy, &stop))
             .await
             .map_err(|e| e.to_string())??;
         if let Some(what) = difference(item, &sums) {
@@ -1000,7 +1062,8 @@ fn mb_per_s(bytes: u64, took: Duration) -> f64 {
 /// Size and SHA-256 of every file under `path`, or of `path` itself (then
 /// the name is empty), by relative name. Links are left out, as the seedbox
 /// scan leaves them out: lftp copies them and the native engine doesn't.
-fn tree_sums(path: &Path) -> Result<Sums, String> {
+/// Gives up when `stop` turns true.
+fn tree_sums(path: &Path, stop: &watch::Receiver<bool>) -> Result<Sums, String> {
     let mut out = Sums::new();
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
@@ -1018,19 +1081,23 @@ fn tree_sums(path: &Path) -> Result<Sums, String> {
         } else if meta.is_file() {
             out.insert(
                 rel.to_string_lossy().into_owned(),
-                file_sum(&full).map_err(err)?,
+                file_sum(&full, stop).map_err(err)?.ok_or(STOPPED)?,
             );
         }
     }
     Ok(out)
 }
 
-fn file_sum(path: &Path) -> std::io::Result<(u64, String)> {
+/// `None` when stopped half way.
+fn file_sum(path: &Path, stop: &watch::Receiver<bool>) -> std::io::Result<Option<(u64, String)>> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut size = 0;
     loop {
+        if *stop.borrow() {
+            return Ok(None);
+        }
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
@@ -1043,7 +1110,7 @@ fn file_sum(path: &Path) -> std::io::Result<(u64, String)> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    Ok((size, hex))
+    Ok(Some((size, hex)))
 }
 
 #[cfg(test)]
@@ -1211,7 +1278,32 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_swapped_in_at_the_same_path_is_not_touched() {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = TestFolder::new(parent.path()).unwrap();
+        std::fs::create_dir_all(folder.path.join("run-1/Show")).unwrap();
+        let moved = parent.path().join("moved");
+        std::fs::rename(&folder.path, &moved).unwrap();
+        std::fs::create_dir(&folder.path).unwrap();
+        std::fs::write(folder.path.join("theirs"), b"keep").unwrap();
+
+        folder.empty().unwrap();
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
+        assert!(std::fs::remove_dir(&folder.path).is_err());
+        assert_eq!(std::fs::read(folder.path.join("theirs")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn hashing_stops_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"x").unwrap();
+        let stop = watch::channel(true).1;
+        assert_eq!(tree_sums(dir.path(), &stop).unwrap_err(), STOPPED);
+    }
+
+    #[test]
     fn tree_sums_spot_a_difference() {
+        let go = watch::channel(false).1;
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
         for d in [a.path(), b.path()] {
@@ -1220,19 +1312,19 @@ mod tests {
             std::fs::write(d.join("x/two"), b"also same").unwrap();
         }
         assert_eq!(
-            tree_sums(&a.path().join("x")).unwrap(),
-            tree_sums(&b.path().join("x")).unwrap()
+            tree_sums(&a.path().join("x"), &go).unwrap(),
+            tree_sums(&b.path().join("x"), &go).unwrap()
         );
         std::fs::write(b.path().join("x/two"), b"also samE").unwrap();
         assert_ne!(
-            tree_sums(&a.path().join("x")).unwrap(),
-            tree_sums(&b.path().join("x")).unwrap()
+            tree_sums(&a.path().join("x"), &go).unwrap(),
+            tree_sums(&b.path().join("x"), &go).unwrap()
         );
         std::fs::write(b.path().join("x/two"), b"also same").unwrap();
         std::fs::write(b.path().join("x/extra"), b"").unwrap();
         assert_ne!(
-            tree_sums(&a.path().join("x")).unwrap(),
-            tree_sums(&b.path().join("x")).unwrap()
+            tree_sums(&a.path().join("x"), &go).unwrap(),
+            tree_sums(&b.path().join("x"), &go).unwrap()
         );
     }
 }
