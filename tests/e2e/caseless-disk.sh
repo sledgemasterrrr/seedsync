@@ -39,13 +39,25 @@ start_smb() {
     case sensitive = no
     preserve case = yes
 EOF
-    as_root smbd -D -s "$dir/smb.conf"
+    # Ubuntu may confine smbd to its usual folders; this share isn't one.
+    local free=()
+    if [ -d /sys/kernel/security/apparmor ] && command -v aa-exec >/dev/null; then
+        free=(aa-exec -p unconfined --)
+    fi
+    as_root ${free[@]+"${free[@]}"} smbd -D -s "$dir/smb.conf"
     for _ in $(seq 50); do
         (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break
         sleep 0.1
     done
     as_root mount -t cifs //127.0.0.1/share "$dir/mount" \
-        -o "guest,port=$port,vers=3.0,uid=$(id -u),gid=$(id -g)"
+        -o "guest,port=$port,vers=3.0,uid=$(id -u),gid=$(id -g),noperm"
+    if ! mkdir "$dir/mount/probe" || ! rmdir "$dir/mount/probe"; then
+        echo "the SMB share can't be written to:" >&2
+        ls -lan "$dir" "$dir/mount" >&2
+        as_root tail -n 20 "$dir/state/log" >&2 || true
+        as_root dmesg | grep -iE "cifs|smbd|apparmor" | tail -n 20 >&2 || true
+        return 1
+    fi
     echo "$dir/mount"
 }
 
