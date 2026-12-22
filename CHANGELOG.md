@@ -109,11 +109,17 @@ Fixes from a security and reliability review of 1.0.0.
   claims its target first, in a hidden `.seedsync-jobs` folder. If
   something else is already there, the new copy is downloaded into a
   hidden `.seedsync-fetch` folder. It replaces the old one only once it
-  has been checked; one that couldn't be checked never replaces it. The
-  old files are kept until every new one is in place, and put back if
-  moving fails part way. A claim remembers which file it is, so a file you
-  put there yourself later is never taken for SeedSync's, and claims
-  whose download is gone are forgotten.
+  has been checked, and only the files that were checked are moved; one
+  that couldn't be checked never replaces it (and doesn't count as
+  downloaded). Before the first move, a list of every move is saved to
+  disk. If moving stops part way (an error, a crash, a power cut), nothing
+  is put back or overwritten: every file is kept, the message says where,
+  and the next try finishes from the list. The old files are let go only
+  once every new one is in place and saved to disk, and only if nobody
+  changed them meanwhile. A claim remembers which file it is (also on
+  Unraid shares, where file numbers change), so a file you put there
+  yourself later is never taken for SeedSync's, and claims whose download
+  is gone are forgotten.
 - **Finished downloads are saved to disk before they count.** Downloaded
   files are flushed to disk before the check. The built-in SFTP
   downloader also flushes its data before each progress save, so a power
@@ -127,8 +133,12 @@ Fixes from a security and reliability review of 1.0.0.
 - **Downloaded means the exact size.** A local copy bigger than the seedbox
   copy is no longer shown as Downloaded.
 - **Deleting on the seedbox needs a checked copy here.** Without one, the
-  UI asks you to confirm with "Delete it anyway". With one, both copies are
-  compared again first, and nothing is deleted if they no longer match.
+  UI asks you to confirm with "Delete it anyway". With one, the seedbox
+  folder is listed again, every file of that listing is compared with the
+  copy here, and it is listed once more. Only those checked files are
+  deleted (and folders left empty): nothing is deleted if anything
+  doesn't match or changed meanwhile, and a file that arrives just then
+  stays.
 - **Seedbox permission errors are retried** instead of being dropped.
 - **SSH key login works with lftp** using the same key files as the scan,
   including when the container runs as root (`PUID=0`).
