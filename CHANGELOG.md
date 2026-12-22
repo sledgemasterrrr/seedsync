@@ -44,13 +44,16 @@ Fixes from a security and reliability review of 1.0.0.
   longer covered by messages on phones, and pressing Enter without a change
   no longer says "Settings saved".
 - **Test connection** only checks the seedbox boxes, names what is missing
-  the way the page does, and waits long enough for slow seedboxes.
+  the way the page does, and waits as long as a real scan for the seedbox to
+  answer (20 seconds) and up to a minute more for a big folder.
 - **Detailed logs** switch on and off without a restart.
 - **Switching "Download to a temporary name first" during a download** no
-  longer loses its progress display or restarts it as stalled.
+  longer loses its progress display, and a retry goes on with the partial
+  file instead of starting over and leaving it behind.
 - **Saving settings retries waiting downloads right away**, and a new
   download folder clears warnings about the old one.
-- **Logs keep updating after SeedSync restarts** and after 1500 lines, and
+- **Logs keep updating after SeedSync restarts**, after 1500 lines and when the
+  window changes size, and
   Copy works when SeedSync is opened over plain http.
 - **Any auto-queue pattern can be removed**, also `.` and `..`.
 - The Files page no longer calls the folders empty when the seedbox can't be

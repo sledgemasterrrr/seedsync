@@ -1029,7 +1029,14 @@ async fn results_from_before_a_settings_change_are_ignored() {
     }
     std::fs::write(env.local.join("old.rar"), vec![0u8; 10]).unwrap();
     let h = env.start();
-    wait_for(&h, "listed", |s| state(s, "old.bin").is_some()).await;
+    // Both scans: old.rar is extracted from the local copy.
+    wait_for(&h, "listed", |s| {
+        state(s, "old.bin").is_some()
+            && s.files
+                .iter()
+                .any(|f| f.name == "old.rar" && f.local_size.is_some())
+    })
+    .await;
     h.command("old.bin", Command::Queue).await.unwrap();
     h.command("old.rar", Command::Extract).await.unwrap();
     wait_for(&h, "running", |s| {

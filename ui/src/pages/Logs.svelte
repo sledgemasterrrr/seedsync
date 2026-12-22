@@ -8,6 +8,8 @@
   let search = $state("");
   let follow = $state(true);
   let box: HTMLDivElement | undefined = $state();
+  let width = $state(0);
+  let height = $state(0);
 
   const shown = $derived.by(() => {
     const max = LEVELS.indexOf(level);
@@ -23,11 +25,14 @@
   $effect(() => {
     // The newest line, not the count: that stops changing at the maximum.
     void shown[shown.length - 1]?.id;
+    // Turning a phone or resizing the window wraps the lines differently.
+    void [width, height];
     if (follow && box) void tick().then(() => box && (box.scrollTop = box.scrollHeight));
   });
 
   function onScroll() {
-    if (!box) return;
+    // Moved by a new size, not by the user: the effect above scrolls it back.
+    if (!box || box.clientWidth !== width || box.clientHeight !== height) return;
     follow = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   }
 
@@ -72,7 +77,7 @@
     </label>
     <button class="small" onclick={copy}>Copy</button>
   </div>
-  <div class="log" bind:this={box} onscroll={onScroll} role="log" aria-live="off">
+  <div class="log" bind:this={box} bind:clientWidth={width} bind:clientHeight={height} onscroll={onScroll} role="log" aria-live="off">
     {#each shown as l (l.id)}
       <div class="line {l.level.toLowerCase()}">
         <span class="t">{clock(l.at_ms)}</span>

@@ -129,11 +129,12 @@ export function seedbox(files: Record<string, Buffer | string>): string {
   }
   const script = [
     "set sftp:auto-confirm yes",
+    "set net:max-retries 3; set net:timeout 10", // the default is to try forever
     `set sftp:connect-program "ssh -a -x -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no"`,
     `open --env-password -u ${ssh.user} -p ${ssh.port} sftp://${ssh.host}`,
     `mirror -R ${local} ${name}`,
   ].join("; ");
-  execFileSync("lftp", ["-c", script], { env: { ...process.env, LFTP_PASSWORD: ssh.password } });
+  execFileSync("lftp", ["-c", script], { env: { ...process.env, LFTP_PASSWORD: ssh.password }, timeout: 40_000 });
   rmSync(local, { recursive: true });
   return name;
 }

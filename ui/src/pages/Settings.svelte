@@ -50,7 +50,9 @@
 
   function edit(f: Field, value: string) {
     const k = id(f);
-    if (value === saved[k]) delete settingsDraft.values[k];
+    // While a save is running, `saved` is about to change: going back to the
+    // old value is an edit too. load() drops it if it turns out not to be.
+    if (value === saved[k] && !saving) delete settingsDraft.values[k];
     else settingsDraft.values[k] = value;
     delete errors[k];
     // An earlier test says nothing about the new values.
@@ -124,6 +126,7 @@
       toast("ok", r.restart_needed ? "Settings saved. Restart SeedSync to use the new port." : "Settings saved");
       await load();
     } catch (err) {
+      for (const [k, d] of Object.entries(settingsDraft.values)) if (d === saved[k]) delete settingsDraft.values[k];
       await showErrors(err);
     }
     saving = false;

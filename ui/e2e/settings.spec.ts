@@ -177,6 +177,32 @@ test("unsaved edits survive a look at another page; Discard and Enter behave", a
   await expect(toast(page, "Settings saved")).toBeVisible();
 });
 
+test("an edit made while a save is running is kept", async ({ page, server }) => {
+  await server.start();
+  await logIn(page, server);
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  await page.route("**/api/settings", async (route) => {
+    if (route.request().method() === "PUT") await held;
+    await route.continue();
+  });
+  const connections = box(page, "Connections per single file");
+  await connections.fill("9");
+  await box(page, "User name").fill("me");
+  await saveButton(page).click();
+  await connections.fill("4"); // back to what was saved before
+  await box(page, "Connection limit").fill("20");
+  release();
+  await expect(toast(page, "Settings saved")).toBeVisible();
+  await expect(connections).toHaveValue("4");
+  await expect(page.getByText("2 unsaved changes")).toBeVisible();
+  await save(page);
+  await page.reload();
+  await expect(connections).toHaveValue("4");
+  await expect(box(page, "User name")).toHaveValue("me");
+  await expect(box(page, "Connection limit")).toHaveValue("20");
+});
+
 test("a password typed before switching to an SSH key is left out", async ({ page, server }) => {
   await server.start();
   await logIn(page, server);

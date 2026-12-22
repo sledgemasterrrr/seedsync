@@ -8,6 +8,7 @@
 //! which one happened and how to fix it.
 
 use crate::backend::{BackendFactory, Listing, PinnedHostKey, RemoteLister, Unpacker};
+use crate::naming;
 use crate::problem::{FixAction, Problem, ProblemId};
 use crate::snapshot::{
     Activity, ExtractView, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot,
@@ -270,6 +271,7 @@ enum Event<R> {
     Started {
         name: String,
         stop: StopHandle,
+        temp_file: bool,
     },
     Ended {
         name: String,
@@ -314,7 +316,7 @@ struct QueueItem {
 struct Running {
     /// The settings generation it started under.
     config: u64,
-    /// It writes to a temporary name (the setting when it started).
+    /// It writes to a temporary name.
     temp_file: bool,
     stop: Option<StopHandle>,
     stop_reason: Option<StopReason>,
@@ -656,10 +658,20 @@ impl<F: BackendFactory> Supervisor<F> {
         // A download keeps the naming it started with when the setting is
         // changed, so go on recognising its temporary file.
         let temp = self.settings.lftp.use_temp_file || self.running.values().any(|r| r.temp_file);
+        let waiting: Vec<String> = if temp {
+            Vec::new()
+        } else {
+            self.queue.iter().map(|q| q.name.clone()).collect()
+        };
         let tx = self.events_tx.clone();
         let config = self.config_generation;
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
+                // The same for one that waits to go on.
+                let temp = temp
+                    || waiting
+                        .iter()
+                        .any(|n| naming::unfinished(&path, n, false) == Some(true));
                 LocalScanner::new(path, temp)
                     .scan()
                     .map(|s| s.files)
@@ -790,8 +802,13 @@ impl<F: BackendFactory> Supervisor<F> {
                     r.last_bytes = Some(bytes);
                 }
             }
-            Event::Started { name, stop } => {
+            Event::Started {
+                name,
+                stop,
+                temp_file,
+            } => {
                 if let Some(r) = self.running.get_mut(&name) {
+                    r.temp_file = temp_file;
                     if r.stop_reason.is_some() {
                         stop.stop();
                     }
@@ -1459,12 +1476,23 @@ impl<F: BackendFactory> Supervisor<F> {
         let tx = self.events_tx.clone();
         let config = self.config_generation;
         tokio::spawn(async move {
+            // Go on with the names an earlier attempt used, whatever the
+            // setting says by now.
+            let (root, item) = (job.local_dir.clone(), name.clone());
+            let earlier =
+                tokio::task::spawn_blocking(move || naming::unfinished(&root, &item, is_dir))
+                    .await
+                    .unwrap_or_default();
+            if let Some(temp) = earlier {
+                job.use_temp_file = temp;
+            }
             let result = match engine.start(&job).await {
                 Ok(t) => {
                     let _ = tx
                         .send(Event::Started {
                             name: name.clone(),
                             stop: t.stop_handle(),
+                            temp_file: job.use_temp_file,
                         })
                         .await;
                     t.wait().await
@@ -1967,7 +1995,7 @@ impl<F: BackendFactory> Supervisor<F> {
         let deadline = Instant::now() + Duration::from_secs(10);
         while (!self.running.is_empty() || self.extracting.is_some()) && Instant::now() < deadline {
             match tokio::time::timeout_at(deadline, self.events_rx.recv()).await {
-                Ok(Some(Event::Started { name, stop })) => {
+                Ok(Some(Event::Started { name, stop, .. })) => {
                     stop.stop();
                     if let Some(r) = self.running.get_mut(&name) {
                         r.stop = Some(stop);

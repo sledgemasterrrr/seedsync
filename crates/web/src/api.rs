@@ -502,8 +502,10 @@ async fn test_connection(
             Json(json!({ "ok": false, "step": "settings", "message": message })).into_response(),
         );
     }
+    // The same patience as a real scan (20 s to connect and log in), so the
+    // test and the sync agree on whether a slow seedbox works. With the 60 s
+    // for the listing this stays under the web page's own limit.
     let mut target = seedsync_remote::SshTarget::from_settings(&settings);
-    target.connect_timeout = Duration::from_secs(15);
     // Same server as the saved settings: check it against the pinned key,
     // exactly like the scanner does. A new address has no pin yet.
     if same_server(&current_server, &settings) {

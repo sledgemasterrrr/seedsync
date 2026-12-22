@@ -1,3 +1,4 @@
+import { get } from "node:http";
 import { box, expect, logIn, PASSWORD, saveButton, test, toast } from "./server";
 
 test("first run: made-up password, set-up hints and picking a password", async ({ page, server }) => {
@@ -68,6 +69,34 @@ test("the log keeps going after SeedSync restarts, and debug lines switch on liv
   await page.getByLabel("Password").fill(PASSWORD);
   await page.getByRole("button", { name: "Log in" }).click();
   await expect(page.locator(".line", { hasText: "starting SeedSync" })).toHaveCount(2);
+});
+
+test("Follow keeps up after more lines than the page shows", async ({ page, server }) => {
+  await server.start();
+  await logIn(page, server, "#/logs");
+  // Every request for an unknown host name logs a warning.
+  const ask = () =>
+    new Promise<void>((done, fail) =>
+      get({ port: server.port, path: "/", headers: { Host: "nobody.example.net" } }, (r) => {
+        r.resume();
+        r.on("end", done);
+      }).on("error", fail),
+    );
+  for (let i = 0; i < 80; i++) await Promise.all(Array.from({ length: 20 }, ask));
+  await expect(page.locator(".line")).toHaveCount(1500);
+  const fromEnd = () => page.locator(".log").evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight);
+  await expect.poll(fromEnd).toBeLessThan(5);
+  // Lines wrap differently now, which moves the end.
+  await page.setViewportSize({ width: 700, height: 600 });
+  await expect.poll(fromEnd).toBeLessThan(5);
+  // Scrolling up pauses it. Switched on again, the next line brings back the end
+  // although the number of lines stays the same.
+  await page.locator(".log").evaluate((e) => e.scrollTo(0, 0));
+  await expect(box(page, "Follow new lines")).not.toBeChecked();
+  await page.locator("label.switch", { hasText: "Follow new lines" }).click();
+  await ask();
+  await expect.poll(fromEnd).toBeLessThan(5);
+  await expect(page.locator(".line").last()).toBeInViewport();
 });
 
 test("Copy works on a plain http address", async ({ page, server }) => {
