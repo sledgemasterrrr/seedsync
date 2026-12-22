@@ -222,4 +222,28 @@ docker exec -u seedsync seedsync seedsync benchmark "Some.Big.File.mkv" --runs 3
 
 It downloads that item with both, checks the copies are identical, deletes
 them, and prints the speeds. Your download folder and history are not
-touched. `--dir` needs room for two copies.
+touched. `--dir` needs room for one copy.
+
+To find the best settings for several downloads at once, give several names.
+Four files of about 250 MB each make a good short test of about 16 GB:
+
+```sh
+docker exec -it -u seedsync seedsync seedsync benchmark "One.mkv" "Two.mkv" "Three.mkv" "Four.mkv" --limit 64 --dir /downloads/.bench
+```
+
+It tries one and four at a time with 4 and 16 connections per file. Choose
+the values yourself with lists, such as `--parallel 1,2,4 --connections 4,8,16`.
+
+- `--parallel` is **Downloads at the same time** and `--connections` is
+  **Connections per single file** (and per file inside a folder).
+- `--limit` is **Connection limit**, shared by the downloads running at once.
+  Raise it in steps: many seedboxes refuse, or ban for a while, too many
+  connections.
+- The size of the whole test is printed before anything is downloaded. More
+  than 50 GB is refused unless you raise `--max-gb`.
+- The test only writes to a new folder of its own inside `--dir`, and deletes
+  only that.
+- Don't move or rename the test's folder while it runs. The test checks for that
+  4 times a second and stops, but a running download could still write to the
+  old path in between.
+- Pause other downloads while it runs. Ctrl+C stops it and deletes its files.

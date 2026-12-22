@@ -121,7 +121,7 @@ pub struct TransferJob {
     pub connections_per_file: u32,
     /// Files at the same time inside a folder.
     pub parallel_files: u32,
-    /// Cap on connections for this process. 0 means no cap.
+    /// Cap on this download's connections. 0 means no cap.
     pub connection_limit: u32,
     /// Download to `name.lftp` and rename when done.
     pub use_temp_file: bool,
@@ -159,6 +159,33 @@ impl TransferJob {
                 _ => Vec::new(),
             },
         }
+    }
+
+    /// Files at the same time and connections per file that fit under
+    /// [`TransferJob::connection_limit`], for engines that open
+    /// files x connections with no cap of their own.
+    ///
+    /// Picks the split that uses the most of the limit. Between equal ones
+    /// it keeps more connections per file, so a folder holding one big file
+    /// stays fast.
+    pub fn connection_split(&self) -> (u32, u32) {
+        let files = if self.is_dir {
+            self.parallel_files.max(1)
+        } else {
+            1
+        };
+        let per_file = self.connections_per_file.max(1);
+        let limit = self.connection_limit;
+        if limit == 0 || files.saturating_mul(per_file) <= limit {
+            return (files, per_file);
+        }
+        (1..=files.min(limit))
+            .map(|f| (f, per_file.min(limit / f)))
+            // On a tie max_by_key keeps the last one; reversed, that is the
+            // one with the fewest files.
+            .rev()
+            .max_by_key(|(f, n)| f * n)
+            .unwrap_or((1, 1))
     }
 
     fn remote_path(&self) -> String {
@@ -602,7 +629,7 @@ fn has_line_break(s: &str) -> bool {
 /// Makes partial files safe for lftp to resume (see [`partial`]).
 async fn prepare_resume(job: &TransferJob) -> Result<partial::Start, TransferError> {
     let (target, is_dir, temp) = (job.local_path(), job.is_dir, job.use_temp_file);
-    let (files, connections) = (job.files.clone(), job.connections_per_file);
+    let (files, connections) = (job.files.clone(), job.connection_split().1);
     let shown = target.display().to_string();
     let failed = |kind, e: String| {
         TransferError::new(
@@ -728,12 +755,11 @@ fn connect_program(config: &LftpConfig) -> String {
 
 /// The whole lftp script for one job.
 fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -> String {
-    let mut files = if job.is_dir {
-        job.parallel_files.max(1)
-    } else {
-        1
-    };
-    let mut n = job.connections_per_file.max(1);
+    // lftp 4.9's own net:connection-limit does nothing: the counter it checks
+    // (NetAccess::SiteData::current_connection_limit) starts at 0, which it
+    // reads as "no limit", and setting a limit never raises it. So the limit
+    // is kept by asking for no more connections than it allows.
+    let (mut files, mut n) = job.connection_split();
     if start == partial::Start::ContinueParts {
         (files, n) = at_least_two_connections(files, n, job.connection_limit);
     }
@@ -963,6 +989,46 @@ mod tests {
         );
         assert!(s.contains(r#"open -u "seed," -p 2222"#));
         assert!(s.ends_with(r#"mirror -c --no-perms --parallel=3 --use-pget-n=4 "/home/seed/done/Show S01" "/downloads/Show S01""#));
+    }
+
+    #[test]
+    fn connections_fit_the_limit() {
+        let split = |files, per_file, limit, is_dir| {
+            let mut j = job("x", is_dir);
+            j.parallel_files = files;
+            j.connections_per_file = per_file;
+            j.connection_limit = limit;
+            j.connection_split()
+        };
+        // No limit, or enough room: as asked.
+        assert_eq!(split(4, 4, 0, true), (4, 4));
+        assert_eq!(split(4, 4, 16, true), (4, 4));
+        assert_eq!(split(4, 8, 0, false), (1, 8));
+        // Single files are capped too.
+        assert_eq!(split(4, 8, 3, false), (1, 3));
+        // The defaults: 16 in all, shared by 2 downloads.
+        assert_eq!(split(4, 4, 8, true), (2, 4));
+        assert_eq!(split(4, 4, 6, true), (2, 3));
+        assert_eq!(split(4, 16, 32, true), (2, 16));
+        assert_eq!(split(4, 4, 1, true), (1, 1));
+        for files in 1..=8 {
+            for per_file in 1..=16 {
+                for limit in 1..=40 {
+                    let (f, n) = split(files, per_file, limit, true);
+                    assert!(f >= 1 && n >= 1 && f <= files && n <= per_file);
+                    assert!(f * n <= limit, "{files}x{per_file} under {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dir_script_keeps_the_limit() {
+        let mut j = job("Show S01", true);
+        j.parallel_files = 4;
+        j.connection_limit = 8;
+        let s = build_script(&config(LftpAuth::Key(None)), &j, partial::Start::Continue);
+        assert!(s.contains("--parallel=2 --use-pget-n=4 "), "{s}");
     }
 
     #[test]

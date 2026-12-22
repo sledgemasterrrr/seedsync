@@ -169,7 +169,14 @@ docker exec -u seedsync seedsync seedsync benchmark "Some.Big.File.mkv" --runs 3
 ```
 
 Always benchmark a release build; a debug build is limited by encryption
-speed. `--dir` needs room for two copies.
+speed. `--dir` needs room for one copy of everything named. Several names with
+`--parallel` and `--connections` lists time every combination; see
+`seedsync benchmark --help` and [install.md](install.md).
+
+lftp 4.9 never applies its own `net:connection-limit`: the counter it checks
+starts at 0, meaning no limit, and setting the option doesn't raise it. The
+lftp engine therefore asks for no more files and connections than the limit
+allows (`TransferJob::connection_split`).
 
 ## Layout
 

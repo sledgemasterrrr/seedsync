@@ -4,8 +4,10 @@
 
 mod bench;
 mod health;
+mod own_folder;
 mod owner;
 mod password;
+mod probe;
 mod run;
 
 use seedsync_core::Settings;
@@ -17,7 +19,7 @@ const HELP: &str = "\
 Usage:
   seedsync [run] [--config-dir <DIR>]
   seedsync import-legacy --from <OLD_CONFIG_DIR> --config-dir <NEW_CONFIG_DIR>
-  seedsync benchmark <NAME> [--runs <N>] [--dir <DIR>] [--config-dir <DIR>]
+  seedsync benchmark <NAME>... [--runs <N>] [--connections <LIST>] [--parallel <LIST>] [--dir <DIR>]
   seedsync healthcheck [--config-dir <DIR>]
   seedsync set-password [--config-dir <DIR>]
   seedsync --version
@@ -31,9 +33,9 @@ Commands:
   import-legacy   Import settings.cfg, controller.persist and autoqueue.persist
                   from SeedSync v0.8.6 into the new database. The old files are
                   only read, never changed.
-  benchmark       Download one seedbox file or folder with lftp and with
-                  SeedSync's own downloader and compare their speed
-                  (seedsync benchmark --help for details).
+  benchmark       Download seedbox files or folders with lftp and with
+                  SeedSync's own downloader at several settings and compare
+                  their speed (seedsync benchmark --help for details).
   healthcheck     Exit 0 if the web UI of a running SeedSync answers (used by
                   the Docker image's health check).
   set-password    Set the web UI password (read from standard input). Takes
