@@ -90,8 +90,10 @@ Fixes from a security and reliability review of 1.0.0.
 - **The built-in SFTP downloader stays within the connection limit.** Its
   checks before and after each file could open extra connections.
 - **A disk error during a download is never missed.** The built-in
-  downloader stops, reports it and fetches the affected part again. Stopping
-  a download also waits for disk work still running.
+  downloader ends the download with a clear error, and the queue tries again
+  later from the last part known to be safe. Stopping a download also waits
+  for disk work still running, which is kept short: at most 256 MB per
+  download is waiting for a slow disk at any time.
 - **Seedbox permission errors are retried** instead of being dropped.
 - **SSH key login works with lftp** using the same key files as the scan,
   including when the container runs as root (`PUID=0`).

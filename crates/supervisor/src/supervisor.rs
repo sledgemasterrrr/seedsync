@@ -1071,6 +1071,8 @@ impl<F: BackendFactory> Supervisor<F> {
         warn!(%name, kind = ?e.kind, error = %e, "download failed");
         match e.kind {
             K::Temporary => self.retry_later(name, e.message),
+            // Shown at once and tried again with growing waits.
+            K::LocalDisk => self.retry_later(name, e.message),
             K::DiskFull => {
                 self.set_problem(Problem::disk_full(e.message));
                 self.next_disk_check = Some(Instant::now() + self.config.disk_recheck);

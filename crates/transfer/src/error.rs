@@ -22,6 +22,10 @@ pub enum TransferErrorKind {
     DiskFull,
     /// The local folder can't be written. Tell the user.
     LocalPermission,
+    /// The local disk reported an error while writing. Ends the download
+    /// with the error; the queue tries again later, from the last progress
+    /// known to be safe.
+    LocalDisk,
     /// The transfer was stopped on purpose.
     Stopped,
     /// lftp could not be started (not installed, wrong path).
@@ -43,6 +47,7 @@ impl TransferErrorKind {
             self,
             TransferErrorKind::Temporary
                 | TransferErrorKind::DiskFull
+                | TransferErrorKind::LocalDisk
                 | TransferErrorKind::RemotePermission
                 | TransferErrorKind::LocalExists
                 | TransferErrorKind::Mismatch
@@ -159,6 +164,7 @@ mod tests {
     fn retryable_kinds() {
         assert!(K::Temporary.is_retryable());
         assert!(K::DiskFull.is_retryable());
+        assert!(K::LocalDisk.is_retryable());
         for k in [
             K::Auth,
             K::HostKeyChanged,
