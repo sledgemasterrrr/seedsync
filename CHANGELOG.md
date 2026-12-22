@@ -45,6 +45,28 @@ Fixes from a security and reliability review of 1.0.0.
 - **Changing the seedbox or folders mid-download can't mix up history.**
   Downloads, scans and extractions started under the old settings are
   stopped and their late results ignored.
+- **lftp no longer finishes a resumed download with zeros inside it.** If
+  a download was stopped in its first seconds, before lftp had saved its
+  progress file, the next start resumed from the end of the file and
+  reported success with gaps of zeros. SeedSync now cuts such a file back
+  to the part that was really written, and lftp saves its progress every
+  second.
+- **Every finished download is checked against the seedbox.** Before a file
+  counts as Downloaded, its SHA-256 is compared with the seedbox copy's
+  (`sha256sum` or `shasum` on the seedbox). A mismatch deletes the copy and
+  downloads it again. A seedbox with neither tool gets a notice and the
+  check is skipped.
+- **Downloaded means the exact size.** A local copy bigger than the seedbox
+  copy is no longer shown as Downloaded.
+- **Deleting on the seedbox needs a finished copy here.** Without one, the
+  UI asks you to confirm with "Delete it anyway".
+- **Seedbox permission errors are retried** instead of being dropped.
+- **SSH key login works with lftp** using the same key files as the scan,
+  including when the container runs as root (`PUID=0`).
+- **The saved queue belongs to one seedbox account and folder.** Changing
+  either clears the old queue with a notice.
+- **An unreadable old SeedSync config stops the import** before anything is
+  written, so it is tried again on the next start.
 
 ## [1.0.0] - 2026-12-21
 
