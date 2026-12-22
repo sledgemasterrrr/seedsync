@@ -1673,6 +1673,14 @@ impl<F: BackendFactory> Supervisor<F> {
                 // symlink_metadata: a link is removed itself, never followed.
                 let meta = std::fs::symlink_metadata(&path)?;
                 if meta.is_dir() {
+                    // Hidden from the scan, so nobody would know.
+                    if let Some(kept) = seedsync_extract::kept_files_in(&path)? {
+                        return Err(std::io::Error::other(format!(
+                            "{} still has files kept from an interrupted extraction. Move them \
+                             out or delete that folder first",
+                            kept.display()
+                        )));
+                    }
                     std::fs::remove_dir_all(&path)
                 } else {
                     std::fs::remove_file(&path)
