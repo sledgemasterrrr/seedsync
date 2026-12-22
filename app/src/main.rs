@@ -4,6 +4,7 @@
 
 mod bench;
 mod health;
+mod own_folder;
 mod owner;
 mod password;
 mod probe;

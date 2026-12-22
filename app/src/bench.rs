@@ -5,6 +5,7 @@
 //! It uses the saved settings and the seedbox key SeedSync already pinned,
 //! so it works next to a running SeedSync (for example with `docker exec`).
 
+use crate::own_folder::OwnFolder;
 use crate::probe::{cpu_time, open_connections};
 use seedsync_core::{ScannedFile, Settings, TransferEngine};
 use seedsync_remote::ssh::shell_quote;
@@ -280,8 +281,6 @@ struct Bench {
     items: Vec<ScannedFile>,
     /// Total connections allowed.
     limit: u32,
-    /// Where the copies go: a new folder only this test uses.
-    root: PathBuf,
     /// Turns true when the test should stop.
     stop: watch::Receiver<bool>,
 }
@@ -375,13 +374,12 @@ async fn run(
 
     let total: u64 = items.iter().map(|i| i.size).sum();
     let (stop_tx, stop) = watch::channel(false);
-    let mut bench = Bench {
+    let bench = Bench {
         settings,
         factory,
         pinned,
         items,
         limit,
-        root: PathBuf::new(),
         stop,
     };
     let (combos, same) = combinations(&bench, &opts);
@@ -407,14 +405,19 @@ async fn run(
         ));
     }
 
-    let made_dir = !opts.dir.exists();
     let no_folder = |e| format!("could not create a folder in {}: {e}", opts.dir.display());
-    std::fs::create_dir_all(&opts.dir).map_err(no_folder)?;
+    let made_dir = make_dir(&opts.dir).map_err(no_folder)?;
     // Always a new folder with a random name, so what is deleted at the end
     // is only ever what this test made.
-    let real_dir = opts.dir.canonicalize().map_err(no_folder)?;
-    let folder = TestFolder::new(&real_dir).map_err(no_folder)?;
-    bench.root = folder.path.clone();
+    let folder = match OwnFolder::create_random(&opts.dir, "seedsync-benchmark-") {
+        Ok(folder) => folder,
+        Err(e) => {
+            if let Some(dir) = made_dir {
+                let _ = dir.delete_if_empty();
+            }
+            return Err(no_folder(e));
+        }
+    };
     tokio::spawn(async move {
         interrupted().await;
         println!("Stopping and cleaning up...");
@@ -423,15 +426,17 @@ async fn run(
         std::future::pending::<()>().await;
     });
     let result = timed_runs(&bench, &folder, &combos, opts.runs).await;
-    let cleaned = folder.delete().await.map_err(|e| {
+    // Every run has deleted its own folder. Anything else in here isn't
+    // from this test, or couldn't be deleted, and stays.
+    let cleaned = folder.delete_if_empty().map_err(|e| {
         format!(
-            "could not delete the test folder {}: {e}. Please delete it yourself",
-            bench.root.display()
+            "could not delete the test folder {}: {e}. Please look at what is in it",
+            folder.path().display()
         )
     });
-    if made_dir {
-        // Only removed when empty, so nothing else is ever deleted.
-        let _ = std::fs::remove_dir(&opts.dir);
+    if let Some(dir) = made_dir {
+        // Only when empty, so nothing else is ever deleted.
+        let _ = dir.delete_if_empty();
     }
     let result = result.and_then(|r| report(&r, &combos, total));
     match (result, cleaned) {
@@ -441,51 +446,24 @@ async fn run(
     }
 }
 
-/// The new folder that holds the copies.
-///
-/// It is emptied through the open folder itself, not through its path. If
-/// something else is put at that path while the test runs, nothing in there
-/// is deleted.
-struct TestFolder {
-    path: PathBuf,
-    open: std::fs::File,
-}
-
-impl TestFolder {
-    fn new(parent: &Path) -> std::io::Result<Self> {
-        let path = tempfile::Builder::new()
-            .prefix("seedsync-benchmark-")
-            .tempdir_in(parent)?
-            .keep();
-        let open = std::fs::File::open(&path)?;
-        Ok(Self { path, open })
-    }
-
-    /// Deletes everything in the folder.
-    fn empty(&self) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let inside = PathBuf::from(format!("/proc/self/fd/{}", self.open.as_raw_fd()));
-        for entry in std::fs::read_dir(inside)? {
-            // Only folders are ever made here, one for each run.
-            std::fs::remove_dir_all(entry?.path())?;
-        }
-        Ok(())
-    }
-
-    /// Deletes the folder and everything in it. A write that was under way
-    /// when a download was cut off can still land, so it is tried again for
-    /// a moment.
-    async fn delete(&self) -> std::io::Result<()> {
-        let mut tries = 0;
-        loop {
-            // The last step only works on an empty folder.
-            let result = self.empty().and_then(|()| std::fs::remove_dir(&self.path));
-            tries += 1;
-            if result.is_ok() || tries == 20 {
-                return result;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+/// Makes `dir` if it isn't there yet. Gives it back only if it was made
+/// here.
+fn make_dir(dir: &Path) -> std::io::Result<Option<OwnFolder>> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Ok(None);
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    std::fs::create_dir_all(parent)?;
+    // As `mkdir` does; the umask takes away what it should.
+    let mode = rustix::fs::Mode::from_raw_mode(0o777);
+    match OwnFolder::create(parent, name, mode) {
+        Ok(made) => Ok(Some(made)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -650,17 +628,17 @@ impl Bench {
 
 async fn timed_runs(
     bench: &Bench,
-    folder: &TestFolder,
+    folder: &OwnFolder,
     combos: &[Combo],
     runs: u32,
 ) -> Result<Results, String> {
     let total: u64 = bench.items.iter().map(|i| i.size).sum();
-    if let Ok(free) = seedsync_transfer::progress::free_bytes(&bench.root)
+    if let Ok(free) = seedsync_transfer::progress::free_bytes(&folder.inside())
         && free < total.saturating_add(SPARE_BYTES)
     {
         return Err(format!(
             "not enough room in {}: {:.1} GB free, needs {:.1} GB. Pick another --dir or smaller files",
-            bench.root.display(),
+            folder.path().display(),
             free as f64 / 1e9,
             total.saturating_add(SPARE_BYTES) as f64 / 1e9
         ));
@@ -684,10 +662,20 @@ async fn timed_runs(
             // A new folder every time: nothing left from one run can reach
             // the next.
             count += 1;
-            let dir = bench.root.join(format!("run-{count}"));
-            std::fs::create_dir(&dir)
-                .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-            match one_run(bench, combo, &dir).await {
+            let name = format!("run-{count}");
+            let dir = folder
+                .check()
+                .and_then(|()| {
+                    OwnFolder::create(folder.path(), name.as_ref(), rustix::fs::Mode::RWXU)
+                })
+                .map_err(|e| {
+                    format!(
+                        "could not create a folder in {}: {e}",
+                        folder.path().display()
+                    )
+                })?;
+            let ended = one_run(bench, combo, &dir).await;
+            let checked = match &ended {
                 Ok((sample, cpu)) => {
                     println!(
                         "run {run}  {}  {:>7.1} s  {:>7.1} MB/s on disk  {:>7.1} MB/s transfer  cpu {:>6.1} s  {:>3} connections seen",
@@ -698,22 +686,32 @@ async fn timed_runs(
                         cpu.as_secs_f64(),
                         sample.peak
                     );
-                    check_copies(bench, combo, &dir, &mut reference).await?;
-                    results.samples.push(sample);
+                    check_copies(bench, combo, &dir, &mut reference).await
                 }
                 // The next setting may well work, for example after the
                 // seedbox refused this many connections.
                 Err(e) if e.kind == TransferErrorKind::Temporary => {
                     println!("run {run}  {}  failed: {e}", combo.describe());
-                    results.failed.push((combo, e.to_string()));
+                    Ok(())
                 }
-                Err(e) if e.kind == TransferErrorKind::Stopped => return Err(STOPPED.into()),
-                Err(e) => return Err(format!("{} failed: {e}", combo.which.label())),
+                Err(e) if e.kind == TransferErrorKind::Stopped => Err(STOPPED.into()),
+                Err(e) => Err(format!("{} failed: {e}", combo.which.label())),
+            };
+            // Whatever happened, the copies go. Copies that pile up would
+            // fill the disk, so failing to delete them ends the test.
+            let deleted = dir
+                .delete()
+                .await
+                .map_err(|e| format!("could not delete {}: {e}", dir.path().display()));
+            match (checked, deleted) {
+                (Err(a), Err(b)) => return Err(format!("{a}\nerror: {b}")),
+                (Err(e), _) | (_, Err(e)) => return Err(e),
+                (Ok(()), Ok(())) => {}
             }
-            // Copies that pile up would fill the disk, so this ends the test.
-            folder
-                .empty()
-                .map_err(|e| format!("could not delete {}: {e}", dir.display()))?;
+            match ended {
+                Ok((sample, _)) => results.samples.push(sample),
+                Err(e) => results.failed.push((combo, e.to_string())),
+            }
         }
     }
     bench.check_stop()?;
@@ -734,18 +732,18 @@ async fn timed_runs(
 async fn one_run(
     bench: &Bench,
     combo: Combo,
-    dir: &Path,
+    dir: &OwnFolder,
 ) -> Result<(Sample, Duration), TransferError> {
     let settings = bench.settings_for(combo);
     let engine = bench.factory.build(&settings, &bench.pinned).engine;
     let mut jobs = bench.jobs(combo);
     for job in &mut jobs {
-        job.local_dir = dir.to_owned();
+        job.local_dir = dir.path().to_owned();
     }
 
     // Anything still waiting to be written would share the disk with this
     // run.
-    let flush = dir.to_owned();
+    let flush = dir.inside();
     let _ = tokio::task::spawn_blocking(move || {
         rustix::fs::syncfs(std::fs::File::open(flush)?).map_err(std::io::Error::from)
     })
@@ -756,22 +754,45 @@ async fn one_run(
     let cpu_before = cpu_time();
     let start = Instant::now();
     {
-        let downloads = download_all(&engine, &jobs, combo.parallel as usize, bench.stop.clone());
+        // Ends the downloads on Ctrl+C, or when they would no longer write
+        // into this test's own folder.
+        let (halt, halted) = watch::channel(false);
+        let mut stop = bench.stop.clone();
+        let mut in_place = dir.check();
+        halt.send_replace(in_place.is_err());
+        let downloads = download_all(&engine, &jobs, combo.parallel as usize, halted);
         tokio::pin!(downloads);
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
+        let result = loop {
+            let halting = *halt.borrow();
             tokio::select! {
-                r = &mut downloads => break r?,
+                r = &mut downloads => break r,
+                _ = stop.wait_for(|s| *s), if !halting => {
+                    halt.send_replace(true);
+                }
                 _ = tick.tick() => {
+                    if in_place.is_ok() {
+                        in_place = dir.check();
+                        if in_place.is_err() {
+                            halt.send_replace(true);
+                        }
+                    }
                     let open = tokio::task::spawn_blocking(move || open_connections(port)).await;
                     peak = peak.max(open.unwrap_or(0));
                 }
             }
-        }
+        };
+        in_place
+            .and_then(|()| dir.check())
+            .map_err(|e| TransferError {
+                kind: TransferErrorKind::LocalPermission,
+                message: format!("{}: {e}", dir.path().display()),
+            })?;
+        result?;
     }
     let transfer = start.elapsed();
-    let copies = dir.to_owned();
+    let copies = dir.inside();
     tokio::task::spawn_blocking(move || flush_tree(&copies))
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e)))
@@ -808,11 +829,11 @@ fn flush_tree(path: &Path) -> std::io::Result<()> {
 async fn check_copies(
     bench: &Bench,
     combo: Combo,
-    dir: &Path,
+    dir: &OwnFolder,
     reference: &mut BTreeMap<String, Sums>,
 ) -> Result<(), String> {
     for item in &bench.items {
-        let copy = dir.join(&item.name);
+        let copy = dir.inside().join(&item.name);
         let stop = bench.stop.clone();
         let sums = tokio::task::spawn_blocking(move || tree_sums(&copy, &stop))
             .await
@@ -1236,7 +1257,6 @@ mod tests {
             pinned: PinnedHostKey::default(),
             items: vec![item("film.mkv", false), item("Show S01", true)],
             limit,
-            root: PathBuf::from("/nowhere"),
             stop: watch::channel(false).1,
         }
     }
@@ -1278,19 +1298,15 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_swapped_in_at_the_same_path_is_not_touched() {
-        let parent = tempfile::tempdir().unwrap();
-        let folder = TestFolder::new(parent.path()).unwrap();
-        std::fs::create_dir_all(folder.path.join("run-1/Show")).unwrap();
-        let moved = parent.path().join("moved");
-        std::fs::rename(&folder.path, &moved).unwrap();
-        std::fs::create_dir(&folder.path).unwrap();
-        std::fs::write(folder.path.join("theirs"), b"keep").unwrap();
-
-        folder.empty().unwrap();
-        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
-        assert!(std::fs::remove_dir(&folder.path).is_err());
-        assert_eq!(std::fs::read(folder.path.join("theirs")).unwrap(), b"keep");
+    fn a_new_dir_is_only_ours_if_made_here() {
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("a/b");
+        let made = make_dir(&dir).unwrap().unwrap();
+        assert!(dir.is_dir());
+        assert!(make_dir(&dir).unwrap().is_none());
+        assert!(make_dir(Path::new("/")).unwrap().is_none());
+        made.delete_if_empty().unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
