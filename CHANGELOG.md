@@ -60,6 +60,13 @@ Fixes from a security and reliability review of 1.0.0.
   copy is no longer shown as Downloaded.
 - **Deleting on the seedbox needs a finished copy here.** Without one, the
   UI asks you to confirm with "Delete it anyway".
+- **The built-in SFTP downloader is no longer held back by the disk.** It
+  left flushing the file to disk until the last byte had arrived, so a large
+  file could spend as long on that as on the download. It now flushes while
+  it downloads.
+- **A disk error during a download is never missed.** The built-in
+  downloader stops, reports it and fetches the affected part again. Stopping
+  a download also waits for disk work still running.
 - **Seedbox permission errors are retried** instead of being dropped.
 - **SSH key login works with lftp** using the same key files as the scan,
   including when the container runs as root (`PUID=0`).
