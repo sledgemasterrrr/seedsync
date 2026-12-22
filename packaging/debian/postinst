@@ -5,22 +5,56 @@ set -e
 
 OVERRIDE_DIR=/etc/systemd/system/seedsync.service.d
 OVERRIDE_FILE=$OVERRIDE_DIR/override.conf
+DEFAULTS=/etc/default/seedsync
+
+add_system_user() {
+    getent passwd seedsync >/dev/null && return 0
+    # A system user of its own, so SeedSync never needs root.
+    useradd --system --user-group --home-dir /var/lib/seedsync \
+        --create-home --shell /usr/sbin/nologin seedsync
+}
 
 if [ "$1" = configure ]; then
     db_get seedsync/username
-    user="$RET"
-    if [ -z "$user" ] || [ "$user" = root ]; then
-        rm -f "$OVERRIDE_FILE"
-    else
-        home=$(getent passwd "$user" | cut -d: -f6 || true)
-        if [ -z "$home" ]; then
-            echo "SeedSync: user '$user' does not exist; the service will run as root." >&2
-            echo "Run 'sudo dpkg-reconfigure seedsync' after creating the user." >&2
-            rm -f "$OVERRIDE_FILE"
+    user="${RET:-seedsync}"
+    if [ "$user" = seedsync ]; then
+        add_system_user
+    fi
+    home=$(getent passwd "$user" | cut -d: -f6 || true)
+    if [ -z "$home" ]; then
+        echo "SeedSync: user '$user' does not exist; the service runs as the seedsync user for now." >&2
+        echo "Run 'sudo dpkg-reconfigure seedsync' after creating the user." >&2
+        add_system_user
+        user=seedsync
+        home=$(getent passwd seedsync | cut -d: -f6)
+    fi
+    if [ "$user" = root ]; then
+        echo "SeedSync: running as root (picked at install); 'sudo dpkg-reconfigure seedsync' can change it." >&2
+    fi
+    mkdir -p "$OVERRIDE_DIR"
+    printf '[Service]\nUser=%s\nEnvironment="HOME=%s"\n' "$user" "$home" >"$OVERRIDE_FILE"
+
+    # Where the web UI listens. A new install answers on this computer
+    # only; an upgrade from a version that listened everywhere keeps doing
+    # so (now behind a login), so it doesn't suddenly become unreachable.
+    if [ ! -e "$DEFAULTS" ]; then
+        if [ -n "${2:-}" ]; then
+            bind=0.0.0.0
+            note="Kept from the earlier version, which listened on every address."
         else
-            mkdir -p "$OVERRIDE_DIR"
-            printf '[Service]\nUser=%s\nEnvironment="HOME=%s"\n' "$user" "$home" >"$OVERRIDE_FILE"
+            bind=127.0.0.1
+            note="This computer only. Set 0.0.0.0 to open the web UI from other computers."
         fi
+        {
+            echo "# SeedSync Revamped service settings (read by seedsync.service)."
+            echo "# $note"
+            echo "SEEDSYNC_BIND=$bind"
+            echo "# Web UI password, applied on every start (optional, 8+ characters)."
+            echo "# Without it, the first start makes one up and logs it once:"
+            echo "#   journalctl -u seedsync | grep password"
+            echo "#SEEDSYNC_WEB_PASSWORD="
+        } >"$DEFAULTS"
+        chmod 600 "$DEFAULTS"
     fi
 
     if [ -d /run/systemd/system ]; then

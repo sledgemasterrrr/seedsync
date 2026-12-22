@@ -301,6 +301,95 @@ async fn progress_shows_while_downloading_and_stop_then_resume() {
     assert!(!f.downloads().join("big.bin.lftp-pget-status").exists());
 }
 
+/// Review finding 3: a partial file whose bytes aren't the seedbox file's
+/// (same name, different file) is not resumed, with or without a source
+/// record, and the result is exact.
+#[tokio::test]
+async fn resume_never_mixes_two_different_files() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let engine = SftpEngine::new(f.config(&s));
+    let size = 5_000_001u64;
+    let half = size / 2;
+    let local = f.downloads().join("odd.bin");
+    let status = f.downloads().join("odd.bin.lftp-pget-status");
+    let record = f
+        .downloads()
+        .join(".seedsync-source-odd.bin.lftp-pget-status");
+    let remote_t = f.remote_mtime(&s, "odd.bin").await;
+    for case in ["no record", "record for another date"] {
+        // Half a file of the right length but the wrong bytes.
+        std::fs::write(&local, vec![0xAB; half as usize]).unwrap();
+        std::fs::write(
+            &status,
+            format!("size={size}\n0.pos={half}\n0.limit={size}\n"),
+        )
+        .unwrap();
+        if case == "no record" {
+            let _ = std::fs::remove_file(&record);
+        } else {
+            std::fs::write(
+                &record,
+                format!("seedsync-source 1\nsize={size}\nmtime={}\n", remote_t - 60),
+            )
+            .unwrap();
+        }
+        engine
+            .start(&f.job("odd.bin", false))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        f.assert_matches("odd.bin");
+        assert!(!status.exists() && !record.exists(), "{case}");
+        assert_eq!(mtime(&local), remote_t, "{case}");
+        std::fs::remove_file(&local).unwrap();
+    }
+}
+
+/// The seedbox file changing during the download is caught before the
+/// file is finished off; the next try fetches it again from the start.
+#[tokio::test]
+async fn file_changed_on_the_seedbox_mid_download_is_fetched_again() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    // Slow enough that 40 MB can't finish before the change below.
+    proxy.set_latency(50);
+    let t = SftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port))
+        .start(&f.job("big.bin", false))
+        .await
+        .unwrap();
+    let waiter = tokio::spawn(t.wait());
+    wait_for_bytes(&f.downloads(), "big.bin", 512 * 1024).await;
+    // Hold the download (it can't finish while each chunk takes a second)
+    // so the change lands mid-download even on a fast machine.
+    proxy.set_latency(1000);
+    let mut c = SshClient::new(s.target());
+    let p = seedsync_remote::ssh::shell_quote(&format!("{}/big.bin", f.remote_root));
+    sh(&mut c, &format!("touch -d '2001-02-03 04:05:06' {p}")).await;
+    assert!(!waiter.is_finished(), "finished before the change");
+    c.close().await;
+    proxy.set_latency(0);
+    let err = waiter.await.unwrap().unwrap_err();
+    assert_eq!(err.kind, K::Temporary, "{err}");
+    assert!(err.message.contains("changed on the seedbox"), "{err}");
+
+    SftpEngine::new(f.config(&s))
+        .start(&f.job("big.bin", false))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    f.assert_matches("big.bin");
+    assert_eq!(
+        mtime(&f.downloads().join("big.bin")),
+        f.remote_mtime(&s, "big.bin").await
+    );
+}
+
 #[tokio::test]
 async fn either_engine_finishes_the_others_download() {
     let Some(s) = server() else { return };

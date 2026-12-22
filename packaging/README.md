@@ -30,7 +30,10 @@ packaging/debian/test-deb.sh dist/seedsync_1.0.0_amd64.deb ubuntu:26.04
 `/config` is imported and left unchanged, files arrive intact (SHA-256),
 PUID/PGID 99:100 is used for every process and file, `--user` and key
 login from `/keys` work, `seedsync benchmark` works through `docker exec`,
-the health check turns healthy, and lftp and 7-Zip (with RAR) are present.
+the health check turns healthy, the API refuses requests without a login,
+the first-start password is printed to `docker logs` and works,
+`SEEDSYNC_WEB_PASSWORD` sets the login, and lftp and 7-Zip (with RAR) are
+present.
 
 `test-deb.sh` installs the package with apt in a clean container and checks
 the service unit, the install question (which user), the import of an old

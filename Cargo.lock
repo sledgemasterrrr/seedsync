@@ -1403,6 +1403,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
+ "getrandom",
  "phc",
 ]
 
@@ -1439,6 +1440,7 @@ checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
 dependencies = [
  "base64ct",
  "ctutils",
+ "getrandom",
 ]
 
 [[package]]
@@ -2085,17 +2087,21 @@ dependencies = [
 name = "seedsync-web"
 version = "1.0.0"
 dependencies = [
+ "argon2",
  "axum",
  "futures-util",
  "http-body-util",
+ "rand",
  "rust-embed",
  "seedsync-core",
  "seedsync-remote",
  "seedsync-store",
  "seedsync-supervisor",
+ "seedsync-test-support",
  "seedsync-transfer",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-stream",

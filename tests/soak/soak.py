@@ -162,7 +162,11 @@ def local_sums(root, name):
 
 # Talk to the local app directly, never through an HTTP proxy from the
 # environment.
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# Keeps the login cookie between calls.
+OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor()
+)
+WEB_PASSWORD = "soak test password"
 
 
 def api(port, path, method="GET", body=None, timeout=10):
@@ -289,7 +293,9 @@ auto_extract = False
 
     log_path = os.path.join(args.out, "seedsync.log")
     app_log = open(log_path, "w")
-    env = dict(os.environ, SEEDSYNC_BIND="127.0.0.1", RUST_LOG="info")
+    env = dict(
+        os.environ, SEEDSYNC_BIND="127.0.0.1", SEEDSYNC_WEB_PASSWORD=WEB_PASSWORD, RUST_LOG="info"
+    )
 
     def launch():
         return subprocess.Popen(
@@ -303,6 +309,8 @@ auto_extract = False
         for _ in range(120):
             try:
                 api(web_port, "/healthz", timeout=2)
+                # Sessions don't survive a restart, so log in after each start.
+                api(web_port, "/api/login", "POST", {"password": WEB_PASSWORD})
                 return
             except (urllib.error.URLError, OSError):
                 time.sleep(0.5)

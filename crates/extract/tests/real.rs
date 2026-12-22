@@ -70,6 +70,19 @@ fn same_tree(a: &Path, b: &Path) {
     }
 }
 
+/// Everything in a folder (hidden staging folders included), sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
 fn stop() -> (watch::Sender<bool>, watch::Receiver<bool>) {
     watch::channel(false)
 }
@@ -237,6 +250,8 @@ async fn stop_ends_a_running_extraction_quickly() {
         Err(ExtractError::Stopped) => {
             eprintln!("stopped after {:?}", started.elapsed());
             assert!(started.elapsed() < Duration::from_secs(5));
+            // Nothing half-extracted is left behind.
+            assert_eq!(entries(&w.join("out")), Vec::<String>::new());
         }
         // A very fast machine may finish first; that's fine too.
         Ok(()) => eprintln!("finished before the stop"),
@@ -279,4 +294,371 @@ async fn full_disk_is_reported_as_such() {
         .unwrap_err();
     let _ = std::fs::remove_dir_all(&out);
     assert!(matches!(err, ExtractError::DiskFull(_)), "{err}");
+}
+
+/// Review finding 4: extraction never replaces a different existing file
+/// unless asked, and a refused extraction changes nothing at all.
+#[tokio::test]
+async fn existing_files_are_only_replaced_when_asked() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    source(w);
+    let local = w.join("local");
+    std::fs::create_dir(&local).unwrap();
+    seven(w, &["a", "-tzip", "local/pack.zip", "src"]);
+    let out = w.join("out");
+    std::fs::create_dir_all(out.join("src/sub")).unwrap();
+    std::fs::write(out.join("src/sub/note.txt"), b"mine, keep it").unwrap();
+
+    let err = extract(&e, &local, "pack.zip", &out).await.unwrap_err();
+    assert!(matches!(err, ExtractError::WouldOverwrite { .. }), "{err}");
+    assert!(err.to_string().contains("src/sub/note.txt"), "{err}");
+    assert!(err.to_string().contains("Replace existing files"), "{err}");
+    assert_eq!(
+        std::fs::read(out.join("src/sub/note.txt")).unwrap(),
+        b"mine, keep it"
+    );
+    assert!(!out.join("src/big.bin").exists(), "nothing may be moved in");
+    assert_eq!(entries(&out), ["src"]);
+
+    // Asked to: replaced, and everything else lands too.
+    extract(&e.clone().overwrite(true), &local, "pack.zip", &out)
+        .await
+        .unwrap();
+    same_tree(&w.join("src"), &out.join("src"));
+
+    // Identical files don't count as replacing anything.
+    extract(&e, &local, "pack.zip", &out).await.unwrap();
+    same_tree(&w.join("src"), &out.join("src"));
+    assert_eq!(entries(&out), ["src"]);
+}
+
+/// A folder where one archive is fine and another is damaged: nothing from
+/// either is left in the output, and no staging folder remains.
+#[tokio::test]
+async fn a_failed_extraction_leaves_no_partial_output() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    source(w);
+    let pack = w.join("local/Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    seven(w, &["a", "-tzip", "local/Pack/a-good.zip", "src"]);
+    let whole = std::fs::read(pack.join("a-good.zip")).unwrap();
+    std::fs::write(pack.join("b-cut.zip"), &whole[..whole.len() / 2]).unwrap();
+    let out = w.join("out");
+    let err = extract(&e, &w.join("local"), "Pack", &out)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::Damaged { .. }), "{err}");
+    assert_eq!(entries(&out.join("Pack")), Vec::<String>::new());
+
+    // In place (output is the download folder): the folder holds only what
+    // it held before.
+    let before = entries(&pack);
+    let local = w.join("local");
+    extract(&e, &local, "Pack", &local).await.unwrap_err();
+    assert_eq!(entries(&pack), before);
+}
+
+/// Two archives in one folder unpack into the same output folder: both
+/// must land (preparing the second must not remove the first's staging).
+#[tokio::test]
+async fn two_archives_into_one_folder_both_land() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    source(w);
+    let pack = w.join("local/Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    seven(w, &["a", "-tzip", "local/Pack/one.zip", "src/big.bin"]);
+    seven(w, &["a", "-t7z", "local/Pack/two.7z", "src/sub"]);
+    let local = w.join("local");
+    let jobs = plan(&local, "Pack", &local).unwrap();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_eq!(jobs[0].out_dir, jobs[1].out_dir);
+    extract(&e, &local, "Pack", &local).await.unwrap();
+    same_tree(&w.join("src"), &pack.join("src"));
+    assert!(
+        !entries(&pack)
+            .iter()
+            .any(|n| n.starts_with(".seedsync-extract")),
+        "{:?}",
+        entries(&pack)
+    );
+}
+
+/// Two archives that would put different files at the same path: refused
+/// before anything moves, even with replacing on (it can't honour both).
+#[tokio::test]
+async fn archives_that_clash_with_each_other_are_refused() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let pack = w.join("local/Pack");
+    std::fs::create_dir_all(w.join("a")).unwrap();
+    std::fs::create_dir_all(w.join("b")).unwrap();
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(w.join("a/same.txt"), b"from one").unwrap();
+    std::fs::write(w.join("b/same.txt"), b"from two").unwrap();
+    std::fs::write(w.join("a/only-a.txt"), b"a").unwrap();
+    seven(
+        &w.join("a"),
+        &[
+            "a",
+            "-tzip",
+            "../local/Pack/one.zip",
+            "same.txt",
+            "only-a.txt",
+        ],
+    );
+    seven(
+        &w.join("b"),
+        &["a", "-tzip", "../local/Pack/two.zip", "same.txt"],
+    );
+    let local = w.join("local");
+    let err = extract(&e, &local, "Pack", &local).await.unwrap_err();
+    assert!(matches!(err, ExtractError::ArchivesClash { .. }), "{err}");
+    assert!(err.to_string().contains("same.txt"), "{err}");
+    assert_eq!(
+        entries(&pack),
+        ["one.zip", "two.zip"],
+        "nothing may move in"
+    );
+    // Replacing on changes nothing: both can't be honoured.
+    let err = extract(&e.clone().overwrite(true), &local, "Pack", &local)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::ArchivesClash { .. }), "{err}");
+    assert!(err.to_string().contains("same.txt"), "{err}");
+}
+
+/// Staging left by a process that died is cleaned up; staging of a
+/// process that is still running is not touched.
+#[tokio::test]
+async fn only_abandoned_staging_is_removed() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    source(w);
+    let local = w.join("local");
+    std::fs::create_dir(&local).unwrap();
+    seven(w, &["a", "-tzip", "local/pack.zip", "src"]);
+    let out = w.join("out");
+    // Above the kernel's largest process id: never alive.
+    let dead = out.join(".seedsync-extract-4194399-0");
+    // Process 1 always runs.
+    let live = out.join(".seedsync-extract-1-0");
+    for d in [&dead, &live] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("work"), b"x").unwrap();
+    }
+    extract(&e, &local, "pack.zip", &out).await.unwrap();
+    same_tree(&w.join("src"), &out.join("src"));
+    assert!(!dead.exists(), "abandoned staging must go");
+    assert!(live.join("work").exists(), "live staging must stay");
+}
+
+/// dot's review: archives whose output folders nest (Pack and Pack/sub)
+/// and would write the same final file are refused before anything moves.
+#[tokio::test]
+async fn archives_with_nested_output_folders_that_clash_are_refused() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let pack = w.join("local/Pack");
+    std::fs::create_dir_all(pack.join("sub")).unwrap();
+    std::fs::create_dir_all(w.join("a/sub")).unwrap();
+    std::fs::create_dir_all(w.join("b")).unwrap();
+    std::fs::write(w.join("a/sub/x.txt"), b"from the outer archive").unwrap();
+    std::fs::write(w.join("a/first.txt"), b"first").unwrap();
+    std::fs::write(w.join("b/x.txt"), b"from the inner archive").unwrap();
+    seven(
+        &w.join("a"),
+        &["a", "-tzip", "../local/Pack/outer.zip", "sub", "first.txt"],
+    );
+    seven(
+        &w.join("b"),
+        &["a", "-tzip", "../local/Pack/sub/inner.zip", "x.txt"],
+    );
+    let local = w.join("local");
+    let jobs = plan(&local, "Pack", &local).unwrap();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    let err = extract(&e, &local, "Pack", &local).await.unwrap_err();
+    assert!(matches!(err, ExtractError::ArchivesClash { .. }), "{err}");
+    assert!(err.to_string().contains("x.txt"), "{err}");
+    assert!(!pack.join("first.txt").exists(), "nothing may be published");
+    assert_eq!(entries(&pack), ["outer.zip", "sub"]);
+    assert_eq!(entries(&pack.join("sub")), ["inner.zip"]);
+    // Replacing on changes nothing: both can't be honoured.
+    let err = extract(&e.clone().overwrite(true), &local, "Pack", &local)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::ArchivesClash { .. }), "{err}");
+    assert!(err.to_string().contains("x.txt"), "{err}");
+}
+
+/// dot's review: with replacing on, one archive's file where another
+/// archive's output folder is (Pack/sub) can't both be honoured; refused
+/// before anything moves.
+#[tokio::test]
+async fn a_file_where_another_archive_unpacks_is_refused_even_when_replacing() {
+    let Some(e) = extractor() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let pack = w.join("local/Pack");
+    std::fs::create_dir_all(pack.join("sub")).unwrap();
+    std::fs::create_dir_all(w.join("a")).unwrap();
+    std::fs::create_dir_all(w.join("b")).unwrap();
+    // The outer archive has a FILE called "sub".
+    std::fs::write(w.join("a/sub"), b"a file named sub").unwrap();
+    std::fs::write(w.join("b/x.txt"), b"inner").unwrap();
+    seven(
+        &w.join("a"),
+        &["a", "-tzip", "../local/Pack/outer.zip", "sub"],
+    );
+    seven(
+        &w.join("b"),
+        &["a", "-tzip", "../local/Pack/sub/inner.zip", "x.txt"],
+    );
+    let local = w.join("local");
+    for e in [e.clone().overwrite(true), e.clone()] {
+        let err = extract(&e, &local, "Pack", &local).await.unwrap_err();
+        assert!(matches!(err, ExtractError::ArchivesClash { .. }), "{err}");
+        assert_eq!(entries(&pack), ["outer.zip", "sub"]);
+        assert_eq!(entries(&pack.join("sub")), ["inner.zip"]);
+    }
+}
+
+/// One archive in a random layout: where it is, and its members' contents.
+type Layout = (String, Vec<(String, Vec<u8>)>);
+
+/// Everything under `dir`: path -> file contents, or None for a folder.
+fn snapshot(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    ) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            if e.file_type().unwrap().is_dir() {
+                out.insert(rel, None);
+                walk(root, &p, out);
+            } else {
+                out.insert(rel, Some(std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// dot's suggestion: random archive layouts in one folder (outputs in
+/// the same, nested and clashing places, existing files, replacing on and
+/// off). Every batch either lands in full or changes nothing at all.
+#[tokio::test]
+async fn random_layouts_land_fully_or_change_nothing() {
+    let Some(e) = extractor() else { return };
+    let mut seed: u64 = 0x5eed_5eed;
+    let mut rnd = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    const PLACES: [&str; 3] = ["", "sub", "sub/deep"];
+    const MEMBERS: [&str; 6] = ["x", "sub", "sub/x", "y", "deep/x", "sub/deep/x"];
+    let (mut landed, mut refused) = (0, 0);
+    let cases: u32 = std::env::var("SEEDSYNC_RANDOM_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    for case in 0..cases {
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        let pack = w.join("local/Pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let overwrite = rnd(2) == 1;
+        // Archives: (place, members with contents).
+        let mut archives: Vec<Layout> = Vec::new();
+        for a in 0..2 + rnd(2) {
+            let place = PLACES[rnd(3) as usize].to_owned();
+            let mut members: Vec<(String, Vec<u8>)> = Vec::new();
+            for _ in 0..1 + rnd(3) {
+                let m = MEMBERS[rnd(6) as usize];
+                // Within one archive a path can't be a file and a folder.
+                let clashes = members.iter().any(|(o, _)| {
+                    o == m || o.starts_with(&format!("{m}/")) || m.starts_with(&format!("{o}/"))
+                });
+                if !clashes {
+                    members.push((m.to_owned(), format!("v{}", rnd(2)).into_bytes()));
+                }
+            }
+            let src = w.join(format!("src{a}"));
+            for (m, data) in &members {
+                std::fs::create_dir_all(src.join(m).parent().unwrap()).unwrap();
+                std::fs::write(src.join(m), data).unwrap();
+            }
+            let dir = pack.join(&place);
+            std::fs::create_dir_all(&dir).unwrap();
+            let archive = dir.join(format!("a{a}.zip"));
+            let mut args = vec!["a", "-tzip", archive.to_str().unwrap()];
+            let tops: std::collections::BTreeSet<&str> = members
+                .iter()
+                .map(|(m, _)| m.split('/').next().unwrap())
+                .collect();
+            args.extend(tops.iter().copied());
+            seven(&src, &args);
+            archives.push((place, members));
+        }
+        // Sometimes a file is already there.
+        if rnd(3) == 0 {
+            let place = PLACES[rnd(3) as usize];
+            let m = MEMBERS[rnd(6) as usize];
+            let p = pack.join(place).join(m);
+            if !p.exists() && p.parent().unwrap().is_dir() {
+                std::fs::write(&p, b"already here").unwrap();
+            }
+        }
+        let before = snapshot(&pack);
+        let local = w.join("local");
+        let result = extract(&e.clone().overwrite(overwrite), &local, "Pack", &local).await;
+        let after = snapshot(&pack);
+        assert!(
+            !after.keys().any(|k| k.contains(".seedsync-extract")),
+            "case {case}: staging left: {after:?}"
+        );
+        match result {
+            Err(err) => {
+                refused += 1;
+                assert_eq!(
+                    before, after,
+                    "case {case}: refused ({err}) but changed things"
+                );
+            }
+            Ok(_) => {
+                landed += 1;
+                for (place, members) in &archives {
+                    for (m, data) in members {
+                        let rel = if place.is_empty() {
+                            m.clone()
+                        } else {
+                            format!("{place}/{m}")
+                        };
+                        assert_eq!(
+                            after.get(&rel),
+                            Some(&Some(data.clone())),
+                            "case {case} (overwrite {overwrite}): {rel} did not land"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("random layouts: {landed} landed in full, {refused} refused cleanly");
+    assert!(landed > 3 && refused > 3, "both outcomes must be exercised");
 }

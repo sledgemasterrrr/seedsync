@@ -86,6 +86,8 @@ pub(crate) fn import(store: &mut Store, dir: &Path) -> Result<ImportReport, Stor
         None => Vec::new(),
     };
 
+    // The old password goes in only if nobody else can read the database.
+    store.check_before_saving(&settings)?;
     let tx = store.conn.transaction()?;
     write_settings(&tx, &settings)?;
     let at = now();

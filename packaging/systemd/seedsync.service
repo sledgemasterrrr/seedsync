@@ -1,7 +1,8 @@
 # SeedSync service, installed by the Debian package.
 #
 # It runs as the user picked when the package was installed (asked once,
-# like SeedSync v0.8.6). That choice is kept in
+# like SeedSync v0.8.6; the default is the "seedsync" system user the
+# package creates). That choice is kept in
 # /etc/systemd/system/seedsync.service.d/override.conf; change it with
 #   sudo dpkg-reconfigure seedsync
 # Settings and history live in that user's ~/.seedsync, the same folder
@@ -15,8 +16,10 @@ After=network-online.target local-fs.target
 
 [Service]
 Type=simple
-User=root
-Environment=HOME=/root
+User=seedsync
+Environment=HOME=/var/lib/seedsync
+# Where the web UI listens, and optionally its password.
+EnvironmentFile=-/etc/default/seedsync
 ExecStart=/bin/sh -c 'exec /usr/bin/seedsync run --config-dir "$HOME/.seedsync"'
 Restart=on-failure
 RestartSec=5

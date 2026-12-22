@@ -2,7 +2,7 @@
 // health check every 10 s notices when SeedSync itself stops answering, so
 // the page never sits there looking fine while nothing works.
 
-import { api } from "./api";
+import { api, onLoginNeeded } from "./api";
 import type { LogLine, Snapshot } from "./types";
 
 export type Link = "connecting" | "live" | "lost" | "worker-stopped";
@@ -18,6 +18,9 @@ export const live = $state({
   logs: [] as LogLine[],
   now: Date.now(),
 });
+
+/** Login state. `checked` turns true once the server has answered. */
+export const auth = $state({ checked: false, loggedIn: false, temporary: false });
 
 let source: EventSource | null = null;
 let lastLogId = 0;
@@ -66,13 +69,49 @@ function connect() {
   });
 }
 
+/** The stream can't report a 401, so ask whether the session ended. */
+async function stillLoggedIn(): Promise<boolean> {
+  try {
+    const s = await api.session();
+    if (!s.logged_in) loggedOut();
+    return s.logged_in;
+  } catch {
+    return true;
+  }
+}
+
+function loggedOut() {
+  source?.close();
+  source = null;
+  auth.loggedIn = false;
+  auth.temporary = false;
+  live.snapshot = null;
+  live.link = "connecting";
+}
+
+/** After a successful login. */
+export function loggedIn(temporary: boolean) {
+  auth.loggedIn = true;
+  auth.temporary = temporary;
+  connect();
+}
+
+export async function logOut() {
+  try {
+    await api.logout();
+  } finally {
+    loggedOut();
+  }
+}
+
 async function checkHealth() {
+  if (!auth.loggedIn) return;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
     const res = await fetch("/healthz", { signal: ctrl.signal, cache: "no-store" });
     if (res.status === 503) setLink("worker-stopped");
-    else if (res.ok && live.link !== "live") {
+    else if (res.ok && live.link !== "live" && (await stillLoggedIn())) {
       // The server is back but the stream isn't: reconnect it now.
       connect();
     }
@@ -83,8 +122,21 @@ async function checkHealth() {
   }
 }
 
-export function start() {
-  connect();
+export async function start() {
+  onLoginNeeded(loggedOut);
+  for (;;) {
+    try {
+      const s = await api.session();
+      auth.loggedIn = s.logged_in;
+      auth.temporary = s.temporary;
+      break;
+    } catch {
+      // SeedSync not answering yet; try again shortly.
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+  auth.checked = true;
+  if (auth.loggedIn) connect();
   setInterval(() => void checkHealth(), HEALTH_EVERY_MS);
   // A clock for "5 s ago" labels and retry countdowns.
   setInterval(() => (live.now = Date.now()), 1000);

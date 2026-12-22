@@ -7,7 +7,7 @@
 //! backoff, pause until fixed, or drop the job, and the user always sees
 //! which one happened and how to fix it.
 
-use crate::backend::{BackendFactory, PinnedHostKey, RemoteLister, Unpacker};
+use crate::backend::{BackendFactory, Listing, PinnedHostKey, RemoteLister, Unpacker};
 use crate::problem::{FixAction, Problem, ProblemId};
 use crate::snapshot::{
     Activity, ExtractView, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot,
@@ -36,6 +36,13 @@ pub const HOST_KEY: &str = "remote_host_key";
 /// Store key for the pinned seedbox public key (OpenSSH line), which lftp's
 /// ssh is given so it checks the same identity.
 pub const HOST_PUBLIC_KEY: &str = "remote_host_public_key";
+
+/// Store key: the web UI password's Argon2id hash.
+pub const WEB_PASSWORD_HASH: &str = "web_password_hash";
+
+/// Store key: set while the web UI password is the one generated on first
+/// start (the UI asks for a new one).
+pub const WEB_PASSWORD_TEMPORARY: &str = "web_password_temporary";
 
 /// Timings that are not in the settings file.
 #[derive(Debug, Clone)]
@@ -97,6 +104,13 @@ enum Request {
     },
     GetSettings {
         reply: oneshot::Sender<Settings>,
+    },
+    GetPin {
+        reply: oneshot::Sender<PinnedHostKey>,
+    },
+    SaveWebPassword {
+        hash: String,
+        reply: Reply,
     },
     AddPattern {
         pattern: AutoQueuePattern,
@@ -183,6 +197,22 @@ impl SupervisorHandle {
         rx.await.map_err(|_| GONE.to_owned())
     }
 
+    /// Saves a new web UI password hash (no longer the generated one).
+    pub async fn save_web_password(&self, hash: String) -> Result<(), String> {
+        self.ask(|reply| Request::SaveWebPassword { hash, reply })
+            .await
+    }
+
+    /// The seedbox identity pinned so far (empty before the first scan).
+    pub async fn pinned_host_key(&self) -> Result<PinnedHostKey, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Request::GetPin { reply })
+            .await
+            .map_err(|_| GONE.to_owned())?;
+        rx.await.map_err(|_| GONE.to_owned())
+    }
+
     /// True while the supervisor is running.
     pub fn is_alive(&self) -> bool {
         !self.tx.is_closed()
@@ -225,18 +255,25 @@ enum Event<R> {
     RemoteScanned {
         generation: u64,
         lister: R,
-        result: Result<Vec<ScannedFile>, RemoteError>,
+        result: Result<Listing, RemoteError>,
         host_key: Option<String>,
         host_public_key: Option<String>,
     },
-    LocalScanned(Result<Vec<ScannedFile>, String>),
-    Progress(Vec<(String, Option<ScannedFile>)>),
+    LocalScanned {
+        config: u64,
+        result: Result<Vec<ScannedFile>, String>,
+    },
+    Progress {
+        config: u64,
+        entries: Vec<(String, Option<ScannedFile>)>,
+    },
     Started {
         name: String,
         stop: StopHandle,
     },
     Ended {
         name: String,
+        config: u64,
         result: Result<(), TransferError>,
     },
     ExtractProgress {
@@ -245,10 +282,12 @@ enum Event<R> {
     },
     ExtractEnded {
         name: String,
+        config: u64,
         result: Result<(), ExtractError>,
     },
     Deleted {
         name: String,
+        config: u64,
         on_seedbox: bool,
         result: Result<(), String>,
     },
@@ -257,6 +296,8 @@ enum Event<R> {
 #[derive(Debug)]
 struct Extracting {
     name: String,
+    /// The settings generation it started under.
+    config: u64,
     percent: Option<u8>,
     stop: watch::Sender<bool>,
 }
@@ -271,6 +312,8 @@ struct QueueItem {
 
 #[derive(Debug)]
 struct Running {
+    /// The settings generation it started under.
+    config: u64,
     stop: Option<StopHandle>,
     stop_reason: Option<StopReason>,
     started: Instant,
@@ -285,6 +328,8 @@ enum StopReason {
     Stalled,
     Restart,
     Shutdown,
+    /// The server or a folder changed; its result no longer applies.
+    SettingsChanged,
 }
 
 /// Starts the supervisor on the current tokio runtime.
@@ -311,11 +356,22 @@ struct Supervisor<F: BackendFactory> {
     engine: Arc<F::Engine>,
     lister: Option<F::Lister>,
     generation: u64,
+    /// Bumped when the server, login or a folder changes. Every job and
+    /// scan carries the generation it started under, and results from an
+    /// older one are dropped, so they can't touch the new setup's history,
+    /// queue or file lists.
+    config_generation: u64,
+    /// The seedbox identity in force, kept in memory too so a failed save
+    /// never leaves the next connection unpinned.
+    pin: PinnedHostKey,
     events_tx: mpsc::Sender<Event<F::Lister>>,
     events_rx: mpsc::Receiver<Event<F::Lister>>,
     snapshot_tx: watch::Sender<Arc<Snapshot>>,
 
     remote: Option<Vec<ScannedFile>>,
+    /// True when the last listing was complete. Queued items are only
+    /// dropped for being gone from the seedbox after a complete listing.
+    remote_complete: bool,
     local: Vec<ScannedFile>,
     model: Vec<ModelFile>,
     prev_model_for_autoqueue: Vec<ModelFile>,
@@ -351,6 +407,26 @@ struct Supervisor<F: BackendFactory> {
     dirty: bool,
 }
 
+/// A partial listing (some entries couldn't be read) keeps every entry of
+/// the last listing that it didn't mention, at every depth, so nothing
+/// looks deleted from the seedbox, nothing queued is dropped, and a folder
+/// that lost an unreadable child never looks complete because of it.
+fn merge_partial(previous: Vec<ScannedFile>, fresh: Vec<ScannedFile>) -> Vec<ScannedFile> {
+    let mut merged = fresh;
+    for old in previous {
+        match merged.binary_search_by(|f| f.name.cmp(&old.name)) {
+            Err(i) => merged.insert(i, old),
+            Ok(i) if merged[i].is_dir && old.is_dir => {
+                let cur = &mut merged[i];
+                let children = merge_partial(old.children, std::mem::take(&mut cur.children));
+                *cur = ScannedFile::dir(std::mem::take(&mut cur.name), cur.modified, children);
+            }
+            Ok(_) => {}
+        }
+    }
+    merged
+}
+
 /// The seedbox identity saved in the store.
 fn pinned_key(store: &Store) -> PinnedHostKey {
     PinnedHostKey {
@@ -383,7 +459,8 @@ impl<F: BackendFactory> Supervisor<F> {
         for e in bad {
             warn!(error = %e, "ignored a bad stored setting");
         }
-        let backend = factory.build(&settings, &pinned_key(&store));
+        let pin = pinned_key(&store);
+        let backend = factory.build(&settings, &pin);
         let unpacker = Arc::new(factory.unpacker());
         let (events_tx, events_rx) = mpsc::channel(256);
         let now = Instant::now();
@@ -412,10 +489,13 @@ impl<F: BackendFactory> Supervisor<F> {
             engine: Arc::new(backend.engine),
             lister: Some(backend.lister),
             generation: 0,
+            config_generation: 0,
+            pin,
             events_tx,
             events_rx,
             snapshot_tx,
             remote: None,
+            remote_complete: false,
             local: Vec::new(),
             model: Vec::new(),
             prev_model_for_autoqueue: Vec::new(),
@@ -573,6 +653,7 @@ impl<F: BackendFactory> Supervisor<F> {
         let path = PathBuf::from(&self.settings.lftp.local_path);
         let temp = self.settings.lftp.use_temp_file;
         let tx = self.events_tx.clone();
+        let config = self.config_generation;
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 LocalScanner::new(path, temp)
@@ -582,7 +663,7 @@ impl<F: BackendFactory> Supervisor<F> {
             })
             .await
             .unwrap_or_else(|e| Err(format!("local scan crashed: {e}")));
-            let _ = tx.send(Event::LocalScanned(result)).await;
+            let _ = tx.send(Event::LocalScanned { config, result }).await;
         });
     }
 
@@ -596,6 +677,7 @@ impl<F: BackendFactory> Supervisor<F> {
             self.settings.lftp.use_temp_file,
         );
         let tx = self.events_tx.clone();
+        let config = self.config_generation;
         tokio::spawn(async move {
             let entries = tokio::task::spawn_blocking(move || {
                 names
@@ -608,7 +690,7 @@ impl<F: BackendFactory> Supervisor<F> {
             })
             .await
             .unwrap_or_default();
-            let _ = tx.send(Event::Progress(entries)).await;
+            let _ = tx.send(Event::Progress { config, entries }).await;
         });
     }
 
@@ -647,8 +729,12 @@ impl<F: BackendFactory> Supervisor<F> {
                 self.lister = Some(lister);
                 self.on_remote_scanned(result, host_key, host_public_key);
             }
-            Event::LocalScanned(result) => {
+            Event::LocalScanned { config, result } => {
                 self.scanning_local = false;
+                if config != self.config_generation {
+                    // Scanned the old download folder.
+                    return;
+                }
                 self.next_local_scan =
                     Instant::now() + ms(self.settings.controller.interval_ms_local_scan);
                 match result {
@@ -663,8 +749,11 @@ impl<F: BackendFactory> Supervisor<F> {
                     }
                 }
             }
-            Event::Progress(entries) => {
+            Event::Progress { config, entries } => {
                 self.measuring = false;
+                if config != self.config_generation {
+                    return;
+                }
                 self.next_progress =
                     Instant::now() + ms(self.settings.controller.interval_ms_downloading_scan);
                 let now = Instant::now();
@@ -703,7 +792,11 @@ impl<F: BackendFactory> Supervisor<F> {
                     r.stop = Some(stop);
                 }
             }
-            Event::Ended { name, result } => self.on_transfer_ended(name, result),
+            Event::Ended {
+                name,
+                config,
+                result,
+            } => self.on_transfer_ended(name, config, result),
             Event::ExtractProgress { name, percent } => {
                 if let Some(x) = self.extracting.as_mut()
                     && x.name == name
@@ -711,28 +804,44 @@ impl<F: BackendFactory> Supervisor<F> {
                     x.percent = Some(percent);
                 }
             }
-            Event::ExtractEnded { name, result } => self.on_extract_ended(name, result),
+            Event::ExtractEnded {
+                name,
+                config,
+                result,
+            } => self.on_extract_ended(name, config, result),
             Event::Deleted {
                 name,
+                config,
                 on_seedbox,
                 result,
-            } => self.on_deleted(name, on_seedbox, result),
+            } => {
+                self.deleting.remove(&name);
+                if config == self.config_generation {
+                    self.on_deleted(name, on_seedbox, result);
+                }
+            }
         }
     }
 
     fn on_remote_scanned(
         &mut self,
-        result: Result<Vec<ScannedFile>, RemoteError>,
+        result: Result<Listing, RemoteError>,
         host_key: Option<String>,
         host_public_key: Option<String>,
     ) {
         let interval = ms(self.settings.controller.interval_ms_remote_scan);
         match result {
-            Ok(files) => {
+            Ok(listing) => {
                 if self.remote_failures > 0 {
                     self.notice("Connected to the seedbox again".to_owned());
                 }
-                self.remote = Some(files);
+                self.remote_complete = listing.complete;
+                self.remote = Some(if listing.complete {
+                    listing.files
+                } else {
+                    warn!("the seedbox listing skipped some entries; keeping the ones it missed");
+                    merge_partial(self.remote.take().unwrap_or_default(), listing.files)
+                });
                 self.remote_failures = 0;
                 self.remote_state = RemoteState::Connected;
                 self.last_remote_scan_at = Some(unix_now());
@@ -745,31 +854,7 @@ impl<F: BackendFactory> Supervisor<F> {
                 ] {
                     self.clear_problem(&id);
                 }
-                let mut pinned_changed = false;
-                if let Some(key) = host_key
-                    && self.store.value(HOST_KEY).ok().flatten().is_none()
-                {
-                    info!(%key, "pinning the seedbox host key");
-                    if let Err(e) = self.store.set_value(HOST_KEY, &key) {
-                        self.set_problem(Problem::database(e.to_string()));
-                    }
-                    pinned_changed = true;
-                }
-                // The scan just checked this key against the pinned
-                // fingerprint, so lftp's ssh can be given the same key.
-                if let Some(public) = host_public_key
-                    && self.store.value(HOST_PUBLIC_KEY).ok().flatten().as_ref() != Some(&public)
-                {
-                    if let Err(e) = self.store.set_value(HOST_PUBLIC_KEY, &public) {
-                        self.set_problem(Problem::database(e.to_string()));
-                    }
-                    pinned_changed = true;
-                }
-                if pinned_changed {
-                    // Downloads from now on check the same key.
-                    self.engine =
-                        Arc::new(self.factory.build(&self.settings, &self.pinned()).engine);
-                }
+                self.update_pin(host_key, host_public_key);
             }
             Err(e) => {
                 let detail = e.to_string();
@@ -819,10 +904,17 @@ impl<F: BackendFactory> Supervisor<F> {
         self.set_problem(problem);
     }
 
-    fn on_transfer_ended(&mut self, name: String, result: Result<(), TransferError>) {
+    fn on_transfer_ended(&mut self, name: String, config: u64, result: Result<(), TransferError>) {
+        if !self.running.get(&name).is_some_and(|r| r.config == config) {
+            return;
+        }
         let Some(run) = self.running.remove(&name) else {
             return;
         };
+        if config != self.config_generation {
+            info!(%name, "a download from before the settings change ended; ignoring its result");
+            return;
+        }
         let elapsed = run.started.elapsed();
         match result {
             Ok(()) => {
@@ -848,7 +940,9 @@ impl<F: BackendFactory> Supervisor<F> {
                     self.remove_from_queue(name);
                     self.notice(format!("Stopped '{name}'"));
                 }
-                Some(StopReason::Restart) | Some(StopReason::Shutdown) => {}
+                Some(StopReason::Restart)
+                | Some(StopReason::Shutdown)
+                | Some(StopReason::SettingsChanged) => {}
                 Some(StopReason::Stalled) | None => {
                     self.retry_later(name, "stopped making progress".into())
                 }
@@ -945,6 +1039,17 @@ impl<F: BackendFactory> Supervisor<F> {
             Request::UpdateSettings { settings, reply } => {
                 let r = self.update_settings(*settings).await;
                 let _ = reply.send(r);
+            }
+            Request::SaveWebPassword { hash, reply } => {
+                let r = self
+                    .store
+                    .set_value(WEB_PASSWORD_HASH, &hash)
+                    .and_then(|()| self.store.remove_value(WEB_PASSWORD_TEMPORARY))
+                    .map_err(|e| format!("could not save the password: {e}"));
+                let _ = reply.send(r);
+            }
+            Request::GetPin { reply } => {
+                let _ = reply.send(self.pin.clone());
             }
             Request::GetSettings { reply } => {
                 self.dirty = false;
@@ -1062,12 +1167,7 @@ impl<F: BackendFactory> Supervisor<F> {
                 self.notice(format!("Removed '{name}' from the queue"));
             }
             FixAction::AcceptNewHostKey => {
-                for key in [HOST_KEY, HOST_PUBLIC_KEY] {
-                    self.store.remove_value(key).map_err(|e| e.to_string())?;
-                }
-                self.factory
-                    .forget_host_key()
-                    .map_err(|e| format!("could not reset the saved host key: {e}"))?;
+                self.forget_pin()?;
                 self.clear_problem(&ProblemId::HostKeyChanged);
                 self.rebuild_backend();
                 self.notice("Accepted the seedbox's new identity".into());
@@ -1102,12 +1202,24 @@ impl<F: BackendFactory> Supervisor<F> {
         self.settings = settings;
         if address_changed {
             // A different server has a different key.
-            let _ = self.store.remove_value(HOST_KEY);
-            let _ = self.store.remove_value(HOST_PUBLIC_KEY);
-            let _ = self.factory.forget_host_key();
+            if let Err(e) = self.forget_pin() {
+                warn!(error = %e, "could not forget the old server's host key");
+            }
         }
         if connection_changed {
+            // Jobs started for the old server or folders stop, and their
+            // results are ignored when they arrive.
+            self.config_generation += 1;
+            let names: Vec<String> = self.running.keys().cloned().collect();
+            for name in &names {
+                self.stop_running(name, StopReason::SettingsChanged);
+            }
+            if let Some(x) = &self.extracting {
+                let _ = x.stop.send(true);
+            }
+            self.extract_queue.clear();
             self.remote = None;
+            self.remote_complete = false;
             self.local.clear();
             self.local_scanned = false;
             self.rebuild_backend();
@@ -1136,7 +1248,61 @@ impl<F: BackendFactory> Supervisor<F> {
 
     /// The seedbox identity saved so far.
     fn pinned(&self) -> PinnedHostKey {
-        pinned_key(&self.store)
+        self.pin.clone()
+    }
+
+    /// Pins the identity a successful scan saw. The first scan pins the
+    /// fingerprint; the public key (for lftp's ssh) is kept only when its
+    /// fingerprint is the pinned one. When the pin changes, the scanner and
+    /// the engine are both rebuilt, so every later connection (a reconnect
+    /// of the scanner included) checks the same key.
+    fn update_pin(&mut self, host_key: Option<String>, host_public_key: Option<String>) {
+        let mut pin = self.pin.clone();
+        if pin.fingerprint.is_none()
+            && let Some(key) = host_key
+        {
+            info!(%key, "pinning the seedbox host key");
+            if let Err(e) = self.store.set_value(HOST_KEY, &key) {
+                self.set_problem(Problem::database(e.to_string()));
+            }
+            pin.fingerprint = Some(key);
+        }
+        if let Some(public) = host_public_key {
+            let candidate = PinnedHostKey {
+                fingerprint: pin.fingerprint.clone(),
+                public_key: Some(public),
+            };
+            match candidate.verified_public_key() {
+                Some(public) if pin.public_key.as_ref() != Some(&public) => {
+                    if let Err(e) = self.store.set_value(HOST_PUBLIC_KEY, &public) {
+                        self.set_problem(Problem::database(e.to_string()));
+                    }
+                    pin.public_key = Some(public);
+                }
+                Some(_) => {}
+                None => warn!("the seedbox's public key doesn't match the pinned fingerprint"),
+            }
+        }
+        if pin != self.pin {
+            self.pin = pin;
+            let backend = self.factory.build(&self.settings, &self.pin);
+            self.engine = Arc::new(backend.engine);
+            if let Some(mut old) = self.lister.replace(backend.lister) {
+                tokio::spawn(async move { old.disconnect().await });
+            }
+        }
+    }
+
+    /// Forgets the seedbox identity (a new server, or a key change the user
+    /// accepted).
+    fn forget_pin(&mut self) -> Result<(), String> {
+        self.pin = PinnedHostKey::default();
+        for key in [HOST_KEY, HOST_PUBLIC_KEY] {
+            self.store.remove_value(key).map_err(|e| e.to_string())?;
+        }
+        self.factory
+            .forget_host_key()
+            .map_err(|e| format!("could not reset the saved host key: {e}"))
     }
 
     fn rebuild_backend(&mut self) {
@@ -1232,12 +1398,14 @@ impl<F: BackendFactory> Supervisor<F> {
                 _ => {}
             }
         }
-        // Items no longer on the seedbox leave the queue.
+        // Items no longer on the seedbox leave the queue, but only when the
+        // last listing was complete: a partial one proves nothing is gone.
         let gone: Vec<String> = self
             .queue
             .iter()
             .filter(|q| {
-                !self.running.contains_key(&q.name)
+                self.remote_complete
+                    && !self.running.contains_key(&q.name)
                     && !self
                         .model_file(&q.name)
                         .is_some_and(ModelFile::exists_remotely)
@@ -1266,6 +1434,7 @@ impl<F: BackendFactory> Supervisor<F> {
         self.running.insert(
             name.clone(),
             Running {
+                config: self.config_generation,
                 stop: None,
                 stop_reason: None,
                 started: now,
@@ -1277,6 +1446,7 @@ impl<F: BackendFactory> Supervisor<F> {
         info!(%name, is_dir, "starting download");
         let engine = self.engine.clone();
         let tx = self.events_tx.clone();
+        let config = self.config_generation;
         tokio::spawn(async move {
             let result = match engine.start(&job).await {
                 Ok(t) => {
@@ -1290,7 +1460,13 @@ impl<F: BackendFactory> Supervisor<F> {
                 }
                 Err(e) => Err(e),
             };
-            let _ = tx.send(Event::Ended { name, result }).await;
+            let _ = tx
+                .send(Event::Ended {
+                    name,
+                    config,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -1324,8 +1500,10 @@ impl<F: BackendFactory> Supervisor<F> {
             return;
         };
         let (stop_tx, stop_rx) = watch::channel(false);
+        let config = self.config_generation;
         self.extracting = Some(Extracting {
             name: name.clone(),
+            config,
             percent: None,
             stop: stop_tx,
         });
@@ -1333,6 +1511,7 @@ impl<F: BackendFactory> Supervisor<F> {
         info!(%name, "extracting");
         let local_root = PathBuf::from(&self.settings.lftp.local_path);
         let out_base = self.extract_out_base();
+        let overwrite = self.settings.controller.extract_overwrite;
         let unpacker = self.unpacker.clone();
         let tx = self.events_tx.clone();
         let progress_tx = tx.clone();
@@ -1346,15 +1525,37 @@ impl<F: BackendFactory> Supervisor<F> {
                 });
             });
             let result = unpacker
-                .unpack(local_root, name.clone(), out_base, progress, stop_rx)
+                .unpack(
+                    local_root,
+                    name.clone(),
+                    out_base,
+                    overwrite,
+                    progress,
+                    stop_rx,
+                )
                 .await;
-            let _ = tx.send(Event::ExtractEnded { name, result }).await;
+            let _ = tx
+                .send(Event::ExtractEnded {
+                    name,
+                    config,
+                    result,
+                })
+                .await;
         });
     }
 
-    fn on_extract_ended(&mut self, name: String, result: Result<(), ExtractError>) {
-        if self.extracting.as_ref().is_some_and(|x| x.name == name) {
+    fn on_extract_ended(&mut self, name: String, config: u64, result: Result<(), ExtractError>) {
+        if self
+            .extracting
+            .as_ref()
+            .is_some_and(|x| x.name == name && x.config == config)
+        {
             self.extracting = None;
+        }
+        if config != self.config_generation {
+            info!(%name, "an extraction from before the settings change ended; ignoring its result");
+            self.dirty = true;
+            return;
         }
         match result {
             Ok(()) => {
@@ -1402,6 +1603,7 @@ impl<F: BackendFactory> Supervisor<F> {
         }
         let path = PathBuf::from(&self.settings.lftp.local_path).join(name);
         let tx = self.events_tx.clone();
+        let config = self.config_generation;
         let name = name.to_owned();
         info!(%name, "deleting local copy");
         tokio::spawn(async move {
@@ -1420,6 +1622,7 @@ impl<F: BackendFactory> Supervisor<F> {
             let _ = tx
                 .send(Event::Deleted {
                     name,
+                    config,
                     on_seedbox: false,
                     result,
                 })
@@ -1440,6 +1643,7 @@ impl<F: BackendFactory> Supervisor<F> {
         // never waits for (or disturbs) a scan.
         let mut lister = self.factory.build(&self.settings, &self.pinned()).lister;
         let tx = self.events_tx.clone();
+        let config = self.config_generation;
         let name = name.to_owned();
         info!(%name, "deleting on the seedbox");
         tokio::spawn(async move {
@@ -1448,6 +1652,7 @@ impl<F: BackendFactory> Supervisor<F> {
             let _ = tx
                 .send(Event::Deleted {
                     name,
+                    config,
                     on_seedbox: true,
                     result,
                 })
@@ -1458,7 +1663,6 @@ impl<F: BackendFactory> Supervisor<F> {
     }
 
     fn on_deleted(&mut self, name: String, on_seedbox: bool, result: Result<(), String>) {
-        self.deleting.remove(&name);
         let place = if on_seedbox {
             "the seedbox"
         } else {
@@ -1758,8 +1962,10 @@ impl<F: BackendFactory> Supervisor<F> {
                         r.stop = Some(stop);
                     }
                 }
-                Ok(Some(Event::Ended { name, .. })) => {
-                    self.running.remove(&name);
+                Ok(Some(Event::Ended { name, config, .. })) => {
+                    if self.running.get(&name).is_some_and(|r| r.config == config) {
+                        self.running.remove(&name);
+                    }
                 }
                 Ok(Some(Event::ExtractEnded { .. })) => self.extracting = None,
                 Ok(Some(_)) => {}

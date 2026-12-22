@@ -5,6 +5,7 @@
 //! stop other sites from framing the UI or loading scripts into it.
 
 mod api;
+pub mod auth;
 mod host;
 pub mod logs;
 
@@ -20,6 +21,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use auth::Auth;
 pub use host::HostCheck;
 pub use logs::{LogBuffer, LogLayer, LogLine};
 
@@ -34,6 +36,8 @@ pub struct AppState {
     pub config_dir: Option<Arc<PathBuf>>,
     /// Which `Host` names are answered (DNS rebinding guard).
     pub hosts: HostCheck,
+    /// The login.
+    pub auth: Auth,
 }
 
 /// The built UI. Missing when only the Rust side was built.
@@ -50,6 +54,7 @@ const NOT_BUILT: &str = "<!doctype html><meta charset=utf-8><title>SeedSync</tit
 pub fn router(state: AppState) -> Router {
     api::routes()
         .fallback(static_file)
+        .layer(middleware::from_fn_with_state(state.clone(), login_guard))
         .layer(middleware::from_fn(guard))
         .layer(middleware::from_fn_with_state(state.clone(), host_guard))
         .with_state(state)
@@ -84,6 +89,33 @@ async fn host_guard(State(s): State<AppState>, req: Request, next: Next) -> Resp
     )
 }
 
+/// Paths anyone may reach: the UI's own files (it shows the login page),
+/// logging in, the login state, and the health check.
+fn is_open(path: &str) -> bool {
+    !path.starts_with("/api/") || matches!(path, "/api/login" | "/api/session")
+}
+
+/// Lets only logged-in requests reach the API.
+async fn login_guard(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if path == "/healthz" || is_open(path) {
+        return next.run(req).await;
+    }
+    let token = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(auth::token_from_cookies);
+    if token.is_some_and(|t| s.auth.check(t)) {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({ "error": "log in first", "login": true })),
+    )
+        .into_response()
+}
+
 /// Serves the web UI until `shutdown` completes.
 pub async fn serve(
     addr: SocketAddr,
@@ -92,9 +124,12 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "web UI listening");
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown)
-        .await
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
 }
 
 /// Refuses cross-site writes and adds security headers.

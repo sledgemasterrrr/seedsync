@@ -10,10 +10,21 @@ use std::future::Future;
 use std::path::PathBuf;
 use tokio::sync::watch;
 
+/// One listing of the seedbox folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// Top-level files and folders, sorted by name.
+    pub files: Vec<ScannedFile>,
+    /// True only when the listing finished cleanly, so a name missing from
+    /// `files` is really gone. A partial listing (some entries unreadable)
+    /// never removes anything.
+    pub complete: bool,
+}
+
 /// Lists the seedbox folder.
 pub trait RemoteLister: Send + 'static {
     /// One scan of the top-level entries.
-    fn scan(&mut self) -> impl Future<Output = Result<Vec<ScannedFile>, RemoteError>> + Send;
+    fn scan(&mut self) -> impl Future<Output = Result<Listing, RemoteError>> + Send;
 
     /// The host key fingerprint seen on the last connection, to pin it.
     fn host_key(&mut self) -> Option<String>;
@@ -31,12 +42,15 @@ pub trait RemoteLister: Send + 'static {
 }
 
 impl RemoteLister for RemoteScanner {
-    async fn scan(&mut self) -> Result<Vec<ScannedFile>, RemoteError> {
+    async fn scan(&mut self) -> Result<Listing, RemoteError> {
         let scan = RemoteScanner::scan(self).await?;
         for w in &scan.warnings {
             tracing::warn!(warning = %w, "remote scan");
         }
-        Ok(scan.files)
+        Ok(Listing {
+            files: scan.files,
+            complete: scan.complete,
+        })
     }
 
     fn host_key(&mut self) -> Option<String> {
@@ -62,12 +76,14 @@ pub type ProgressFn = Box<dyn FnMut(u8) + Send>;
 /// Unpacks downloaded archives. Tests swap in a fake.
 pub trait Unpacker: Send + Sync + 'static {
     /// Extracts the archives of top-level `name` in `local_root` under
-    /// `out_base`, until done or `stop` turns true.
+    /// `out_base`, until done or `stop` turns true. Existing different
+    /// files are only replaced when `overwrite` is on.
     fn unpack(
         &self,
         local_root: PathBuf,
         name: String,
         out_base: PathBuf,
+        overwrite: bool,
         progress: ProgressFn,
         stop: watch::Receiver<bool>,
     ) -> impl Future<Output = Result<(), ExtractError>> + Send;
@@ -84,6 +100,7 @@ impl Unpacker for SevenZipUnpacker {
         local_root: PathBuf,
         name: String,
         out_base: PathBuf,
+        overwrite: bool,
         progress: ProgressFn,
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), ExtractError> {
@@ -96,6 +113,7 @@ impl Unpacker for SevenZipUnpacker {
             detail: e.to_string(),
         })??;
         Extractor::detect()
+            .overwrite(overwrite)
             .extract_all(&jobs, progress, &mut stop)
             .await
     }
@@ -117,6 +135,19 @@ pub struct PinnedHostKey {
     pub fingerprint: Option<String>,
     /// The full public key, written into lftp's `known_hosts`.
     pub public_key: Option<String>,
+}
+
+impl PinnedHostKey {
+    /// The saved public key, but only if it really is the pinned key: its
+    /// own fingerprint must equal the pinned fingerprint. Anything else
+    /// (no pin, a key from another server, a damaged value) gives `None`, so
+    /// lftp's ssh is never told to trust a key the scan didn't check.
+    pub fn verified_public_key(&self) -> Option<String> {
+        let pinned = self.fingerprint.as_deref()?;
+        let key = self.public_key.as_deref()?;
+        (seedsync_remote::public_key_fingerprint(key).as_deref() == Some(pinned))
+            .then(|| key.trim().to_owned())
+    }
 }
 
 /// Builds a backend from settings and the pinned host key (if one was saved).
@@ -165,8 +196,8 @@ impl BackendFactory for LftpBackend {
         let engine = match settings.lftp.transfer_engine {
             TransferEngine::Lftp => {
                 let mut config = LftpConfig::from_settings(settings, self.known_hosts.clone());
-                // Only a key whose fingerprint is pinned is handed on.
-                config.host_key = pinned.fingerprint.as_ref().and(pinned.public_key.clone());
+                // Only a key whose fingerprint is the pinned one is handed on.
+                config.host_key = pinned.verified_public_key();
                 AnyEngine::Lftp(LftpEngine::new(config))
             }
             // Same login and the same pinned host key as the seedbox scan.

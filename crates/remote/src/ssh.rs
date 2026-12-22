@@ -178,6 +178,15 @@ impl client::Handler for Handler {
     }
 }
 
+/// The `SHA256:...` fingerprint of an OpenSSH public key line
+/// (`ssh-ed25519 AAAA...`), or `None` if it does not parse. Used to check
+/// that a saved public key really is the pinned one before trusting it.
+pub fn public_key_fingerprint(openssh: &str) -> Option<String> {
+    russh::keys::PublicKey::from_openssh(openssh.trim())
+        .ok()
+        .map(|k| k.fingerprint(HashAlg::Sha256).to_string())
+}
+
 /// An SSH connection that is opened when first needed and reopened after it
 /// breaks.
 pub struct SshClient {
@@ -605,6 +614,23 @@ mod tests {
             "{:?}",
             c.preferred.cipher
         );
+    }
+
+    /// Matches `ssh-keygen -lf key.pub -E sha256` for the same key.
+    #[test]
+    fn fingerprint_of_a_public_key_line() {
+        let line =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPe7a8CXyCuRiHah+8O0+sEkfW7YscvvreugN9RMwkYy";
+        assert_eq!(
+            public_key_fingerprint(line).as_deref(),
+            Some("SHA256:CUQjfaMYilS+QcHyMCHx8TkCIP1kRUIldVH1He7fpdM")
+        );
+        assert_eq!(
+            public_key_fingerprint(&format!("  {line} comment\n")).as_deref(),
+            Some("SHA256:CUQjfaMYilS+QcHyMCHx8TkCIP1kRUIldVH1He7fpdM")
+        );
+        assert_eq!(public_key_fingerprint("ssh-ed25519 not-base64"), None);
+        assert_eq!(public_key_fingerprint(""), None);
     }
 
     #[test]

@@ -8,8 +8,8 @@ use seedsync_extract::ExtractError;
 use seedsync_remote::RemoteError;
 use seedsync_store::Store;
 use seedsync_supervisor::{
-    Backend, BackendFactory, FixAction, PinnedHostKey, ProblemId, ProgressFn, RemoteLister,
-    RemoteState, Snapshot, SupervisorConfig, SupervisorHandle, Unpacker, spawn,
+    Backend, BackendFactory, FixAction, Listing, PinnedHostKey, ProblemId, ProgressFn,
+    RemoteLister, RemoteState, Snapshot, SupervisorConfig, SupervisorHandle, Unpacker, spawn,
 };
 use seedsync_transfer::{
     Engine, StopHandle, Transfer, TransferError, TransferErrorKind as K, TransferJob,
@@ -31,6 +31,9 @@ enum Plan {
     Fail(K),
     /// Write nothing and wait until stopped.
     Hang,
+    /// Wait until stopped, then finish anyway (a download that completes
+    /// just as it is told to stop).
+    FinishAfterStop,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -41,6 +44,8 @@ enum Unpack {
     Fail(fn() -> ExtractError),
     /// Wait until stopped.
     Hang,
+    /// Wait until stopped, then report success anyway.
+    FinishAfterStop,
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +64,16 @@ struct World {
     max_unpacking: usize,
     deleted_remote: Vec<String>,
     engines_used: Vec<TransferEngine>,
+    /// The host key the fake seedbox shows (`SHA256:fake` when unset).
+    host_key: Option<String>,
+    /// Its public key line, if any.
+    host_public_key: Option<String>,
+    /// The pinned fingerprint each scan ran with.
+    scan_pins: Vec<Option<String>>,
+    /// The pin each backend was built with.
+    builds: Vec<PinnedHostKey>,
+    /// Report listings as partial (some entries unreadable).
+    partial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -92,20 +107,35 @@ impl Fake {
 }
 
 #[derive(Debug)]
-struct FakeLister(Fake);
+struct FakeLister(Fake, PinnedHostKey);
 
 impl RemoteLister for FakeLister {
-    async fn scan(&mut self) -> Result<Vec<ScannedFile>, RemoteError> {
+    async fn scan(&mut self) -> Result<Listing, RemoteError> {
         self.0.with(|w| {
             w.scans += 1;
+            w.scan_pins.push(self.1.fingerprint.clone());
             match w.remote_error {
                 Some(make) => Err(make()),
-                None => Ok(w.remote.clone()),
+                None => {
+                    let mut files = w.remote.clone();
+                    files.sort_by(|a, b| a.name.cmp(&b.name));
+                    Ok(Listing {
+                        files,
+                        complete: !w.partial,
+                    })
+                }
             }
         })
     }
     fn host_key(&mut self) -> Option<String> {
-        Some("SHA256:fake".into())
+        Some(
+            self.0
+                .with(|w| w.host_key.clone())
+                .unwrap_or_else(|| "SHA256:fake".into()),
+        )
+    }
+    fn host_public_key(&mut self) -> Option<String> {
+        self.0.with(|w| w.host_public_key.clone())
     }
     async fn disconnect(&mut self) {}
     async fn delete(&mut self, name: &str) -> Result<(), RemoteError> {
@@ -126,6 +156,7 @@ impl Unpacker for FakeUnpacker {
         _local_root: PathBuf,
         name: String,
         out_base: PathBuf,
+        _overwrite: bool,
         mut progress: ProgressFn,
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), ExtractError> {
@@ -147,14 +178,18 @@ impl Unpacker for FakeUnpacker {
                 Ok(())
             }
             Unpack::Fail(make) => Err(make()),
-            Unpack::Hang => {
+            Unpack::Hang | Unpack::FinishAfterStop => {
                 progress(10);
                 while !*stop.borrow() {
                     if stop.changed().await.is_err() {
                         break;
                     }
                 }
-                Err(ExtractError::Stopped)
+                if matches!(plan, Unpack::Hang) {
+                    Err(ExtractError::Stopped)
+                } else {
+                    Ok(())
+                }
             }
         };
         self.0.with(|w| w.unpacking_now -= 1);
@@ -225,16 +260,20 @@ impl Transfer for FakeTransfer {
                 kind,
                 message: format!("scripted {kind:?}"),
             }),
-            Plan::Hang => {
+            Plan::Hang | Plan::FinishAfterStop => {
                 while !*self.stop_rx.borrow() {
                     if self.stop_rx.changed().await.is_err() {
                         break;
                     }
                 }
-                Err(TransferError {
-                    kind: K::Stopped,
-                    message: "stopped".into(),
-                })
+                if matches!(self.plan, Plan::Hang) {
+                    Err(TransferError {
+                        kind: K::Stopped,
+                        message: "stopped".into(),
+                    })
+                } else {
+                    Ok(())
+                }
             }
         };
         self.world.with(|w| w.running_now -= 1);
@@ -258,10 +297,11 @@ impl BackendFactory for Fake {
     type Engine = FakeEngine;
     type Lister = FakeLister;
     type Unpacker = FakeUnpacker;
-    fn build(&self, settings: &Settings, _: &PinnedHostKey) -> Backend<FakeEngine, FakeLister> {
+    fn build(&self, settings: &Settings, pin: &PinnedHostKey) -> Backend<FakeEngine, FakeLister> {
+        self.with(|w| w.builds.push(pin.clone()));
         Backend {
             engine: FakeEngine(self.clone(), settings.lftp.transfer_engine),
-            lister: FakeLister(self.clone()),
+            lister: FakeLister(self.clone(), pin.clone()),
         }
     }
     fn forget_host_key(&self) -> std::io::Result<()> {
@@ -696,6 +736,147 @@ async fn changed_host_key_needs_the_user_to_accept() {
     h.shutdown().await;
 }
 
+/// An OpenSSH key line and its `ssh-keygen -lf` fingerprint.
+const KEY_LINE: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPe7a8CXyCuRiHah+8O0+sEkfW7YscvvreugN9RMwkYy";
+const KEY_FP: &str = "SHA256:CUQjfaMYilS+QcHyMCHx8TkCIP1kRUIldVH1He7fpdM";
+
+/// Review finding: after the first pin only the engine was rebuilt, so the
+/// scanner reconnected unpinned. Every scan after the first must run with
+/// the pin, and the engine gets the matching public key.
+#[tokio::test]
+async fn first_pin_applies_to_the_scanner_and_the_engine() {
+    let env = Env::new();
+    env.fake.with(|w| {
+        w.host_key = Some(KEY_FP.into());
+        w.host_public_key = Some(KEY_LINE.into());
+    });
+    let h = env.start();
+    wait_for(&h, "connected", |s| s.remote == RemoteState::Connected).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while env.fake.with(|w| w.scans) < 4 {
+        assert!(tokio::time::Instant::now() < deadline, "no more scans");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    h.shutdown().await;
+    let (pins, builds) = env.fake.with(|w| (w.scan_pins.clone(), w.builds.clone()));
+    assert_eq!(pins[0], None, "the very first scan has nothing to pin yet");
+    assert!(
+        pins[1..].iter().all(|p| p.as_deref() == Some(KEY_FP)),
+        "later scans must be pinned: {pins:?}"
+    );
+    let last = builds.last().unwrap();
+    assert_eq!(last.fingerprint.as_deref(), Some(KEY_FP));
+    assert_eq!(last.verified_public_key().as_deref(), Some(KEY_LINE));
+
+    // A restart loads the same pin for the first scan.
+    let h = env.start();
+    wait_for(&h, "connected", |s| s.remote == RemoteState::Connected).await;
+    h.shutdown().await;
+    let first_after_restart = env.fake.with(|w| w.scan_pins[pins.len()].clone());
+    assert_eq!(first_after_restart.as_deref(), Some(KEY_FP));
+}
+
+/// A public key whose fingerprint isn't the pinned one is never saved or
+/// handed to lftp.
+#[tokio::test]
+async fn public_key_that_does_not_match_the_pin_is_ignored() {
+    let env = Env::new();
+    env.fake.with(|w| {
+        w.host_key = Some("SHA256:someone-else".into());
+        w.host_public_key = Some(KEY_LINE.into());
+    });
+    let h = env.start();
+    wait_for(&h, "connected", |s| s.remote == RemoteState::Connected).await;
+    h.shutdown().await;
+    let builds = env.fake.with(|w| w.builds.clone());
+    assert!(builds.iter().all(|b| b.public_key.is_none()), "{builds:?}");
+    let (store, _) = Store::open(&env.config_dir).unwrap();
+    assert_eq!(
+        store.value("remote_host_key").unwrap().as_deref(),
+        Some("SHA256:someone-else")
+    );
+    assert_eq!(store.value("remote_host_public_key").unwrap(), None);
+}
+
+#[test]
+fn verified_public_key_needs_a_matching_pin() {
+    let pin = |fp: Option<&str>, key: Option<&str>| PinnedHostKey {
+        fingerprint: fp.map(Into::into),
+        public_key: key.map(Into::into),
+    };
+    assert_eq!(
+        pin(Some(KEY_FP), Some(KEY_LINE))
+            .verified_public_key()
+            .as_deref(),
+        Some(KEY_LINE)
+    );
+    assert_eq!(pin(None, Some(KEY_LINE)).verified_public_key(), None);
+    assert_eq!(
+        pin(Some("SHA256:x"), Some(KEY_LINE)).verified_public_key(),
+        None
+    );
+    assert_eq!(
+        pin(Some(KEY_FP), Some("garbage")).verified_public_key(),
+        None
+    );
+    assert_eq!(pin(Some(KEY_FP), None).verified_public_key(), None);
+}
+
+/// Review finding 5: a partial listing that misses a queued item must not
+/// drop it from the queue or make it look deleted; a complete one does.
+#[tokio::test]
+async fn partial_listing_never_drops_queued_items() {
+    let env = Env::new();
+    env.fake
+        .set_remote(vec![file("keep", 10), file("other", 5)]);
+    // Downloads hang so "keep" stays queued behind a full slot.
+    env.fake.plan("other", &[Plan::Hang]);
+    env.fake.plan("keep", &[Plan::Hang]);
+    let mut s = settings(&env.local);
+    s.lftp.num_max_parallel_downloads = nz(1);
+    s.autoqueue.enabled = false;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    let h = env.start();
+    wait_for(&h, "listed", |s| state(s, "keep").is_some()).await;
+    h.command("other", Command::Queue).await.unwrap();
+    h.command("keep", Command::Queue).await.unwrap();
+    wait_for(&h, "both queued", |s| s.queue.len() == 2).await;
+
+    // The seedbox listing now skips "keep" and says it is partial.
+    env.fake.with(|w| {
+        w.partial = true;
+        w.remote.retain(|f| f.name != "keep");
+    });
+    let scans = env.fake.with(|w| w.scans);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while env.fake.with(|w| w.scans) < scans + 3 {
+        assert!(tokio::time::Instant::now() < deadline, "no more scans");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let snap = h.snapshot();
+    assert!(
+        snap.queue.iter().any(|q| q.name == "keep"),
+        "{:#?}",
+        snap.queue
+    );
+    assert!(
+        state(&snap, "keep").is_some(),
+        "kept from the last full listing"
+    );
+
+    // A complete listing without it really is gone.
+    env.fake.with(|w| w.partial = false);
+    wait_for(&h, "dropped after a complete listing", |s| {
+        !s.queue.iter().any(|q| q.name == "keep")
+    })
+    .await;
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn full_disk_pauses_then_resumes() {
     let env = Env::new();
@@ -757,6 +938,63 @@ async fn stalled_download_is_restarted() {
             .any(|n| n.text.contains("stopped making progress"))
     );
     h.shutdown().await;
+}
+
+/// Review finding 6: a download or extraction from before a server or
+/// folder change that finishes afterwards must not write into the new
+/// setup's history.
+#[tokio::test]
+async fn results_from_before_a_settings_change_are_ignored() {
+    let env = Env::new();
+    env.fake
+        .set_remote(vec![file("old.bin", 10), file("old.rar", 10)]);
+    env.fake.plan("old.bin", &[Plan::FinishAfterStop]);
+    env.fake.plan_unpack("old.rar", &[Unpack::FinishAfterStop]);
+    let mut s = settings(&env.local);
+    s.autoqueue.enabled = false;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    std::fs::write(env.local.join("old.rar"), vec![0u8; 10]).unwrap();
+    let h = env.start();
+    wait_for(&h, "listed", |s| state(s, "old.bin").is_some()).await;
+    h.command("old.bin", Command::Queue).await.unwrap();
+    h.command("old.rar", Command::Extract).await.unwrap();
+    wait_for(&h, "running", |s| {
+        s.queue.iter().any(|q| q.running) && state(s, "old.rar") == Some(FileState::Extracting)
+    })
+    .await;
+
+    // Point at another server: both jobs are stopped, and finish "fine".
+    let new_local = env.local.parent().unwrap().join("downloads2");
+    std::fs::create_dir_all(&new_local).unwrap();
+    s.lftp.remote_address = "other.test".into();
+    s.lftp.local_path = new_local.to_string_lossy().into_owned();
+    env.fake.set_remote(vec![file("new.bin", 3)]);
+    h.update_settings(s).await.unwrap();
+    wait_for(&h, "old jobs gone", |s| {
+        !s.queue.iter().any(|q| q.running) && s.files.iter().all(|f| f.name != "old.bin")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let snap = h.snapshot();
+    h.shutdown().await;
+
+    let (store, _) = Store::open(&env.config_dir).unwrap();
+    let history = store.download_history().unwrap();
+    assert!(!history.contains_key("old.bin"), "{history:?}");
+    let extracted = store.files(seedsync_store::FileList::Extracted).unwrap();
+    assert!(!extracted.contains("old.rar"), "{extracted:?}");
+    assert!(
+        !snap
+            .notices
+            .iter()
+            .any(|n| n.text.contains("Downloaded 'old.bin'")
+                || n.text.contains("Extracted 'old.rar'")),
+        "{:#?}",
+        snap.notices
+    );
 }
 
 #[tokio::test]
@@ -1240,5 +1478,48 @@ async fn extraction_error_goes_away_with_the_file() {
         state(s, "f.zip") == Some(FileState::Deleted) && s.extractions.is_empty()
     })
     .await;
+    h.shutdown().await;
+}
+
+/// dot's review: a partial listing that skips a file inside a folder must
+/// not make the folder look complete (or smaller) than the last full one.
+#[tokio::test]
+async fn partial_listing_inside_a_folder_keeps_the_children_it_missed() {
+    let env = Env::new();
+    env.fake.set_remote(vec![ScannedFile::dir(
+        "Show",
+        Some(1),
+        vec![file("e1", 5), file("e2", 5)],
+    )]);
+    let mut s = settings(&env.local);
+    s.autoqueue.enabled = false;
+    {
+        let (mut store, _) = Store::open(&env.config_dir).unwrap();
+        store.save_settings(&s).unwrap();
+    }
+    std::fs::create_dir_all(env.local.join("Show")).unwrap();
+    std::fs::write(env.local.join("Show/e1"), vec![0u8; 5]).unwrap();
+    let h = env.start();
+    wait_for(&h, "listed", |s| {
+        state(s, "Show") == Some(FileState::Default)
+    })
+    .await;
+
+    // The next listing can't read e2 and says it is partial.
+    env.fake.with(|w| {
+        w.partial = true;
+        w.remote = vec![ScannedFile::dir("Show", Some(1), vec![file("e1", 5)])];
+    });
+    let scans = env.fake.with(|w| w.scans);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while env.fake.with(|w| w.scans) < scans + 3 {
+        assert!(tokio::time::Instant::now() < deadline, "no more scans");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let snap = h.snapshot();
+    let show = snap.files.iter().find(|f| f.name == "Show").unwrap();
+    assert_eq!(show.state, FileState::Default, "must not look downloaded");
+    assert_eq!(show.remote_size, Some(10));
+    assert!(show.children.iter().any(|c| c.name == "e2"));
     h.shutdown().await;
 }

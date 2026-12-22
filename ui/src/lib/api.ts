@@ -15,6 +15,12 @@ export class ApiError extends Error {
 
 const TIMEOUT_MS = 20_000;
 
+/** Called when the server says this browser isn't logged in (any more). */
+let loginNeeded: () => void = () => {};
+export function onLoginNeeded(f: () => void) {
+  loginNeeded = f;
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
@@ -45,6 +51,9 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   } catch {
     data = text;
   }
+  if (res.status === 401 && data && typeof data === "object" && "login" in data) {
+    loginNeeded();
+  }
   if (!res.ok) {
     const msg =
       data && typeof data === "object" && "error" in data && typeof data.error === "string"
@@ -57,7 +66,18 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 const seg = encodeURIComponent;
 
+export interface Session {
+  logged_in: boolean;
+  temporary: boolean;
+}
+
 export const api = {
+  session: () => request<Session>("GET", "/api/session"),
+  login: (password: string) =>
+    request<{ ok: true; temporary: boolean }>("POST", "/api/login", { password }),
+  logout: () => request<{ ok: true }>("POST", "/api/logout"),
+  changePassword: (current: string, next: string) =>
+    request<{ ok: true }>("POST", "/api/password", { current, new: next }),
   about: () => request<About>("GET", "/api/about"),
   logs: (after = 0) => request<LogLine[]>("GET", `/api/logs?after=${after}`),
   settings: () => request<SettingsResponse>("GET", "/api/settings"),

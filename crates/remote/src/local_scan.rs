@@ -97,7 +97,9 @@ impl LocalScanner {
                 }
             };
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(LFTP_STATUS_SUFFIX) {
+            if name.ends_with(LFTP_STATUS_SUFFIX) || name.starts_with(seedsync_core::STAGING_PREFIX)
+            {
+                // lftp's progress files, and extractions not yet in place.
                 continue;
             }
             let shown = match &self.temp_suffix {
@@ -268,6 +270,24 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Extractions not yet moved into place, and native-engine source
+    /// records, are never listed.
+    #[test]
+    fn work_files_are_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        fs::create_dir_all(r.join(".seedsync-extract-1-0/src")).unwrap();
+        write(&r.join(".seedsync-extract-1-0/src/a.bin"), 5);
+        write(&r.join(".seedsync-source-x.bin.lftp-pget-status"), 5);
+        fs::create_dir_all(r.join("Show/.seedsync-extract-2-0")).unwrap();
+        write(&r.join("Show/e01.mkv"), 3);
+        let scan = LocalScanner::new(r, false).scan().unwrap();
+        let names: Vec<_> = scan.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Show"]);
+        assert_eq!(scan.files[0].children.len(), 1);
+        assert_eq!(scan.files[0].size, 3);
     }
 
     #[test]

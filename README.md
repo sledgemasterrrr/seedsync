@@ -34,6 +34,8 @@ plainly what it can't.
   SeedSync's own segmented SFTP downloader. Both resume partial downloads,
   even each other's. `seedsync benchmark` tells you which is faster on your
   seedbox.
+- **Password-protected web page.** One password, made up on first start
+  or set by you, with lock-out after repeated wrong guesses.
 - **Auto-queue** with the same patterns as v0.8.6 (`show.s01` or
   `*.1080p.*`), or everything new.
 - **Never downloads twice.** Files you already got and then moved or deleted
@@ -63,9 +65,11 @@ plainly what it can't.
 
 2. In the **Docker** tab choose **Add Container**, then pick
    **SeedSync-Revamped** from the **Template** list.
-3. Check **Appdata** (`/config`) and **Downloads** (`/downloads`), then
-   **Apply**.
-4. Open the web UI from the container's menu and fill in **Settings**.
+3. Check **Appdata** (`/config`) and **Downloads** (`/downloads`),
+   optionally choose a **Web UI password**, then **Apply**.
+4. Open the web UI from the container's menu and log in with the password
+   printed in the container's **Logs** (or set **Web UI password** in step
+   3). Then fill in **Settings**.
 
 ### Docker
 
@@ -78,7 +82,9 @@ docker run -d --name seedsync --restart unless-stopped \
   ghcr.io/sledgemasterrrr/seedsync-revamped:latest
 ```
 
-Then open `http://<server>:8800` and fill in **Settings**: the seedbox
+Then open `http://<server>:8800`, log in with the password from
+`docker logs seedsync` (or add `-e SEEDSYNC_WEB_PASSWORD=...`), and fill in
+**Settings**: the seedbox
 address, user name, password or SSH key, and the seedbox folder to watch.
 The image runs on amd64 and arm64.
 
@@ -97,7 +103,7 @@ releases of Ubuntu and Debian ship an lftp with SFTP bugs, so use Docker
 there.
 
 [docs/install.md](docs/install.md) has the details: every Docker option, SSH
-key login, reverse proxies, and the service on Debian.
+key login, logging in, reverse proxies, and the service on Debian.
 
 ## Coming from SeedSync 0.8.6
 

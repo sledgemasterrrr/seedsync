@@ -2,7 +2,32 @@
   import { api, ApiError } from "../lib/api";
   import Icon from "../lib/Icon.svelte";
   import { GROUPS, type Field } from "../lib/settingsMeta";
-  import { toast } from "../lib/state.svelte";
+  import { auth, logOut, toast } from "../lib/state.svelte";
+
+  let pwCurrent = $state("");
+  let pwNew = $state("");
+  let pwAgain = $state("");
+  let pwBusy = $state(false);
+  let pwError = $state<string | null>(null);
+
+  async function changePassword(e: SubmitEvent) {
+    e.preventDefault();
+    pwError = null;
+    if (pwNew !== pwAgain) {
+      pwError = "The two new passwords don't match.";
+      return;
+    }
+    pwBusy = true;
+    try {
+      await api.changePassword(pwCurrent, pwNew);
+      pwCurrent = pwNew = pwAgain = "";
+      auth.temporary = false;
+      toast("ok", "Password changed. Other browsers have to log in again.");
+    } catch (err) {
+      pwError = err instanceof Error ? err.message : String(err);
+    }
+    pwBusy = false;
+  }
 
   const id = (f: { section: string; key: string }) => `${f.section}.${f.key}`;
 
@@ -181,12 +206,58 @@
   <p class="muted">Loading settings…</p>
 {/if}
 
+<form class="pwform" onsubmit={changePassword} id="login">
+  <section class="card group">
+    <div class="intro">
+      <h2>Login</h2>
+      <p class="muted">The password for this page. Changing it logs out every other browser.</p>
+    </div>
+    <div class="fields">
+      {#if auth.temporary}
+        <p class="notice warn"><Icon name="alert" />You're still using the password SeedSync made up. Pick your own.</p>
+      {/if}
+      <!-- A hidden user name helps password managers file the password. -->
+      <input type="text" name="username" value="seedsync" autocomplete="username" hidden readonly />
+      <div class="field">
+        <label for="pw-current" class="label">Current password</label>
+        <input id="pw-current" type="password" autocomplete="current-password" required bind:value={pwCurrent} />
+      </div>
+      <div class="field">
+        <label for="pw-new" class="label">New password</label>
+        <input id="pw-new" type="password" autocomplete="new-password" minlength="8" required bind:value={pwNew} />
+        <p class="help">At least 8 characters.</p>
+      </div>
+      <div class="field">
+        <label for="pw-again" class="label">New password again</label>
+        <input id="pw-again" type="password" autocomplete="new-password" minlength="8" required bind:value={pwAgain} />
+      </div>
+      {#if pwError}<p class="error" role="alert">{pwError}</p>{/if}
+      <div class="row">
+        <button class="primary" disabled={pwBusy}>{pwBusy ? "Saving…" : "Change password"}</button>
+        <button type="button" onclick={() => void logOut()}>Log out</button>
+      </div>
+    </div>
+  </section>
+</form>
+
 <style>
   form {
     display: grid;
     gap: 16px;
     max-width: 980px;
     padding-bottom: 80px;
+  }
+  form:not(.pwform) {
+    padding-bottom: 16px;
+  }
+  .pwform {
+    margin-top: 16px;
+    padding-bottom: 80px;
+  }
+  .row {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
   }
   .notice {
     display: flex;

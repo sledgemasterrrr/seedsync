@@ -58,7 +58,121 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/fix", post(fix))
         .route("/api/autoqueue/patterns", post(add_pattern))
         .route("/api/autoqueue/patterns/{pattern}", delete(remove_pattern))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/session", get(session))
+        .route("/api/password", post(change_password))
         .route("/healthz", get(health))
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    password: String,
+}
+
+/// True when a reverse proxy says the page was opened over HTTPS, so the
+/// cookie gets `Secure`.
+fn over_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+}
+
+type Peer = axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>;
+
+/// The caller's address (unknown in tests that skip the TCP layer).
+fn client_ip(peer: Option<&Peer>) -> std::net::IpAddr {
+    peer.map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |p| {
+        p.0.0.ip()
+    })
+}
+
+async fn login(
+    State(s): State<AppState>,
+    peer: Option<Peer>,
+    headers: HeaderMap,
+    Json(body): Json<LoginBody>,
+) -> Response {
+    let ip = client_ip(peer.as_ref());
+    match s.auth.login(ip, body.password).await {
+        Ok(token) => (
+            [(
+                header::SET_COOKIE,
+                crate::auth::session_cookie(&token, over_https(&headers)),
+            )],
+            Json(json!({ "ok": true, "temporary": s.auth.is_temporary() })),
+        )
+            .into_response(),
+        Err(crate::auth::LoginError::Wrong) => {
+            tracing::warn!(%ip, "wrong web UI password");
+            ApiError(StatusCode::UNAUTHORIZED, "wrong password".into()).into_response()
+        }
+        Err(crate::auth::LoginError::LockedOut(wait)) => {
+            let minutes = wait.as_secs().div_ceil(60).max(1);
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, wait.as_secs().max(1).to_string())],
+                Json(json!({ "error": format!(
+                    "too many wrong passwords; try again in {minutes} minute{}",
+                    if minutes == 1 { "" } else { "s" }
+                ) })),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn session_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::auth::token_from_cookies)
+}
+
+async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(t) = session_token(&headers) {
+        s.auth.logout(t);
+    }
+    (
+        [(header::SET_COOKIE, crate::auth::clear_cookie())],
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+async fn session(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let logged_in = session_token(&headers).is_some_and(|t| s.auth.check(t));
+    Json(json!({
+        "logged_in": logged_in,
+        "temporary": logged_in && s.auth.is_temporary(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct PasswordBody {
+    current: String,
+    new: String,
+}
+
+async fn change_password(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordBody>,
+) -> ApiResult {
+    let hash = s
+        .auth
+        .new_hash(body.current, body.new)
+        .await
+        .map_err(ApiError::bad)?;
+    s.supervisor
+        .save_web_password(hash.clone())
+        .await
+        .map_err(ApiError::bad)?;
+    s.auth.set_hash(hash, session_token(&headers));
+    tracing::info!("web UI password changed; other sessions logged out");
+    ok()
 }
 
 /// Refuses cross-site requests that change things. Browsers always send
@@ -270,6 +384,10 @@ async fn test_connection(
     Json(patch): Json<SettingsPatch>,
 ) -> ApiResult<Response> {
     let current = s.supervisor.settings().await.map_err(ApiError::bad)?;
+    let current_server = (
+        current.lftp.remote_address.clone(),
+        current.lftp.remote_port,
+    );
     let settings = match apply_patch(current, &patch) {
         Ok(v) => v,
         Err(errors) => {
@@ -289,6 +407,16 @@ async fn test_connection(
     }
     let mut target = seedsync_remote::SshTarget::from_settings(&settings);
     target.connect_timeout = Duration::from_secs(15);
+    // Same server as the saved settings: check it against the pinned key,
+    // exactly like the scanner does. A new address has no pin yet.
+    if same_server(&current_server, &settings) {
+        target.pinned_host_key = s
+            .supervisor
+            .pinned_host_key()
+            .await
+            .map_err(ApiError::bad)?
+            .fingerprint;
+    }
     let mut scanner = seedsync_remote::RemoteScanner::new(
         seedsync_remote::SshClient::new(target),
         settings.lftp.remote_path.clone(),
@@ -308,6 +436,13 @@ async fn test_connection(
         }
     };
     Ok(Json(body).into_response())
+}
+
+/// True when `settings` point at the same seedbox (address and port) as
+/// the saved ones, so the saved host key applies. Same rule the supervisor
+/// uses to drop the pin when the server changes.
+fn same_server(saved: &(String, std::num::NonZeroU16), settings: &Settings) -> bool {
+    saved.0 == settings.lftp.remote_address && saved.1 == settings.lftp.remote_port
 }
 
 async fn file_command(

@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use seedsync_core::Settings;
 use seedsync_store::Store;
 use seedsync_supervisor::{LftpBackend, SupervisorConfig, SupervisorHandle};
-use seedsync_web::{AppState, HostCheck, LogBuffer, router};
+use seedsync_web::{AppState, Auth, HostCheck, LogBuffer, router};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,15 +22,33 @@ struct App {
     router: Router,
     supervisor: SupervisorHandle,
     logs: LogBuffer,
+    /// `Cookie` header of a logged-in session, sent with every request.
+    cookie: String,
     _dir: TempDir,
 }
 
-fn app_with(settings: Option<Settings>) -> App {
+const PASSWORD: &str = "test password 123";
+
+/// One hash for all tests: Argon2 is slow on purpose.
+fn test_hash() -> String {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| seedsync_web::auth::hash_password(PASSWORD).unwrap())
+        .clone()
+}
+
+async fn app_with(settings: Option<Settings>) -> App {
+    app_with_store(|store| {
+        if let Some(s) = settings {
+            store.save_settings(&s).unwrap();
+        }
+    })
+    .await
+}
+
+async fn app_with_store(prepare: impl FnOnce(&mut Store)) -> App {
     let dir = tempfile::tempdir().unwrap();
     let (mut store, _) = Store::open(dir.path()).unwrap();
-    if let Some(s) = settings {
-        store.save_settings(&s).unwrap();
-    }
+    prepare(&mut store);
     let supervisor = seedsync_supervisor::spawn(
         store,
         LftpBackend {
@@ -44,17 +62,37 @@ fn app_with(settings: Option<Settings>) -> App {
         logs: logs.clone(),
         config_dir: Some(Arc::new(dir.path().to_path_buf())),
         hosts: HostCheck::default(),
+        auth: Auth::new(test_hash(), false),
     });
-    App {
+    let mut app = App {
         router,
         supervisor,
         logs,
+        cookie: String::new(),
         _dir: dir,
-    }
+    };
+    app.cookie = login_cookie(&app.router).await;
+    app
 }
 
-fn app() -> App {
-    app_with(None)
+/// Logs in and returns the `Cookie` header to send.
+async fn login_cookie(router: &Router) -> String {
+    let res = router
+        .clone()
+        .oneshot(json_req(
+            "POST",
+            "/api/login",
+            &json!({ "password": PASSWORD }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let set = res.headers()[header::SET_COOKIE].to_str().unwrap();
+    set.split(';').next().unwrap().to_owned()
+}
+
+async fn app() -> App {
+    app_with(None).await
 }
 
 /// Settings that pass validation but point at a closed local port.
@@ -73,7 +111,11 @@ fn saved_settings() -> Settings {
     s
 }
 
-async fn send(app: &App, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+async fn send(app: &App, mut req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    if !req.headers().contains_key(header::COOKIE) {
+        req.headers_mut()
+            .insert(header::COOKIE, app.cookie.parse().unwrap());
+    }
     let res = app.router.clone().oneshot(req).await.unwrap();
     let status = res.status();
     let headers = res.headers().clone();
@@ -103,7 +145,7 @@ async fn call(app: &App, method: &str, path: &str, body: Value) -> (StatusCode, 
 
 #[tokio::test]
 async fn status_reports_setup_needed_on_a_fresh_install() {
-    let app = app();
+    let app = app().await;
     let mut tries = 0;
     loop {
         let (s, body) = get(&app, "/api/status").await;
@@ -121,7 +163,7 @@ async fn status_reports_setup_needed_on_a_fresh_install() {
 
 #[tokio::test]
 async fn health_check_follows_the_supervisor() {
-    let app = app();
+    let app = app().await;
     let (s, _, b) = send(&app, Request::get("/healthz").body(Body::empty()).unwrap()).await;
     assert_eq!((s, b.as_slice()), (StatusCode::OK, &b"ok"[..]));
     app.supervisor.shutdown().await;
@@ -131,7 +173,7 @@ async fn health_check_follows_the_supervisor() {
 
 #[tokio::test]
 async fn writes_from_another_site_are_refused() {
-    let app = app();
+    let app = app().await;
     let mut req = json_req("POST", "/api/autoqueue/patterns", &json!({"pattern": "x"}));
     req.headers_mut()
         .insert(header::ORIGIN, "https://evil.example".parse().unwrap());
@@ -153,7 +195,7 @@ async fn writes_from_another_site_are_refused() {
 /// request then looks same-origin, so only the Host name gives it away.
 #[tokio::test]
 async fn requests_for_unknown_host_names_are_refused() {
-    let app = app();
+    let app = app().await;
     let rebound = |method: &str, path: &str, body: &Value| {
         let mut req = json_req(method, path, body);
         req.headers_mut()
@@ -205,7 +247,7 @@ async fn requests_for_unknown_host_names_are_refused() {
 
 #[tokio::test]
 async fn writes_must_be_json() {
-    let app = app();
+    let app = app().await;
     // What a plain HTML form would send.
     let req = Request::post("/api/fix")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -223,7 +265,7 @@ async fn writes_must_be_json() {
 
 #[tokio::test]
 async fn every_response_has_security_headers() {
-    let app = app();
+    let app = app().await;
     for path in ["/", "/api/status", "/does/not/exist.js"] {
         let (_, h, _) = send(&app, Request::get(path).body(Body::empty()).unwrap()).await;
         let csp = h[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
@@ -237,7 +279,7 @@ async fn every_response_has_security_headers() {
 
 #[tokio::test]
 async fn ui_routes_fall_back_to_index_but_missing_files_and_api_are_404() {
-    let app = app();
+    let app = app().await;
     let (s, h, b) = send(&app, Request::get("/").body(Body::empty()).unwrap()).await;
     assert_eq!(s, StatusCode::OK);
     assert!(
@@ -263,7 +305,7 @@ async fn ui_routes_fall_back_to_index_but_missing_files_and_api_are_404() {
 
 #[tokio::test]
 async fn settings_never_reveal_the_password() {
-    let app = app_with(Some(saved_settings()));
+    let app = app_with(Some(saved_settings())).await;
     let (s, body) = get(&app, "/api/settings").await;
     assert_eq!(s, StatusCode::OK);
     assert!(!body.to_string().contains("hunter2"), "{body}");
@@ -284,7 +326,7 @@ async fn settings_never_reveal_the_password() {
 
 #[tokio::test]
 async fn saving_settings_keeps_the_password_when_left_empty() {
-    let app = app_with(Some(saved_settings()));
+    let app = app_with(Some(saved_settings())).await;
     let (s, _) = call(
         &app,
         "PUT",
@@ -301,7 +343,7 @@ async fn saving_settings_keeps_the_password_when_left_empty() {
 
 #[tokio::test]
 async fn invalid_settings_are_rejected_field_by_field_and_nothing_changes() {
-    let app = app_with(Some(saved_settings()));
+    let app = app_with(Some(saved_settings())).await;
     let (s, body) = call(
         &app,
         "PUT",
@@ -321,7 +363,7 @@ async fn invalid_settings_are_rejected_field_by_field_and_nothing_changes() {
 
 #[tokio::test]
 async fn test_connection_reports_a_plain_failure() {
-    let app = app();
+    let app = app().await;
     let (s, body) = call(&app, "POST", "/api/settings/test", json!({})).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(body["ok"], false);
@@ -355,9 +397,48 @@ async fn test_connection_reports_a_plain_failure() {
     app.supervisor.shutdown().await;
 }
 
+/// Review finding: the Settings test built an unpinned connection, so it
+/// said "Connected" to a server whose key no longer matched. For the saved
+/// server it now checks the pinned key, like the scanner.
+#[tokio::test]
+async fn test_connection_checks_the_pinned_host_key() {
+    let Some(server) = seedsync_test_support::server() else {
+        return;
+    };
+    let real = seedsync_remote::public_key_fingerprint(&server.public_key().await).unwrap();
+    let settings = {
+        let mut s = Settings::default();
+        for (k, v) in [
+            ("remote_address", server.host.clone()),
+            ("remote_port", server.port.to_string()),
+            ("remote_username", server.user.clone()),
+            ("remote_password", server.password.clone()),
+            ("remote_path", "/config".to_owned()),
+            ("local_path", "/tmp/seedsync-web-test".to_owned()),
+        ] {
+            s.set("Lftp", k, &v).unwrap();
+        }
+        s
+    };
+    for (pin, ok) in [("SHA256:not-this-server", false), (real.as_str(), true)] {
+        let app = app_with_store(|store| {
+            store.save_settings(&settings).unwrap();
+            store.set_value(seedsync_supervisor::HOST_KEY, pin).unwrap();
+        })
+        .await;
+        let (s, body) = call(&app, "POST", "/api/settings/test", json!({})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(body["ok"], ok, "pin {pin}: {body}");
+        if !ok {
+            assert_eq!(body["step"], "hostkeychanged", "{body}");
+        }
+        app.supervisor.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn patterns_round_trip_with_awkward_characters() {
-    let app = app();
+    let app = app().await;
     let pattern = "Show [2025]/S01*?";
     let (s, _) = call(
         &app,
@@ -396,7 +477,7 @@ async fn patterns_round_trip_with_awkward_characters() {
 
 #[tokio::test]
 async fn commands_on_unknown_files_explain_the_problem() {
-    let app = app();
+    let app = app().await;
     let (s, body) = call(&app, "POST", "/api/files/nothing-here/queue", json!({})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(
@@ -410,7 +491,7 @@ async fn commands_on_unknown_files_explain_the_problem() {
 
 #[tokio::test]
 async fn protection_route_is_not_mistaken_for_a_command() {
-    let app = app();
+    let app = app().await;
     let (s, body) = call(
         &app,
         "PUT",
@@ -426,7 +507,7 @@ async fn protection_route_is_not_mistaken_for_a_command() {
 
 #[tokio::test]
 async fn fix_actions_are_checked() {
-    let app = app();
+    let app = app().await;
     let (s, _) = call(&app, "POST", "/api/fix", json!({"action": "retry_now"})).await;
     assert_eq!(s, StatusCode::OK);
     let (s, _) = call(
@@ -444,7 +525,7 @@ async fn fix_actions_are_checked() {
 
 #[tokio::test]
 async fn logs_page_from_an_id() {
-    let app = app();
+    let app = app().await;
     app.logs.push("info", "t", "one".into());
     app.logs.push("warn", "t", "two".into());
     let (_, all) = get(&app, "/api/logs").await;
@@ -458,7 +539,7 @@ async fn logs_page_from_an_id() {
 
 #[tokio::test]
 async fn about_lists_the_version() {
-    let app = app();
+    let app = app().await;
     let (s, body) = get(&app, "/api/about").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(body["version"], seedsync_core::VERSION);
@@ -468,11 +549,16 @@ async fn about_lists_the_version() {
 
 #[tokio::test]
 async fn stream_sends_a_snapshot_then_log_lines() {
-    let app = app();
+    let app = app().await;
     let res = app
         .router
         .clone()
-        .oneshot(Request::get("/api/stream").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::get("/api/stream")
+                .header(header::COOKIE, &app.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -496,4 +582,177 @@ async fn stream_sends_a_snapshot_then_log_lines() {
     read_until(&mut body, &mut text, "hello from the log").await;
     assert!(text.contains("event: log"));
     app.supervisor.shutdown().await;
+}
+
+/// Review finding 2: the API needs a login. Only the UI's files, the
+/// health check, logging in and the login state are open.
+#[tokio::test]
+async fn the_api_needs_a_login() {
+    let app = app().await;
+    let anon = |req: Request<Body>| {
+        let router = app.router.clone();
+        async move {
+            let res = router.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+            )
+        }
+    };
+    for path in [
+        "/api/status",
+        "/api/settings",
+        "/api/logs",
+        "/api/about",
+        "/api/stream",
+    ] {
+        let (s, body) = anon(Request::get(path).body(Body::empty()).unwrap()).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(body["login"], true, "{path}");
+    }
+    for (method, path) in [
+        ("PUT", "/api/settings"),
+        ("POST", "/api/fix"),
+        ("POST", "/api/files/x/queue"),
+        ("POST", "/api/password"),
+    ] {
+        let (s, _) = anon(json_req(method, path, &json!({}))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    // A made-up session cookie doesn't help.
+    let (s, _) = anon(
+        Request::get("/api/status")
+            .header(header::COOKIE, "seedsync_session=00ff")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = anon(Request::get("/healthz").body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, body) = anon(Request::get("/api/session").body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["logged_in"], false);
+    let (s, _) = anon(Request::get("/").body(Body::empty()).unwrap()).await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the UI itself loads, to show the login page"
+    );
+
+    // Wrong password: 401 with a plain message, no cookie.
+    let res = app
+        .router
+        .clone()
+        .oneshot(json_req(
+            "POST",
+            "/api/login",
+            &json!({ "password": "nope" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert!(!res.headers().contains_key(header::SET_COOKIE));
+
+    // The cookie is HttpOnly and SameSite=Strict; Secure behind HTTPS.
+    let res = app
+        .router
+        .clone()
+        .oneshot({
+            let mut r = json_req("POST", "/api/login", &json!({ "password": PASSWORD }));
+            r.headers_mut()
+                .insert("x-forwarded-proto", "https".parse().unwrap());
+            r
+        })
+        .await
+        .unwrap();
+    let set = res.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        set.contains("HttpOnly") && set.contains("SameSite=Strict") && set.contains("Secure"),
+        "{set}"
+    );
+
+    // Logged in: the session works, logout ends it.
+    let (s, body) = get(&app, "/api/session").await;
+    assert_eq!(
+        (s, body["logged_in"].clone()),
+        (StatusCode::OK, json!(true))
+    );
+    let (s, _) = call(&app, "POST", "/api/logout", json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = get(&app, "/api/status").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    app.supervisor.shutdown().await;
+}
+
+/// Logging in from another site is refused like any cross-site write, and
+/// a changed password is saved and ends other sessions.
+#[tokio::test]
+async fn password_change_is_saved_and_checked() {
+    let app = app().await;
+    let mut cross = json_req("POST", "/api/login", &json!({ "password": PASSWORD }));
+    cross
+        .headers_mut()
+        .insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+    let res = app.router.clone().oneshot(cross).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let other = login_cookie(&app.router).await;
+    let (s, body) = call(
+        &app,
+        "POST",
+        "/api/password",
+        json!({ "current": "wrong", "new": "a new password" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"].as_str().unwrap().contains("current password"),
+        "{body}"
+    );
+    let (s, body) = call(
+        &app,
+        "POST",
+        "/api/password",
+        json!({ "current": PASSWORD, "new": "short" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/password",
+        json!({ "current": PASSWORD, "new": "a new password" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    // This session goes on; the other one ended.
+    let (s, _) = get(&app, "/api/status").await;
+    assert_eq!(s, StatusCode::OK);
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/api/status")
+                .header(header::COOKIE, other)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    // Saved as an Argon2id hash, never as text.
+    app.supervisor.shutdown().await;
+    let (store, _) = Store::open(app._dir.path()).unwrap();
+    let hash = store
+        .value(seedsync_supervisor::WEB_PASSWORD_HASH)
+        .unwrap()
+        .unwrap();
+    assert!(hash.starts_with("$argon2id$"), "{hash}");
+    assert!(seedsync_web::auth::verify_password("a new password", &hash));
 }

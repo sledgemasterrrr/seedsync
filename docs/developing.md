@@ -81,7 +81,7 @@ Docker). Use `--config-dir` or `SEEDSYNC_CONFIG_DIR` for another folder.
 | Web UI | TypeScript and Svelte errors or warnings, UI build |
 | Release build | Optimised build with the UI embedded; starts and serves it |
 | Minimum Rust version | Builds on Rust 1.89 |
-| Docker image (amd64, arm64) | Builds natively on each CPU type and runs `packaging/docker/test-image.sh`: v0.8.6 import, PUID/PGID, `--user`, key login, benchmark, health check, lftp and 7-Zip versions |
+| Docker image (amd64, arm64) | Builds natively on each CPU type and runs `packaging/docker/test-image.sh`: v0.8.6 import, PUID/PGID, `--user`, key login, web UI login (printed password and `SEEDSYNC_WEB_PASSWORD`), benchmark, health check, lftp and 7-Zip versions |
 | Debian package (amd64, arm64) | Builds the `.deb` and runs `packaging/debian/test-deb.sh` on Ubuntu 26.04 and Debian testing |
 | Version | `Cargo.toml` version has a CHANGELOG section and matches the tag on a release |
 | Fuzz | Each fuzz target for a minute (15 minutes each, nightly, with the corpus kept) |

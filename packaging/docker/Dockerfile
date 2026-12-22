@@ -56,7 +56,11 @@ RUN apt-get update \
 COPY --from=build /seedsync /usr/local/bin/seedsync
 COPY packaging/docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
+# The container's own network is private, so the web UI listens on every
+# address inside it; it is reached through the published port, and the
+# login protects it.
 ENV SEEDSYNC_CONFIG_DIR=/config \
+    SEEDSYNC_BIND=0.0.0.0 \
     SEEDSYNC_DEFAULT_LOCAL_PATH=/downloads \
     HOME=/home/seedsync \
     PUID=1000 \

@@ -114,6 +114,20 @@ wait_downloaded() {
     fail "$name: downloads did not finish or do not match"
 }
 
+# Logs in and leaves the session cookie in $2.
+login() {
+    local port=$1 jar=$2 password=$3
+    python3 -c 'import json,sys; print(json.dumps({"password": sys.argv[1]}))' "$password" \
+        | curl -fsS -c "$jar" -H 'Content-Type: application/json' --data-binary @- \
+            "http://127.0.0.1:$port/api/login" >/dev/null
+}
+
+needs_login() {
+    local port=$1 code
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/settings")
+    [ "$code" = 401 ] || fail "port $port: /api/settings answered $code without a login, expected 401"
+}
+
 wait_healthy() {
     local c=$1
     for _ in $(seq 90); do
@@ -143,7 +157,16 @@ wait_downloaded "$DL1" "v0.8.6 config + PUID 99"
 pass "history from controller.persist was kept (old download not fetched again)"
 (cd "$CFG1" && sudo sha256sum -c --quiet "$WORK/legacy.sha") || fail "old config files were changed"
 pass "old settings.cfg / *.persist files are unchanged"
-settings=$(curl -fsS "http://127.0.0.1:$PORT/api/settings")
+needs_login "$PORT"
+pass "the API refuses requests without a login"
+password=$(docker logs seedsync-image-unraid 2>&1 | sed -n 's/^SeedSync web UI password (made up on first start): //p' | head -1)
+[ -n "$password" ] || fail "no first-start password in the container log"
+pass "first start printed a password to docker logs"
+grep -q 'only answers on this computer' <<<"$(docker logs seedsync-image-unraid 2>&1)" \
+    && fail "the image listens on 127.0.0.1 only; Unraid could not reach it"
+login "$PORT" "$WORK/jar1" "$password" || fail "could not log in with the printed password"
+pass "logged in with the printed password"
+settings=$(curl -fsS -b "$WORK/jar1" "http://127.0.0.1:$PORT/api/settings")
 python3 - "$settings" <<'PY' || fail "imported settings are wrong"
 import json, sys
 raw = json.loads(sys.argv[1])["sections"]
@@ -173,8 +196,15 @@ mkdir -p "$DL2"
 sudo chown -R 1234:1234 "$WORK/c2"
 CONTAINERS+=(seedsync-image-user)
 docker run -d --name seedsync-image-user --network host --user 1234:1234 \
+    -e SEEDSYNC_WEB_PASSWORD='image test pw 42' \
     -v "$CFG2:/config" -v "$DL2:/downloads" "$IMAGE" >/dev/null
 wait_downloaded "$DL2" "--user 1234:1234"
+grep -q 'made up on first start' <<<"$(docker logs seedsync-image-user 2>&1)" \
+    && fail "a password was made up although SEEDSYNC_WEB_PASSWORD was set"
+needs_login $((PORT + 1))
+login $((PORT + 1)) "$WORK/jar2" 'image test pw 42' || fail "SEEDSYNC_WEB_PASSWORD did not set the login"
+curl -fsS -b "$WORK/jar2" "http://127.0.0.1:$((PORT + 1))/api/settings" >/dev/null || fail "API after login"
+pass "SEEDSYNC_WEB_PASSWORD sets the login"
 
 # ---- 3b: key login with keys mounted read-only at /keys (Unraid template) ----
 CFG3="$WORK/c3/config" DL3="$WORK/c3/downloads" KEYS="$WORK/c3/keys"

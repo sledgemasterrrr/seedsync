@@ -151,6 +151,13 @@ export const GROUPS: Group[] = [
         kind: "text",
         when: { key: "use_local_path_as_extract_path", is: false },
       },
+      {
+        section: C,
+        key: "extract_overwrite",
+        label: "Replace existing files when extracting",
+        help: "Off: if an archive holds a file that is already in the extract folder with different contents, the extraction stops and changes nothing.",
+        kind: "bool",
+      },
     ],
   },
   {
