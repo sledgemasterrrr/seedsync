@@ -131,12 +131,50 @@ binary or the package, SeedSync answers only on `127.0.0.1` unless you set
 
 ### Upgrading from 1.0.0
 
-1.0.0 had no login. After upgrading, the web UI asks for a password: read
-it from the log as above, or set `SEEDSYNC_WEB_PASSWORD` first. On Unraid,
-an existing container doesn't get the new **Web UI password** field by
-itself: either take the password from **Logs**, or add a variable named
-`SEEDSYNC_WEB_PASSWORD` under **Add another Path, Port, Variable**.
-Nothing else changes: same port, same folders, same settings.
+1.0.0 had no login; now the web UI asks for a password. The port, folders,
+settings, saved server key, queue and download history stay the same, and
+half-finished downloads carry on.
+
+**Let running downloads finish first.** 1.0.0 could leave gaps in a download
+stopped in its first 10 seconds, and the new version can't see them. Files
+1.0.0 already damaged this way are not repaired either: if one was stopped
+early, delete the local copy and download it again.
+
+**On Unraid:**
+
+1. On the **Docker** tab, press **Check for Updates**, then **apply update**
+   next to SeedSync-Revamped.
+2. Click the container's icon and open **Logs**. Look for the box with this
+   line and copy the password at its end:
+
+   ```
+   SeedSync web UI password (made up on first start): ...
+   ```
+
+3. Open the web UI, log in with it, and pick your own password under
+   **Settings, Login**.
+
+The password is printed only once, and Unraid drops a container's old log
+when the container is updated or edited. If it is gone, use one of the ways
+below to set a new one.
+
+**To set the password in the Unraid template instead,** before or after the
+update: a container that already exists doesn't get the new **Web UI
+password** field by itself, so add it. Click the container's icon, **Edit**,
+then **Add another Path, Port, Variable, Label or Device** at the bottom:
+
+- Config Type: **Variable**
+- Name: `Web UI password`
+- Key: `SEEDSYNC_WEB_PASSWORD`
+- Value: your password, at least 8 characters
+- Password Mask: **Yes**
+
+Press **Add**, then **Apply**. SeedSync uses this password on every start,
+and doesn't make one up. With a shorter one it stops with an error in its
+log.
+
+**With Docker or the package,** read the password from the log or set
+`SEEDSYNC_WEB_PASSWORD` as described under [Logging in](#logging-in).
 
 ## Moving over from SeedSync 0.8.6
 

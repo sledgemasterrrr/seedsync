@@ -6,39 +6,79 @@ All notable changes to SeedSync Revamped. The format follows
 
 ## [Unreleased]
 
-Fixes from a security and reliability review of 1.0.0.
+## [1.1.0] - 2026-12-22
+
+A login for the web page, and fixes for downloads that could end up damaged.
+Everyone on 1.0.0 should update.
+
+### Before you update
+
+- **Let running downloads finish first.** 1.0.0 could leave gaps in a
+  download that was stopped in its first 10 seconds, and 1.1.0
+  can't see those gaps.
+- **Files 1.0.0 already damaged are not repaired.** If a file or folder was
+  downloaded with lftp and was stopped early (a restart, a pause, a crash),
+  or was resumed after you set its connections to 1, delete the local copy
+  and download it again. It can be damaged even though it has the right size
+  and says Downloaded.
+- **The web page now asks for a password.** SeedSync makes one up on the
+  first start and prints it in its log. The steps for Unraid, Docker and the
+  package are under "Upgrading from 1.0.0" in
+  [docs/install.md](https://github.com/sledgemasterrrr/seedsync/blob/master/docs/install.md#upgrading-from-100).
+
+Your settings, saved server key, queue and download history stay as they
+are, and half-finished downloads carry on.
 
 ### Security
 
-- **The web UI now has a login.** One password, no user name. On first
-  start SeedSync makes one up and prints it once in its log; set your own
+- **The web page has a login.** One password, no user name. Set your own
   under Settings, Login, with `SEEDSYNC_WEB_PASSWORD`, or with
   `seedsync set-password`. Five wrong guesses from one address lock it out
-  for 15 minutes. Upgrading from 1.0.0: see "Upgrading from 1.0.0" in
-  docs/install.md.
-- **Safer address default.** Outside Docker, SeedSync now answers only on
-  `127.0.0.1` unless `SEEDSYNC_BIND` says otherwise. The Docker image still
-  answers on every address. Upgrades of the `.deb` keep `0.0.0.0`.
-- **The `.deb` no longer suggests root.** New installs run as a `seedsync`
-  system user; upgrades keep the user chosen before.
-- **The seedbox's key is checked everywhere.** After the first scan pins the
+  for 15 minutes.
+- **The seedbox's key is checked everywhere.** After the first scan saves the
   key, the scanner's reconnects, lftp and Settings' Test connection all use
-  the pinned key instead of trusting whatever key answers.
+  that key instead of trusting whatever key answers.
 - **The seedbox password is never saved in a database others can read.** If
   the database file can't be made private (some network shares ignore
   permissions), saving the password fails with an explanation instead.
+- **Safer defaults outside Docker.** SeedSync answers only on `127.0.0.1`
+  unless `SEEDSYNC_BIND` says otherwise, and new installs of the `.deb` run
+  as a `seedsync` system user instead of suggesting root. Upgrades of the
+  `.deb` keep `0.0.0.0` and the user chosen before. The Docker image still
+  answers on every address.
 
-### Fixed
+### Fixed: downloads
 
 - **Stopped downloads no longer end up with gaps.** With lftp, a download
-  stopped within its first 10 seconds (a restart, a pause, a crash) could
-  skip parts when it resumed, leave zeros there and still show as
-  Downloaded. A file already damaged this way isn't repaired: delete it here
-  and download it again.
+  stopped within its first 10 seconds could skip parts when it resumed,
+  leave zeros there and still show as Downloaded.
 - **Going down to one connection no longer damages a half-done download.**
   With lftp, a download stopped part-way and resumed with "Connections per
   single file" or "Connections per file inside a folder" set to 1 kept gaps
   in its files.
+- **Resumed downloads can't mix two files.** The built-in SFTP downloader
+  records which seedbox file (size and modification time) a partial
+  download came from and starts over if it changed. Before finishing, it
+  checks the file didn't change on the seedbox while downloading.
+- **An incomplete seedbox listing no longer drops queued downloads.** If the
+  listing stops early or skips unreadable folders, files missing from it
+  are kept instead of being treated as deleted.
+- **Changing the seedbox or folders mid-download can't mix up history.**
+  Downloads, scans and extractions started under the old settings are
+  stopped and their late results ignored.
+- **Switching "Download to a temporary name first" during a download** no
+  longer loses its progress display, and a retry goes on with the partial
+  file instead of starting over and leaving it behind.
+- **Stop works right after a download starts.** For a moment it was refused
+  because the page still had the old state.
+- **Extraction never leaves half-written or silently replaced files.**
+  Archives unpack into a hidden work folder and are moved in only when
+  complete. Existing files with different contents stop the extraction with
+  a clear message, unless the new **Replace existing files when extracting**
+  setting is on.
+
+### Fixed: settings and web page
+
 - **Number settings save again.** Changing any number on the Settings page
   (the SSH port, connection counts, scan times, the web page port) failed
   with "error 422", and so did Test connection with a new port.
@@ -56,35 +96,15 @@ Fixes from a security and reliability review of 1.0.0.
   the way the page does, and gives slow seedboxes up to a minute instead of
   15 seconds. It says so when only the folder listing was too slow.
 - **Detailed logs** switch on and off without a restart.
-- **Switching "Download to a temporary name first" during a download** no
-  longer loses its progress display, and a retry goes on with the partial
-  file instead of starting over and leaving it behind.
 - **Saving settings retries waiting downloads right away**, and a new
   download folder clears warnings about the old one.
 - **Logs keep updating after SeedSync restarts**, after 1500 lines and
   when the window changes size, and Copy works when SeedSync is opened over
   plain http.
-- **Stop works right after a download starts.** For a moment it was refused
-  because the page still had the old state.
 - **Any auto-queue pattern can be removed**, also `.` and `..`.
 - The Files page no longer calls the folders empty when the seedbox can't be
   reached, and the Login settings say so when `SEEDSYNC_WEB_PASSWORD` sets
   the password.
-- **Resumed downloads can't mix two files.** The built-in SFTP downloader
-  records which seedbox file (size and modification time) a partial
-  download came from and starts over if it changed. Before finishing, it
-  checks the file didn't change on the seedbox while downloading.
-- **Extraction never leaves half-written or silently replaced files.**
-  Archives unpack into a hidden work folder and are moved in only when
-  complete. Existing files with different contents stop the extraction with
-  a clear message, unless the new **Replace existing files when extracting**
-  setting is on.
-- **An incomplete seedbox listing no longer drops queued downloads.** If the
-  listing stops early or skips unreadable folders, files missing from it
-  are kept instead of being treated as deleted.
-- **Changing the seedbox or folders mid-download can't mix up history.**
-  Downloads, scans and extractions started under the old settings are
-  stopped and their late results ignored.
 
 ## [1.0.0] - 2026-12-21
 
@@ -146,5 +166,6 @@ same settings, plus a new web UI, faster downloads and automatic recovery.
 - A soak test that runs the release build for hours through outages and
   crash drills and fails on any leak, stall, wrong byte or re-download.
 
-[Unreleased]: https://github.com/sledgemasterrrr/seedsync/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/sledgemasterrrr/seedsync/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/sledgemasterrrr/seedsync/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/sledgemasterrrr/seedsync/releases/tag/v1.0.0
