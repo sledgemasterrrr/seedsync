@@ -14,6 +14,7 @@
 //! archive is opened; 7-Zip reads the other parts from it.
 
 mod links;
+mod marks;
 mod moves;
 mod names;
 mod plan;

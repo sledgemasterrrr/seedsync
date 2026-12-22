@@ -1,7 +1,7 @@
 //! Running 7-Zip or tar, with progress, stop and plain-English errors.
 
 use crate::links::remove_outward_links;
-use crate::moves::Moves;
+use crate::moves::{self, Failure, Move};
 use crate::names::{self, CaseRules, Member};
 use crate::plan::Job;
 use crate::staging::{make_staging, remove_abandoned, remove_tree};
@@ -667,40 +667,54 @@ fn commit(
             more,
         });
     }
-    let mut mover = Mover {
+    let mut plan = Plan {
         layout,
         overwrite,
-        stopped,
-        moves: Moves::default(),
+        made: std::collections::HashSet::new(),
+        moves: Vec::new(),
+        archives: Vec::new(),
     };
-    for s in staged {
-        if let Err(e) = mover.move_tree(&s.staging, &s.out_dir, &s.out_dir) {
-            let error = if stopped() {
-                ExtractError::Stopped
-            } else {
-                classify_io(&s.name, &s.out_dir, &e)
-            };
-            // This removes the staging folders too, but not one with a file
-            // in it that isn't surely ours.
-            let folders: Vec<_> = staged.iter().map(|s| s.staging.clone()).collect();
-            if mover.moves.undo(&folders) {
-                return Err(error);
-            }
-            return Err(ExtractError::Failed {
-                name: s.name.clone(),
-                detail: format!(
-                    "{error}. Some files that were already moved couldn't be put back; the log \
-                     says which"
-                ),
-            });
+    for (i, s) in staged.iter().enumerate() {
+        if let Err(e) = plan.add(&s.staging, &s.out_dir, i, &s.out_dir, false) {
+            discard(staged);
+            return Err(classify_io(&s.name, &s.out_dir, &e));
         }
     }
-    // Everything has landed, so trouble cleaning up isn't a failure. Only
-    // emptied folders, copies of files already in place and replaced files
-    // are left.
-    mover.moves.finish();
+    let result = moves::run(&plan.moves, stopped);
+    // Only what never left them is in the staging folders: identical files,
+    // merged folders and, after a failure, files that weren't moved yet.
     discard(staged);
-    Ok(())
+    let explain = |i: usize, e: &std::io::Error| {
+        let s = &staged[plan.archives[i]];
+        if stopped() {
+            ExtractError::Stopped
+        } else {
+            classify_io(&s.name, &s.out_dir, e)
+        }
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(Failure::Undone(i, e)) => Err(explain(i, &e)),
+        Err(Failure::Halfway(i, e, second, folders)) => {
+            let mut detail = format!(
+                "{}. Putting everything back stopped halfway ({second}), so some extracted files \
+                 are in the extract folder",
+                explain(i, &e)
+            );
+            for f in &folders {
+                detail += &format!(
+                    ". Files that were set aside are kept in {}; original-names.txt in it says \
+                     where they belong",
+                    f.display()
+                );
+            }
+            tracing::error!(%detail, "an extraction could not be undone");
+            Err(ExtractError::Failed {
+                name: staged[plan.archives[i]].name.clone(),
+                detail,
+            })
+        }
+    }
 }
 
 /// Leaves out links that lead outside the output folder (the log says
@@ -839,45 +853,76 @@ fn find_conflicts(
     Ok(())
 }
 
-/// Moves staged trees into place, keeping track so it can be undone.
-struct Mover<'a> {
+/// Works out every move before the first one is made.
+struct Plan {
     layout: Layout,
     overwrite: bool,
-    stopped: &'a dyn Fn() -> bool,
-    moves: Moves,
+    /// Keys of the folders the moves so far bring in. What the disk has at
+    /// those places now no longer counts.
+    made: std::collections::HashSet<Vec<u8>>,
+    moves: Vec<Move>,
+    /// Which archive each move is for.
+    archives: Vec<usize>,
 }
 
-impl Mover<'_> {
-    /// Moves `src`'s contents into the folder `dst`, merging folders.
-    /// Identical files are left as they are; different ones are replaced
-    /// (only reached with overwrite on, or when nothing conflicts). Merged
-    /// folders and identical files stay behind in `src`, for the caller to
-    /// remove. `out_dir` is where replaced files are kept.
-    fn move_tree(&mut self, src: &Path, dst: &Path, out_dir: &Path) -> std::io::Result<()> {
-        // Listed in full first: moving files out of a folder while listing
-        // it can make a network share skip some.
-        let entries = std::fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
-        for entry in entries {
-            if (self.stopped)() {
-                return Err(std::io::Error::other("stopped"));
-            }
+impl Plan {
+    /// Plans moving `src`'s contents into the folder `dst`, merging folders.
+    /// Identical files stay where they are; different ones are replaced
+    /// (only reached with overwrite on, or when nothing conflicts). `fresh`:
+    /// `dst` is a folder brought in by an earlier move.
+    fn add(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        archive: usize,
+        out_dir: &Path,
+        fresh: bool,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
             let from = entry.path();
+            let is_dir = entry.file_type()?.is_dir();
             let to = self.layout.target(dst, &entry.file_name());
-            match symlink_meta(&to)? {
-                None => self.moves.place(&from, &to)?,
-                Some(m) if entry.file_type()?.is_dir() && m.is_dir() => {
-                    self.move_tree(&from, &to, out_dir)?;
+            let key = self.layout.rules.key(&to);
+            // An earlier archive has the same: a folder to merge with, or an
+            // identical file (anything else was refused).
+            let earlier = self.layout.seen.get(&key).is_some_and(|s| s.staged != from);
+            let fresh = fresh || self.made.contains(&key);
+            if fresh && earlier {
+                if is_dir {
+                    self.add(&from, &to, archive, out_dir, true)?;
                 }
-                Some(_) if same_entry(&from, &to)? => {}
+                continue;
+            }
+            let existing = if fresh { None } else { symlink_meta(&to)? };
+            let replace = match existing {
+                Some(m) if is_dir && m.is_dir() => {
+                    self.add(&from, &to, archive, out_dir, false)?;
+                    continue;
+                }
+                Some(_) if same_entry(&from, &to)? => continue,
+                // Moved in by an earlier archive, once its turn comes.
+                _ if earlier => continue,
+                None => false,
+                Some(_) if self.overwrite => true,
                 // Appeared after the check: never replace it unasked.
-                Some(_) if !self.overwrite => {
+                Some(_) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::AlreadyExists,
                         format!("{} already exists", to.display()),
                     ));
                 }
-                Some(_) => self.moves.replace(&from, &to, out_dir)?,
+            };
+            if is_dir {
+                self.made.insert(key);
             }
+            self.moves.push(Move {
+                from,
+                to,
+                replace,
+                out_dir: out_dir.to_path_buf(),
+            });
+            self.archives.push(archive);
         }
         Ok(())
     }
@@ -1153,6 +1198,8 @@ mod tests {
                 ("was-a-folder/deep/x", "x"),
                 ("was-a-file", "file"),
                 ("Show/kept", "kept"),
+                // Named like the list in a protected folder.
+                ("original-names.txt", "mine"),
             ] {
                 write(out.join(file), text);
             }
@@ -1161,7 +1208,15 @@ mod tests {
             let before = tree(&out);
             let staged = [
                 ("one", vec!["same", "old.txt", "was-a-folder", "Show/new"]),
-                ("two", vec!["was-a-file/y", "was-a-link", "Show/more/z"]),
+                (
+                    "two",
+                    vec![
+                        "was-a-file/y",
+                        "was-a-link",
+                        "Show/more/z",
+                        "original-names.txt/in",
+                    ],
+                ),
             ]
             .map(|(name, files)| {
                 let staging = make_staging(&out).unwrap();
@@ -1187,9 +1242,16 @@ mod tests {
                     assert_eq!(out.join("was-a-link").is_symlink(), has_link);
                 }
                 Ok(()) => {
-                    assert!(steps > 6, "every move must have been tried");
+                    // All but the identical file.
+                    assert_eq!(steps, 7, "every move must have been tried");
                     let read = |f: &str| std::fs::read_to_string(out.join(f)).unwrap();
-                    for f in ["old.txt", "was-a-folder", "was-a-file/y", "Show/more/z"] {
+                    for f in [
+                        "old.txt",
+                        "was-a-folder",
+                        "was-a-file/y",
+                        "Show/more/z",
+                        "original-names.txt/in",
+                    ] {
                         assert_eq!(read(f), "new", "{f}");
                     }
                     assert_eq!(read("same"), "same");

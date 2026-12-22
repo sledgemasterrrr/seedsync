@@ -16,8 +16,8 @@ use std::time::Duration;
 /// nothing in it changed for this long.
 const UNTOUCHED: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Marks folders with files that were replaced. Never removed by a later
-/// run: after a crash they can hold the only copy.
+/// Marks the protected folders of `moves.rs`. A later run only removes them
+/// when they are empty: after a crash they can hold the only copy of a file.
 const BACKUP: &str = "backup-";
 
 /// Creates a fresh, empty staging folder inside `out_dir` (same file
@@ -26,21 +26,9 @@ pub(crate) fn make_staging(out_dir: &Path) -> std::io::Result<PathBuf> {
     make(out_dir, "")
 }
 
-/// Creates a folder in `out_dir` for the files an extraction replaces.
+/// Creates a protected folder in `out_dir`.
 pub(crate) fn make_backup(out_dir: &Path) -> std::io::Result<PathBuf> {
     make(out_dir, BACKUP)
-}
-
-/// Turns a staging folder into a backup folder, which no clean-up removes,
-/// and returns where it is now.
-pub(crate) fn protect(staging: &Path) -> std::io::Result<PathBuf> {
-    let name = staging.file_name().and_then(|n| n.to_str());
-    let Some(rest) = name.and_then(|n| n.strip_prefix(STAGING_PREFIX)) else {
-        return Err(std::io::Error::other("not a staging folder"));
-    };
-    let backup = staging.with_file_name(format!("{STAGING_PREFIX}{BACKUP}{rest}"));
-    std::fs::rename(staging, &backup)?;
-    Ok(backup)
 }
 
 fn make(out_dir: &Path, kind: &str) -> std::io::Result<PathBuf> {
@@ -80,20 +68,25 @@ fn remove_abandoned_after(out_dir: &Path, untouched: Duration) {
             continue;
         }
         let path = entry.path();
-        if rest.starts_with(BACKUP) {
-            tracing::warn!(
-                path = %path.display(),
-                "an interrupted extraction left the files it was replacing here"
-            );
-            continue;
-        }
+        let (rest, protected) = match rest.strip_prefix(BACKUP) {
+            Some(rest) => (rest, true),
+            None => (rest, false),
+        };
         let abandoned = match Owner::parse(rest) {
             // Not a name SeedSync makes: someone else's folder.
             None => continue,
             Some(Owner::Here { pid, started }) => process_start(pid) != Some(started),
             Some(Owner::Unknown) => untouched_for(&path, untouched),
         };
-        if abandoned {
+        if abandoned && protected {
+            if !crate::moves::remove_unused(&path) {
+                tracing::warn!(
+                    path = %path.display(),
+                    "an interrupted extraction left files here; original-names.txt in it says \
+                     where they belong"
+                );
+            }
+        } else if abandoned {
             tracing::info!(path = %path.display(), "removing an abandoned staging folder");
             let _ = std::fs::remove_dir_all(&path);
         }
@@ -235,6 +228,21 @@ mod tests {
         let me = std::process::id();
         let mine = make_staging(out.path()).unwrap();
         let backup = make_backup(out.path()).unwrap();
+        // Protected folders of a dead process: one empty, one not.
+        let protected = |n: u32, file: Option<&str>| {
+            let p = format!("{STAGING_PREFIX}{BACKUP}4194399-5-{}-{n}", place());
+            let p = out.path().join(p);
+            for d in ["old", "new"] {
+                std::fs::create_dir_all(p.join(d)).unwrap();
+            }
+            std::fs::write(p.join("original-names.txt"), b"").unwrap();
+            if let Some(f) = file {
+                std::fs::write(p.join(f), b"x").unwrap();
+            }
+            p
+        };
+        let unused = protected(1, None);
+        let in_use = [protected(2, Some("old/0")), protected(3, Some("new/0"))];
         // A process id above the kernel's largest, and this one's id used
         // by an earlier process (as after a container restart).
         let dead = make_named(format!("4194399-5-{}-0", place()));
@@ -257,7 +265,7 @@ mod tests {
         .map(|n| make_named(n.into()));
 
         remove_abandoned(out.path());
-        assert!(!dead.exists() && !reused.exists());
+        assert!(!dead.exists() && !reused.exists() && !unused.exists());
         for p in [&mine, &backup, &init, &elsewhere, &old_style] {
             assert!(p.exists(), "{} must stay", p.display());
         }
@@ -266,6 +274,9 @@ mod tests {
         remove_abandoned_after(out.path(), Duration::ZERO);
         assert!(!elsewhere.exists() && !old_style.exists());
         assert!(mine.exists() && init.exists() && backup.exists());
+        for p in in_use {
+            assert!(p.join("original-names.txt").exists());
+        }
         for p in foreign {
             assert!(p.join("sub/file").exists(), "{} must stay", p.display());
         }
