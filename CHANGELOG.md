@@ -45,11 +45,17 @@ SeedSync never overwrites or deletes a file it didn't download.
   is put back or overwritten: every file is kept, the message says where,
   and the next try finishes from the list. The old files are let go only
   once every new one is in place and saved to disk, and has been read
-  again and matches the checked copy, and only if nobody changed them
-  meanwhile. A claim remembers which file it is (also on
-  Unraid shares, where file numbers change), so a file you put there
-  yourself later is never taken for SeedSync's, and claims whose download
-  is gone are forgotten.
+  again and matches the checked copy (all of them: if one changed, every
+  old file stays), and only if nobody changed them meanwhile. A claim
+  remembers which file it is, so a file you put there yourself later is
+  never taken for SeedSync's, and claims whose download is gone are
+  forgotten. A download that is only probably SeedSync's (stopped by a
+  crash before it was named, moved by the Unraid mover, or left by an
+  older version's lftp) is never written to: it is copied once into the
+  fetch folder, holes and dates kept, and continued there.
+- **Folders holding the only copy of a file are kept.** Deleting an item
+  or extracting over a folder stops with a message if old files a
+  download replaced are still kept inside it.
 - **Finished downloads are saved to disk before they count.** Downloaded
   files are flushed to disk before the check. The built-in SFTP
   downloader also flushes its data before each progress save, so a power

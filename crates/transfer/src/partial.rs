@@ -135,7 +135,7 @@ pub fn ownership(local_dir: &Path, name: &str, is_dir: bool) -> Ownership {
                 Ownership::Sure
             }
         }
-        Marker::Stamped { stamp, adopted } => {
+        Marker::Stamped { stamp, adopted, .. } => {
             let Some(now) = identity(local_dir, name) else {
                 return Ownership::Sure;
             };
@@ -247,10 +247,13 @@ enum Marker {
         /// Taken up without certainty ([`Ownership::Adopted`]): stays so
         /// for the rest of this download.
         adopted: bool,
+        /// Copied into the fetch folder once already (see [`mark_copied`]).
+        copied: bool,
     },
 }
 
 const ADOPTED: &str = "adopted";
+const COPIED: &str = "copied";
 
 fn read_marker(local_dir: &Path, name: &str) -> Marker {
     let path = marker(local_dir, name);
@@ -281,6 +284,7 @@ fn read_marker(local_dir: &Path, name: &str) -> Marker {
     };
     let mut proof = None;
     let mut adopted = false;
+    let mut copied = false;
     for line in lines {
         if let Some(p) = line.strip_prefix("proof ") {
             match from_hex(p) {
@@ -289,6 +293,8 @@ fn read_marker(local_dir: &Path, name: &str) -> Marker {
             }
         } else if line == ADOPTED {
             adopted = true;
+        } else if line == COPIED {
+            copied = true;
         } else if !line.is_empty() {
             return Marker::Unreadable;
         }
@@ -296,6 +302,7 @@ fn read_marker(local_dir: &Path, name: &str) -> Marker {
     Marker::Stamped {
         stamp: Stamp { id, proof },
         adopted,
+        copied,
     }
 }
 
@@ -412,16 +419,36 @@ fn content_proof(local_dir: &Path, name: &str) -> Option<[u8; 32]> {
 /// ends. On a share where the identity isn't stable, a mismatch only makes
 /// SeedSync fetch beside the file instead of resuming it.
 pub fn stamp(local_dir: &Path, name: &str) -> io::Result<()> {
-    let adopted = match read_marker(local_dir, name) {
+    let (adopted, copied) = match read_marker(local_dir, name) {
         Marker::None | Marker::Unreadable => return Ok(()),
-        Marker::Empty => false,
-        Marker::Stamped { adopted, .. } => adopted,
+        Marker::Empty => (false, false),
+        Marker::Stamped {
+            adopted, copied, ..
+        } => (adopted, copied),
     };
-    write_stamp(local_dir, name, adopted)
+    write_stamp(local_dir, name, adopted, copied)
+}
+
+/// Notes that `local_dir/name`, only probably SeedSync's, was copied into
+/// the fetch folder to be continued there, so it isn't copied again (a copy
+/// that came out wrong is fetched afresh). Only the marker is written; the
+/// file stays as it is, and stays only probably SeedSync's.
+pub fn mark_copied(local_dir: &Path, name: &str) -> io::Result<()> {
+    std::fs::create_dir_all(local_dir.join(seedsync_core::JOBS_DIR))?;
+    write_stamp(local_dir, name, true, true)
+}
+
+/// True if [`mark_copied`] noted `local_dir/name`, and it is still that
+/// file.
+pub fn was_copied(local_dir: &Path, name: &str, is_dir: bool) -> bool {
+    matches!(
+        read_marker(local_dir, name),
+        Marker::Stamped { copied: true, .. }
+    ) && ownership(local_dir, name, is_dir) != Ownership::No
 }
 
 /// Writes the marker of `local_dir/name` naming the file there now.
-fn write_stamp(local_dir: &Path, name: &str, adopted: bool) -> io::Result<()> {
+fn write_stamp(local_dir: &Path, name: &str, adopted: bool, copied: bool) -> io::Result<()> {
     let Some((dev, ino, born)) = identity(local_dir, name) else {
         return Ok(());
     };
@@ -432,11 +459,15 @@ fn write_stamp(local_dir: &Path, name: &str, adopted: bool) -> io::Result<()> {
     let tmp = with_suffix(&path, STAMP_TMP);
     {
         let mut f = File::create(&tmp)?;
-        let flag = if adopted {
-            format!("{ADOPTED}\n")
-        } else {
-            String::new()
-        };
+        let mut flag = String::new();
+        if adopted {
+            flag.push_str(ADOPTED);
+            flag.push('\n');
+        }
+        if copied {
+            flag.push_str(COPIED);
+            flag.push('\n');
+        }
         io::Write::write_all(
             &mut f,
             format!("{dev} {ino} {born}\n{proof}{flag}").as_bytes(),
@@ -492,17 +523,39 @@ pub fn take(local_dir: &Path, name: &str, is_dir: bool) -> io::Result<Result<(),
             stamp(local_dir, name)?;
             Ok(Ok(()))
         }
+        Ownership::Adopted if !in_fetch_folder(local_dir) => {
+            // Probably SeedSync's, but not surely: never written to in the
+            // download folder. The supervisor copies it into the fetch
+            // folder and goes on there.
+            Ok(Err(NotOurs(name.to_owned())))
+        }
         Ownership::Adopted => {
             // Taken up again, but only as probably SeedSync's: recorded
             // so, with which file it is now.
             if matches!(read_marker(local_dir, name), Marker::None) {
                 claim(local_dir, name)?;
             }
-            write_stamp(local_dir, name, true)?;
+            write_stamp(local_dir, name, true, false)?;
             Ok(Ok(()))
         }
         Ownership::No => Ok(Err(NotOurs(name.to_owned()))),
     }
+}
+
+/// Records which file a download that just ended (finished, stopped or
+/// failed) is, so it is resumed as surely SeedSync's and one the user puts
+/// there instead is never taken for it. A failure only means the next try
+/// treats it as probably SeedSync's.
+pub(crate) async fn stamp_after(local_dir: &Path, name: &str) {
+    let (dir, item) = (local_dir.to_owned(), name.to_owned());
+    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || stamp(&dir, &item)).await {
+        tracing::warn!(%name, error = %e, "could not record which file the download is");
+    }
+}
+
+/// True for SeedSync's own fetch folder, where nobody else's files are.
+fn in_fetch_folder(dir: &Path) -> bool {
+    dir.file_name() == Some(std::ffi::OsStr::new(seedsync_core::FETCH_DIR))
 }
 
 /// [`take`] for an engine about to start `job`.
@@ -543,6 +596,23 @@ pub enum Start {
     /// The same, with a file fetched in parts: lftp has to use at least two
     /// connections per file, or it leaves gaps.
     ContinueParts,
+}
+
+/// Where the native engine notes which seedbox file the bytes of `part`
+/// came from. Hidden, and ending in the status suffix so the scans never
+/// list it.
+pub fn source_path(part: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".seedsync-source-");
+    name.push(part.file_name().unwrap_or_default());
+    name.push(LFTP_STATUS_SUFFIX);
+    part.with_file_name(name)
+}
+
+/// The records both engines keep next to a partial file `path` (lftp's
+/// status file and the native engine's source note). They describe that
+/// file's bytes only.
+pub fn records_of(path: &Path) -> [PathBuf; 2] {
+    [status_path(path), source_path(path)]
 }
 
 /// The status file lftp keeps next to `path`.
@@ -906,18 +976,27 @@ mod tests {
         stamp(dir, "a").unwrap();
         assert_eq!(ownership(dir, "a", false), Ownership::Sure);
 
-        // A crash before the stamp, then taken up again: adopted for good.
-        assert_eq!(take(dir, "b", false).unwrap(), Ok(()));
-        std::fs::write(dir.join("b"), b"partial").unwrap();
-        assert_eq!(take(dir, "b", false).unwrap(), Ok(()));
-        stamp(dir, "b").unwrap();
+        // A crash before the stamp: probably SeedSync's, never written to
+        // in the download folder (dot's fifth review). In the fetch folder,
+        // SeedSync's alone, it is taken up again, and adopted for good.
+        let fetch = dir.join(seedsync_core::FETCH_DIR);
+        std::fs::create_dir(&fetch).unwrap();
+        for d in [dir, fetch.as_path()] {
+            assert_eq!(take(d, "b", false).unwrap(), Ok(()));
+            std::fs::write(d.join("b"), b"partial").unwrap();
+        }
+        assert!(take(dir, "b", false).unwrap().is_err());
         assert_eq!(ownership(dir, "b", false), Ownership::Adopted);
+        assert_eq!(take(&fetch, "b", false).unwrap(), Ok(()));
+        stamp(&fetch, "b").unwrap();
+        assert_eq!(ownership(&fetch, "b", false), Ownership::Adopted);
 
         // lftp's records from before claims: adopted, not certain.
         std::fs::write(dir.join("c"), b"part").unwrap();
         std::fs::write(status_path(&dir.join("c")), b"size=9\n").unwrap();
-        assert_eq!(take(dir, "c", false).unwrap(), Ok(()));
+        assert!(take(dir, "c", false).unwrap().is_err());
         assert_eq!(ownership(dir, "c", false), Ownership::Adopted);
+        assert_eq!(std::fs::read(dir.join("c")).unwrap(), b"part");
 
         for bad in [
             &b"garbage"[..],
@@ -967,18 +1046,14 @@ mod tests {
         move_like_the_mover(&dir.join("a"), &dir.join("a"));
         assert_ne!(identity(dir, "a").unwrap(), before, "new inode");
         assert!(owns(dir, "a", false));
-        // dot's fourth review: a proof is no certainty. It may be resumed,
-        // never deleted, also after it is restamped and run again.
+        // dot's fourth and fifth reviews: a proof is no certainty. It is
+        // never deleted, nor written to in the download folder.
         assert_eq!(ownership(dir, "a", false), Ownership::Adopted);
-        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
-        stamp(dir, "a").unwrap();
+        assert!(take(dir, "a", false).unwrap().is_err());
         assert_eq!(ownership(dir, "a", false), Ownership::Adopted);
         assert!(!owns_surely(dir, "a", false));
-        // Restamped with the new numbers.
-        assert_eq!(
-            marker_identity(dir, "a"),
-            Some(Some(identity(dir, "a").unwrap()))
-        );
+        // Left exactly as it was: the marker still names the old numbers.
+        assert_eq!(marker_identity(dir, "a"), Some(Some(before)));
 
         // Someone else's file of the same size and date: not SeedSync's.
         let t = std::fs::metadata(dir.join("a"))
@@ -1051,21 +1126,31 @@ mod tests {
         std::fs::write(dir.join("hold"), b"x").unwrap();
         std::fs::write(dir.join("a"), b"two").unwrap();
         assert!(owns(dir, "a", false));
+        // The engine records the new file when it ends.
+        stamp(dir, "a").unwrap();
+        assert!(owns_surely(dir, "a", false));
         assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
     }
 
+    /// In the download folder it is left for the supervisor to copy; in
+    /// the fetch folder it is taken up and named.
     #[test]
     fn a_download_from_before_claims_is_adopted_and_stamped() {
         let d = tempfile::tempdir().unwrap();
-        let dir = d.path();
-        std::fs::write(dir.join("a"), b"half").unwrap();
-        std::fs::write(
-            dir.join("a.lftp-pget-status"),
-            b"size=8\n0.pos=4\n0.limit=8\n",
-        )
-        .unwrap();
-        assert_eq!(take(dir, "a", false).unwrap(), Ok(()));
-        assert!(matches!(marker_identity(dir, "a"), Some(Some(_))));
+        let fetch = d.path().join(seedsync_core::FETCH_DIR);
+        std::fs::create_dir(&fetch).unwrap();
+        for dir in [d.path(), fetch.as_path()] {
+            std::fs::write(dir.join("a"), b"half").unwrap();
+            std::fs::write(
+                dir.join("a.lftp-pget-status"),
+                b"size=8\n0.pos=4\n0.limit=8\n",
+            )
+            .unwrap();
+        }
+        assert!(take(d.path(), "a", false).unwrap().is_err());
+        assert!(marker_identity(d.path(), "a").is_none());
+        assert_eq!(take(&fetch, "a", false).unwrap(), Ok(()));
+        assert!(matches!(marker_identity(&fetch, "a"), Some(Some(_))));
     }
 
     /// A file the way lftp leaves it: some data at the start, a run of data

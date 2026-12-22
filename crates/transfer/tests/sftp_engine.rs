@@ -74,7 +74,7 @@ async fn fixture(s: &Server) -> Fixture {
     sums.sort();
     c.close().await;
     let local = tempfile::tempdir().unwrap();
-    std::fs::create_dir(local.path().join("downloads")).unwrap();
+    std::fs::create_dir(local.path().join(seedsync_core::FETCH_DIR)).unwrap();
     Fixture {
         remote_root: remote.path.clone(),
         _remote: remote,
@@ -85,8 +85,15 @@ async fn fixture(s: &Server) -> Fixture {
 }
 
 impl Fixture {
+    /// Where the tests download: a folder named like SeedSync's fetch
+    /// folder. Since dot's fifth review, leftovers that are only probably
+    /// SeedSync's (a hard kill before the engine named its file, lftp's
+    /// records from before claims) are continued only there: the
+    /// supervisor copies them in first (`fetch::seed`). In any other
+    /// folder the engines leave them alone; see
+    /// `a_probably_own_file_elsewhere_is_never_written_to`.
     fn downloads(&self) -> PathBuf {
-        self.local.path().join("downloads")
+        self.local.path().join(seedsync_core::FETCH_DIR)
     }
 
     fn config(&self, s: &Server) -> SftpConfig {
@@ -1142,6 +1149,97 @@ async fn something_already_here_is_never_touched_by_either_engine() {
     }
     f.clear("big.bin");
     f.clear("Show S01");
+}
+
+/// dot's fifth review: in the download folder, a file that is only
+/// probably SeedSync's is never written to by either engine, also when its
+/// bytes don't match the seedbox (the native engine would start it over and
+/// cut it to zero). Three ways to be "probably": lftp's records from before
+/// claims, claimed but never named (a hard kill), and named under other
+/// numbers but with the same content (the Unraid mover). Every byte, the
+/// date and the records stay; the supervisor continues a copy instead.
+#[tokio::test]
+async fn a_probably_own_file_elsewhere_is_never_written_to() {
+    use seedsync_transfer::partial;
+    use std::os::unix::fs::MetadataExt;
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let here = f.local.path().join("downloads");
+    let size = 5_000_001u64;
+    let half = size / 2;
+    for eng in [Eng::Native, Eng::Lftp] {
+        for how in [
+            "lftp's record",
+            "claimed, never named",
+            "moved by the mover",
+        ] {
+            let _ = std::fs::remove_dir_all(&here);
+            std::fs::create_dir(&here).unwrap();
+            let path = here.join("odd.bin");
+            let status = partial::status_path(&path);
+            // Half a file of the right length but the wrong bytes.
+            std::fs::write(&path, vec![0xAB; half as usize]).unwrap();
+            std::fs::write(
+                &status,
+                format!("size={size}\n0.pos={half}\n0.limit={size}\n"),
+            )
+            .unwrap();
+            match how {
+                "claimed, never named" => {
+                    std::fs::remove_file(&path).unwrap();
+                    partial::claim(&here, "odd.bin").unwrap();
+                    std::fs::write(&path, vec![0xAB; half as usize]).unwrap();
+                }
+                "moved by the mover" => {
+                    std::fs::remove_file(&path).unwrap();
+                    partial::claim(&here, "odd.bin").unwrap();
+                    std::fs::write(&path, vec![0xAB; half as usize]).unwrap();
+                    partial::stamp(&here, "odd.bin").unwrap();
+                    // A new inode, same bytes and date.
+                    let t = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    let tmp = here.join("moving");
+                    std::fs::copy(&path, &tmp).unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&tmp)
+                        .unwrap()
+                        .set_modified(t)
+                        .unwrap();
+                    std::fs::rename(&tmp, &path).unwrap();
+                }
+                _ => {}
+            }
+            assert_eq!(
+                partial::ownership(&here, "odd.bin", false),
+                partial::Ownership::Adopted,
+                "{how}"
+            );
+            let before = std::fs::read(&path).unwrap();
+            let meta = std::fs::metadata(&path).unwrap();
+            let status_before = std::fs::read(&status).unwrap();
+            let mut job = f.real_job("odd.bin");
+            job.local_dir = here.clone();
+            let err = f.run(&s, eng, None, &job).await.unwrap_err();
+            assert_eq!(err.kind, K::LocalExists, "{eng:?} {how}: {err}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{eng:?} {how}");
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!(
+                (after.ino(), after.mtime(), after.mtime_nsec(), after.len()),
+                (meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len()),
+                "{eng:?} {how}"
+            );
+            assert_eq!(
+                std::fs::read(&status).unwrap(),
+                status_before,
+                "{eng:?} {how}"
+            );
+            assert_eq!(
+                partial::ownership(&here, "odd.bin", false),
+                partial::Ownership::Adopted,
+                "{eng:?} {how}: still only probably SeedSync's"
+            );
+        }
+    }
 }
 
 /// The coordinator's question: on an Unraid user share (FUSE) the device

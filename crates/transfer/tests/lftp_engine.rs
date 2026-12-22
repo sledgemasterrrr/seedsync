@@ -777,11 +777,13 @@ async fn folder_stopped_early_resumes_without_gaps() {
         .stdout;
     c.close().await;
     let pack = f.downloads().join("Pack");
-    // SeedSync's own download, left by an earlier start.
+    // SeedSync's own download, left by an earlier start (and named when
+    // that start ended).
     seedsync_transfer::partial::claim(&f.downloads(), "Pack").unwrap();
     std::fs::create_dir(&pack).unwrap();
     std::fs::write(pack.join("a.bin"), b"").unwrap();
     std::fs::write(pack.join("b.bin"), head).unwrap();
+    seedsync_transfer::partial::stamp(&f.downloads(), "Pack").unwrap();
 
     let mut job = f.job("Pack", true);
     let size = BIG_MB * 1024 * 1024;

@@ -1646,9 +1646,15 @@ async fn deleting_a_local_folder_removes_all_of_it() {
 }
 
 /// An extraction that was interrupted can leave the only copy of a file in a
-/// hidden folder.
+/// hidden folder; so can a download's move into place (dot's fifth review),
+/// in the fetch folder of a download folder inside the item.
 #[tokio::test]
 async fn a_folder_with_kept_files_is_not_deleted() {
+    a_folder_with_kept_files_is_not_deleted_in(false).await;
+    a_folder_with_kept_files_is_not_deleted_in(true).await;
+}
+
+async fn a_folder_with_kept_files_is_not_deleted_in(swap: bool) {
     let env = Env::new();
     env.fake
         .set_remote(vec![ScannedFile::dir("Show", Some(1), vec![file("e1", 4)])]);
@@ -1657,15 +1663,24 @@ async fn a_folder_with_kept_files_is_not_deleted() {
         state(s, "Show") == Some(FileState::Downloaded)
     })
     .await;
-    let kept = env
-        .local
-        .join("Show/.seedsync-extract-backup-4194399-5-0123456789abcdef-0");
+    let kept = if swap {
+        env.local
+            .join("Show/Sub/.seedsync-fetch/.seedsync-swaps/Ep.1")
+    } else {
+        env.local
+            .join("Show/.seedsync-extract-backup-4194399-5-0123456789abcdef-0")
+    };
     std::fs::create_dir_all(kept.join("old")).unwrap();
     std::fs::write(kept.join("old/0"), b"only copy").unwrap();
 
     h.command("Show", Command::DeleteLocal).await.unwrap();
+    let kind = if swap {
+        "a download replaced"
+    } else {
+        "interrupted"
+    };
     let snap = wait_for(&h, "refused", |s| {
-        s.deleting.is_empty() && s.notices.iter().any(|n| n.text.contains("interrupted"))
+        s.deleting.is_empty() && s.notices.iter().any(|n| n.text.contains(kind))
     })
     .await;
     let kept_name = kept.to_str().unwrap();
@@ -2054,27 +2069,65 @@ async fn an_unchecked_download_never_replaces_whats_here() {
 /// it is deleted: it is left, and the next try downloads beside it.
 #[tokio::test]
 async fn a_copy_only_probably_seedsyncs_is_never_deleted() {
+    use std::os::unix::fs::MetadataExt;
     let env = Env::new();
     env.fake.set_remote(vec![file("a.mkv", 10)]);
     env.fake.with(|w| {
         w.bad_sums.insert("a.mkv".into(), 1);
     });
+    // Claimed, never named: a hard kill before the engine ended.
     seedsync_transfer::partial::claim(&env.local, "a.mkv").unwrap();
-    std::fs::write(env.local.join("a.mkv"), b"part").unwrap();
+    let a = env.local.join("a.mkv");
+    std::fs::write(&a, b"part").unwrap();
+    std::fs::write(seedsync_transfer::partial::status_path(&a), "size=10\n").unwrap();
+    let meta = std::fs::metadata(&a).unwrap();
+    let untouched = || {
+        let m = std::fs::metadata(&a).unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), b"part");
+        assert_eq!(
+            (m.ino(), m.mtime(), m.mtime_nsec()),
+            (meta.ino(), meta.mtime(), meta.mtime_nsec())
+        );
+    };
+    // dot's fifth review: it is never written to. A copy is continued in
+    // the fetch folder.
+    env.fake.plan("a.mkv", &[Plan::Hang]);
     let h = env.start();
     h.command("a.mkv", Command::Queue).await.ok();
-    let snap = wait_for(&h, "downloaded beside it", |s| {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while env.fake.started("a.mkv") == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let fetch = env.local.join(seedsync_core::FETCH_DIR);
+    assert_eq!(std::fs::read(fetch.join("a.mkv")).unwrap(), b"part");
+    assert!(seedsync_transfer::partial::status_path(&fetch.join("a.mkv")).exists());
+    untouched();
+    h.shutdown().await;
+    untouched();
+    // Then the copy comes out wrong once (it is SeedSync's and may go), is
+    // fetched again, checks out and replaces what was here.
+    let h = env.start();
+    h.command("a.mkv", Command::Queue).await.ok();
+    let snap = wait_for(&h, "downloaded", |s| {
         state(s, "a.mkv") == Some(FileState::Downloaded)
     })
     .await;
     assert!(
-        snap.notices
+        !snap
+            .notices
             .iter()
             .any(|n| n.text.contains("may not be SeedSync's own")),
         "{:?}",
         snap.notices
     );
-    assert_eq!(env.fake.started("a.mkv"), 2);
+    assert_eq!(env.fake.started("a.mkv"), 3);
+    assert_eq!(std::fs::read(&a).unwrap(), vec![0u8; 10]);
+    assert!(
+        !seedsync_transfer::partial::status_path(&a).exists(),
+        "old record gone"
+    );
+    assert!(!seedsync_transfer::partial::claimed(&env.local).contains("a.mkv"));
     h.shutdown().await;
 }
 

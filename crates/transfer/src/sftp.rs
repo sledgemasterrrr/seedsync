@@ -18,6 +18,7 @@
 
 use crate::error::{TransferError, TransferErrorKind};
 use crate::lftp::{StopHandle, TransferJob, check_free_space, validate_name};
+use crate::partial::source_path;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
 use russh_sftp::client::RawSftpSession;
@@ -93,6 +94,7 @@ pub struct SftpEngine {
 #[derive(Debug)]
 pub struct SftpTransfer {
     name: String,
+    local_dir: PathBuf,
     task: Option<tokio::task::JoinHandle<Result<(), TransferError>>>,
     stop: StopHandle,
 }
@@ -119,10 +121,12 @@ impl SftpEngine {
         let config = self.config.clone();
         let job = job.clone();
         let name = job.name.clone();
+        let job_dir = job.local_dir.clone();
         info!(name = %job.name, is_dir = job.is_dir, engine = "native", "transfer started");
         let task = tokio::spawn(async move { run_job(config, job, stop_rx).await });
         Ok(SftpTransfer {
             name,
+            local_dir: job_dir,
             task: Some(task),
             stop,
         })
@@ -148,13 +152,15 @@ impl SftpTransfer {
                 "the download was already collected",
             ));
         };
-        match task.await {
+        let result = match task.await {
             Ok(r) => r,
             Err(e) => Err(TransferError::new(
                 TransferErrorKind::Temporary,
                 format!("the download task ended unexpectedly: {e}"),
             )),
-        }
+        };
+        crate::partial::stamp_after(&self.local_dir, &self.name).await;
+        result
     }
 }
 
@@ -758,15 +764,6 @@ impl Source {
         let mtime = self.mtime.map_or_else(|| "-".to_owned(), |t| t.to_string());
         format!("seedsync-source 1\nsize={}\nmtime={mtime}\n", self.size)
     }
-}
-
-/// Where the [`Source`] of `part` is saved. Hidden, and ending in the
-/// status suffix so the scans never list it.
-fn source_path(part: &Path) -> PathBuf {
-    let mut name = std::ffi::OsString::from(".seedsync-source-");
-    name.push(part.file_name().unwrap_or_default());
-    name.push(LFTP_STATUS_SUFFIX);
-    part.with_file_name(name)
 }
 
 /// Saves the source record atomically.

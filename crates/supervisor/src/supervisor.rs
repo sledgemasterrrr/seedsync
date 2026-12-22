@@ -1689,7 +1689,9 @@ impl<F: BackendFactory> Supervisor<F> {
         }
         let local_dir = PathBuf::from(&self.settings.lftp.local_path);
         let placement = fetch::place(&local_dir, &name, is_dir);
-        if placement.staged {
+        if placement.seed {
+            info!(%name, "probably SeedSync's unfinished download, not surely; continuing a copy beside it");
+        } else if placement.staged {
             info!(%name, "something not SeedSync's is in the way; downloading beside it");
         }
         job.local_dir = placement.dir.clone();
@@ -1717,8 +1719,14 @@ impl<F: BackendFactory> Supervisor<F> {
         let config = self.config_generation;
         tokio::spawn(async move {
             // Go on with the names an earlier attempt used, whatever the
-            // setting says by now, in the folder this download writes to.
-            let (root, item) = (placement.dir.clone(), name.clone());
+            // setting says by now, in the folder this download writes to
+            // (or the one its copy comes from).
+            let root = if placement.seed {
+                local_dir.clone()
+            } else {
+                placement.dir.clone()
+            };
+            let item = name.clone();
             let earlier =
                 tokio::task::spawn_blocking(move || naming::unfinished(&root, &item, is_dir))
                     .await
@@ -2017,11 +2025,7 @@ impl<F: BackendFactory> Supervisor<F> {
                 if meta.is_dir() {
                     // Hidden from the scan, so nobody would know.
                     if let Some(kept) = seedsync_extract::kept_files_in(&path)? {
-                        return Err(std::io::Error::other(format!(
-                            "{} still has files kept from an interrupted extraction. Move them \
-                             out or delete that folder first",
-                            kept.display()
-                        )));
+                        return Err(seedsync_extract::kept_error(&kept));
                     }
                     std::fs::remove_dir_all(&path)
                 } else {
@@ -2738,6 +2742,22 @@ async fn download<E: Engine, L: RemoteLister>(
             Box::new(move || std::fs::create_dir_all(dir)),
         )
         .await?;
+    }
+    if placement.seed {
+        // Probably SeedSync's own unfinished download, but not surely: it
+        // is never written to. A copy goes on in the fetch folder instead.
+        let (root, item, is_dir) = (local_dir.to_owned(), job.name.clone(), job.is_dir);
+        match tokio::task::spawn_blocking(move || fetch::seed(&root, &item, is_dir)).await {
+            Ok(Ok(())) => {
+                info!(name = %job.name, "continuing a copy of the unfinished download in the fetch folder")
+            }
+            Ok(Err(e)) => {
+                warn!(name = %job.name, error = %e, "could not copy the unfinished download; downloading it afresh beside it")
+            }
+            Err(e) => {
+                warn!(name = %job.name, error = %e, "could not copy the unfinished download; downloading it afresh beside it")
+            }
+        }
     }
     let t = engine.start(job).await?;
     let stop = t.stop_handle();

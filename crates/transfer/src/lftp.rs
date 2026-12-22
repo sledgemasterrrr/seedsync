@@ -455,6 +455,7 @@ impl RunningTransfer {
             Ok(()) => info!(name = %self.name, "transfer finished"),
             Err(e) => info!(name = %self.name, kind = ?e.kind, error = %e, "transfer ended"),
         }
+        partial::stamp_after(&self.local_dir, &self.name).await;
         result
     }
 

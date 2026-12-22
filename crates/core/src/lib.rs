@@ -41,6 +41,11 @@ pub const JOBS_DIR: &str = ".seedsync-jobs";
 /// copy is moved into place only once it matches the seedbox.
 pub const FETCH_DIR: &str = ".seedsync-fetch";
 
+/// Inside [`FETCH_DIR`]: one folder per move of a checked copy into place,
+/// with its list and, under `old/`, the files it replaced until the new
+/// ones are confirmed. Those can be the only copy of a user's file.
+pub const SWAPS_DIR: &str = ".seedsync-swaps";
+
 #[cfg(test)]
 mod tests {
     use super::*;
