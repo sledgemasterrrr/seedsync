@@ -2398,6 +2398,10 @@ async fn download<E: Engine, L: RemoteLister>(
         }
         verify::Checked::Differs(files) => {
             let count = files.len();
+            let not_here = files
+                .iter()
+                .filter(|f| std::fs::symlink_metadata(f).map_or(true, |m| !m.is_file()))
+                .count();
             let first = files
                 .first()
                 .and_then(|f| f.strip_prefix(&placement.dir).ok())
@@ -2413,7 +2417,12 @@ async fn download<E: Engine, L: RemoteLister>(
             .await?;
             Err(TransferError::new(
                 TransferErrorKind::Mismatch,
-                if count == 1 {
+                if not_here > 0 {
+                    format!(
+                        "{not_here} of the seedbox's files (first '{first}') weren't downloaded; \
+                         links inside a folder on the seedbox are not downloaded"
+                    )
+                } else if count == 1 {
                     format!("'{first}' did not match the seedbox and is downloaded again")
                 } else {
                     format!(

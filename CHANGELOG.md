@@ -73,6 +73,10 @@ Fixes from a security and reliability review of 1.0.0.
   files are flushed to disk before the check. The built-in SFTP
   downloader also flushes its data before each progress save, so a power
   cut can't leave a progress file that is ahead of the data.
+- **lftp no longer creates links in the download folder.** A link inside a
+  seedbox folder could become a local link pointing outside it. Such links
+  are now left out by both engines. A folder that keeps missing files
+  stops after three tries with a problem that says why.
 - **A restart during the check no longer leaves a download half-done.** The
   download is resumed and checked again.
 - **Downloaded means the exact size.** A local copy bigger than the seedbox

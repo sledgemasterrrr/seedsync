@@ -624,13 +624,12 @@ async fn unwritable_local_folder() {
     std::fs::set_permissions(&ro, perms).unwrap();
     let mut job = f.job("odd.bin", false);
     job.local_dir = ro;
-    let err = SftpEngine::new(f.config(&s))
-        .start(&job)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap_err();
+    // Refused when the download claims its target, before anything runs,
+    // or by the engine itself: either way a permission error.
+    let err = match SftpEngine::new(f.config(&s)).start(&job).await {
+        Ok(t) => t.wait().await.unwrap_err(),
+        Err(e) => e,
+    };
     assert_eq!(err.kind, K::LocalPermission, "{err}");
 }
 

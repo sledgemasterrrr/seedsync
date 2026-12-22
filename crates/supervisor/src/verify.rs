@@ -148,13 +148,17 @@ async fn compare<L: RemoteLister>(
     let mut total = 0u64;
     let mut modified = None;
     for item in &items {
-        let len = match std::fs::metadata(&item.local) {
-            Ok(m) => m.len(),
-            Err(e) => {
-                return Err(temporary(format!(
-                    "'{}' is missing after the download ({e})",
-                    item.remote
-                )));
+        let len = match std::fs::symlink_metadata(&item.local) {
+            Ok(m) if m.is_file() => m.len(),
+            // Missing (or not a plain file) after the download: the engine
+            // didn't bring it, so it is a difference, counted toward the
+            // retry cap, never an endless retry. A link inside a folder on
+            // the seedbox ends up here: the scan follows it, the engines
+            // don't.
+            _ => {
+                warn!(file = %item.remote, "not downloaded");
+                differs.push(item.local.clone());
+                continue;
             }
         };
         let (local, digest) = tokio::join!(

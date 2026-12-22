@@ -797,7 +797,7 @@ fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -
     let local = lftp_quote(&job.local_path().to_string_lossy());
     if job.is_dir {
         s.push(format!(
-            "mirror -c --no-perms --parallel={} --use-pget-n={n} {remote} {local}",
+            "mirror -c --no-perms --no-symlinks --parallel={} --use-pget-n={n} {remote} {local}",
             job.parallel_files.max(1)
         ));
     } else {
@@ -919,7 +919,7 @@ mod tests {
             partial::Start::Continue,
         );
         assert!(s.contains(r#"open -u "seed," -p 2222"#));
-        assert!(s.ends_with(r#"mirror -c --no-perms --parallel=3 --use-pget-n=4 "/home/seed/done/Show S01" "/downloads/Show S01""#));
+        assert!(s.ends_with(r#"mirror -c --no-perms --no-symlinks --parallel=3 --use-pget-n=4 "/home/seed/done/Show S01" "/downloads/Show S01""#));
     }
 
     #[test]

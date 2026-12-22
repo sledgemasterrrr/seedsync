@@ -565,13 +565,12 @@ async fn unwritable_local_folder() {
     std::fs::set_permissions(&ro, perms).unwrap();
     let mut job = f.job(AWKWARD, false);
     job.local_dir = ro;
-    let err = LftpEngine::new(f.config(&s))
-        .start(&job)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap_err();
+    // Refused when the download claims its target, before anything runs,
+    // or by the engine itself: either way a permission error.
+    let err = match LftpEngine::new(f.config(&s)).start(&job).await {
+        Ok(t) => t.wait().await.unwrap_err(),
+        Err(e) => e,
+    };
     assert_eq!(err.kind, K::LocalPermission, "{err}");
 }
 
