@@ -32,10 +32,14 @@ start_smb() {
     pid directory = $dir/state
     ncalrpc dir = $dir/state/ncalrpc
     log file = $dir/state/log
+    log level = 3
 [share]
     path = $dir/share
     guest ok = yes
     read only = no
+    force user = $(id -un)
+    create mask = 0777
+    directory mask = 0777
     case sensitive = no
     preserve case = yes
 EOF
@@ -44,6 +48,7 @@ EOF
     if [ -d /sys/kernel/security/apparmor ] && command -v aa-exec >/dev/null; then
         free=(aa-exec -p unconfined --)
     fi
+    chmod 777 "$dir/share"
     as_root ${free[@]+"${free[@]}"} smbd -D -s "$dir/smb.conf"
     for _ in $(seq 50); do
         (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break
@@ -54,7 +59,7 @@ EOF
     if ! mkdir "$dir/mount/probe" || ! rmdir "$dir/mount/probe"; then
         echo "the SMB share can't be written to:" >&2
         ls -lan "$dir" "$dir/mount" >&2
-        as_root tail -n 20 "$dir/state/log" >&2 || true
+        as_root tail -n 80 "$dir/state/log" >&2 || true
         as_root dmesg | grep -iE "cifs|smbd|apparmor" | tail -n 20 >&2 || true
         return 1
     fi
