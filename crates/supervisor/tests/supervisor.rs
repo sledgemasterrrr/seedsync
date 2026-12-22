@@ -66,6 +66,11 @@ struct World {
     unpacking_now: usize,
     max_unpacking: usize,
     deleted_remote: Vec<String>,
+    /// Each file a seedbox delete removed.
+    deleted_files: Vec<String>,
+    /// Files that appear on the seedbox as the next scan after a checksum
+    /// lists it, each once (top-level name, file).
+    appear_after_sum: Vec<(String, ScannedFile)>,
     engines_used: Vec<TransferEngine>,
     /// Each start, and whether it was told to use a temporary name.
     temp_names: Vec<(String, bool)>,
@@ -164,6 +169,25 @@ impl RemoteLister for FakeLister {
         });
         Ok(())
     }
+    async fn delete_files(&mut self, name: &str, files: &[String]) -> Result<(), RemoteError> {
+        fn prune(f: &mut ScannedFile, at: &str, files: &[String]) -> bool {
+            if f.is_dir {
+                f.children
+                    .retain_mut(|c| prune(c, &format!("{at}/{}", c.name), files));
+                f.size = f.children.iter().map(|c| c.size).sum();
+                !f.children.is_empty()
+            } else {
+                !files.iter().any(|x| x == at)
+            }
+        }
+        self.0.with(|w| {
+            w.deleted_remote.push(name.to_owned());
+            w.deleted_files.extend(files.iter().cloned());
+            w.remote
+                .retain_mut(|f| f.name != name || prune(f, name, files));
+        });
+        Ok(())
+    }
     async fn digest(&mut self, rel: &str, _: Duration) -> Result<RemoteDigest, RemoteError> {
         let delay = self.0.with(|w| w.sum_delay);
         tokio::time::sleep(delay).await;
@@ -192,6 +216,12 @@ impl RemoteLister for FakeLister {
                 after = Some((node.size, node.modified.map(|t| t + 1)));
             }
             let mut sum: [u8; 32] = Sha256::digest(vec![0u8; node.size as usize]).into();
+            for (top, f) in std::mem::take(&mut w.appear_after_sum) {
+                if let Some(d) = w.remote.iter_mut().find(|d| d.name == top) {
+                    d.size += f.size;
+                    d.children.push(f);
+                }
+            }
             if let Some(left) = w.bad_sums.get_mut(rel)
                 && *left > 0
             {
@@ -1624,6 +1654,63 @@ async fn deleting_on_the_seedbox() {
     h.shutdown().await;
 }
 
+/// dot's third review: the seedbox delete lists the folder afresh just
+/// before, checks every file of that listing, and deletes only those. A
+/// file that appeared after the last scan is never deleted unchecked.
+#[tokio::test]
+async fn deleting_a_folder_on_the_seedbox_removes_only_checked_files() {
+    let env = Env::new();
+    env.fake.set_remote(vec![ScannedFile::dir(
+        "Show",
+        Some(1),
+        vec![file("e1", 4), file("e2", 6)],
+    )]);
+    let h = env.start();
+    wait_for(&h, "downloaded", |s| {
+        state(s, "Show") == Some(FileState::Downloaded)
+    })
+    .await;
+    // A new episode lands on the seedbox while the user clicks delete.
+    env.fake.with(|w| {
+        w.appear_after_sum.push(("Show".into(), file("e3", 5)));
+    });
+    h.command("Show", Command::DeleteRemote).await.unwrap();
+    let snap = wait_for(&h, "refused", |s| {
+        s.deleting.is_empty()
+            && s.notices
+                .iter()
+                .any(|n| n.text.contains("changed while it was checked"))
+    })
+    .await;
+    assert!(
+        env.fake.with(|w| w.deleted_files.is_empty()),
+        "{:?}",
+        snap.notices
+    );
+
+    // A listing that holds still: only the files checked go, which here is
+    // everything (the grown folder is fetched again and checked first).
+    wait_for(&h, "e3 downloaded too", |s| {
+        state(s, "Show") == Some(FileState::Downloaded)
+            && s.files
+                .iter()
+                .any(|f| f.name == "Show" && f.local_size == Some(15))
+    })
+    .await;
+    h.command("Show", Command::DeleteRemote).await.unwrap();
+    wait_for(&h, "deleted", |s| {
+        s.deleting.is_empty()
+            && s.files
+                .iter()
+                .any(|f| f.name == "Show" && !f.exists_remotely())
+    })
+    .await;
+    let mut gone = env.fake.with(|w| w.deleted_files.clone());
+    gone.sort();
+    assert_eq!(gone, ["Show/e1", "Show/e2", "Show/e3"]);
+    h.shutdown().await;
+}
+
 /// dot's review: the plain delete compares both copies again first. A
 /// copy here that no longer matches (changed since its check) keeps the
 /// seedbox's: it may be the last good one.
@@ -1876,7 +1963,7 @@ async fn an_unchecked_download_never_replaces_whats_here() {
     let snap = wait_for(&h, "ended", |s| {
         s.notices
             .iter()
-            .any(|n| n.text.contains("couldn't check it against the seedbox"))
+            .any(|n| n.text.contains("Couldn't check the new copy of 'a.mkv'"))
     })
     .await;
     assert!(
@@ -1887,7 +1974,54 @@ async fn an_unchecked_download_never_replaces_whats_here() {
         snap.notices
     );
     assert_eq!(std::fs::read(env.local.join("a.mkv")).unwrap(), b"mine");
+    // dot's third review: nothing new was kept, so it doesn't count as
+    // downloaded (and isn't fetched over and over either).
+    assert!(snap.previously_downloaded.iter().all(|p| p.name != "a.mkv"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(env.fake.started("a.mkv"), 1);
+    let snap = h.snapshot();
+    assert_ne!(state(&snap, "a.mkv"), Some(FileState::Downloaded));
+    assert_ne!(state(&snap, "a.mkv"), Some(FileState::Unchecked));
     assert!(!env.local.join(seedsync_core::FETCH_DIR).exists());
+    h.shutdown().await;
+}
+
+/// dot's third review: a swap stopped half-way (a crash after its list was
+/// written and the original moved aside) is finished by the next try, from
+/// its list, and the result checked where it is; nothing is downloaded
+/// again and the original is let go only then.
+#[tokio::test]
+async fn a_swap_stopped_half_way_is_finished_on_the_next_start() {
+    use std::os::unix::fs::MetadataExt;
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a.mkv", 10)]);
+    let fetch = env.local.join(seedsync_core::FETCH_DIR);
+    let swap = fetch.join(".seedsync-swaps/a.mkv.1");
+    std::fs::create_dir_all(swap.join("old")).unwrap();
+    // The checked copy (the fake seedbox's file is zeros) and the original,
+    // already moved aside by the stopped swap.
+    std::fs::write(fetch.join("a.mkv"), [0u8; 10]).unwrap();
+    seedsync_transfer::partial::claim(&fetch, "a.mkv").unwrap();
+    std::fs::write(swap.join("old/0"), b"mine").unwrap();
+    let m = std::fs::metadata(swap.join("old/0")).unwrap();
+    let ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
+    std::fs::write(
+        swap.join("list"),
+        format!("seedsync-swap 1\n- 4 {ns}\nend\n"),
+    )
+    .unwrap();
+    let h = env.start();
+    h.command("a.mkv", Command::Queue).await.ok();
+    wait_for(&h, "finished and checked", |s| {
+        state(s, "a.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(env.fake.started("a.mkv"), 0, "nothing downloaded again");
+    assert_eq!(
+        std::fs::read(env.local.join("a.mkv")).unwrap(),
+        vec![0u8; 10]
+    );
+    assert!(!fetch.exists(), "the swap's folder and the copy are gone");
     h.shutdown().await;
 }
 

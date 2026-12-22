@@ -363,6 +363,9 @@ enum Done {
     Checked(CheckedCopy),
     /// It has the right size but could not be compared, for this reason.
     Unchecked(String),
+    /// It could not be compared, for this reason, so it was let go and
+    /// what was already here kept: nothing new was downloaded.
+    Kept(String),
 }
 
 /// After this many downloads in a row that don't match the seedbox,
@@ -1100,8 +1103,17 @@ impl<F: BackendFactory> Supervisor<F> {
                         self.forget_checked(&name);
                         self.model_file(&name).and_then(|f| f.remote_size)
                     }
+                    Done::Kept(why) => {
+                        warn!(%name, %why, "unchecked download let go");
+                        self.notice(format!(
+                            "Couldn't check the new copy of '{name}' against the seedbox: {why}"
+                        ));
+                        None
+                    }
                 };
-                self.record_download(&name, size);
+                if !matches!(done, Done::Kept(_)) {
+                    self.record_download(&name, size);
+                }
                 self.clear_problem(&ProblemId::DownloadFailing(name.clone()));
                 self.clear_problem(&ProblemId::LocalPermission(name.clone()));
                 // Show the finished file straight away.
@@ -1981,6 +1993,8 @@ impl<F: BackendFactory> Supervisor<F> {
                 // SeedSync's own leftovers of it go too: a copy being
                 // fetched beside it and the download records.
                 let fetch = fetch::fetch_dir(&local_dir);
+                // A swap left half-way is given up; what it replaced stays.
+                fetch::drop_swap(&local_dir, &owned_name)?;
                 for p in [
                     fetch.join(&owned_name),
                     seedsync_transfer::partial::status_path(&fetch.join(&owned_name)),
@@ -2038,25 +2052,15 @@ impl<F: BackendFactory> Supervisor<F> {
         let name = name.to_owned();
         info!(%name, "deleting on the seedbox");
         tokio::spawn(async move {
-            let checked = match &job {
-                None => Ok(()),
-                Some(job) => match verify::verify(&mut lister, job).await {
-                    Ok(verify::Checked::Same { .. }) => Ok(()),
-                    Ok(verify::Checked::Unchecked(why)) => Err(format!(
-                        "not deleted: the copy here couldn't be checked against the seedbox's ({why})"
-                    )),
-                    Ok(verify::Checked::Differs(_)) => {
-                        Err("not deleted: the copy here no longer matches the seedbox's".to_owned())
-                    }
-                    Ok(verify::Checked::Changed(why)) => Err(format!("not deleted: {why}")),
-                    Err(e) => Err(format!(
-                        "not deleted: couldn't compare the copies first ({e})"
-                    )),
+            let result = match job {
+                None => lister.delete(&name).await.map_err(|e| e.to_string()),
+                Some(job) => match checked_files(&mut lister, job).await {
+                    Ok(files) => lister
+                        .delete_files(&name, &files)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(why) => Err(why),
                 },
-            };
-            let result = match checked {
-                Ok(()) => lister.delete(&name).await.map_err(|e| e.to_string()),
-                Err(why) => Err(why),
             };
             lister.disconnect().await;
             let _ = tx
@@ -2475,6 +2479,77 @@ fn is_plain_name(name: &str) -> bool {
         || name.contains('\0'))
 }
 
+/// The seedbox's item as a fresh, complete listing shows it now.
+async fn listed_now<L: RemoteLister>(lister: &mut L, name: &str) -> Result<ScannedFile, String> {
+    let listing = lister
+        .scan()
+        .await
+        .map_err(|e| format!("not deleted: couldn't list the seedbox folder ({e})"))?;
+    if !listing.complete {
+        return Err("not deleted: the seedbox folder couldn't be listed completely".to_owned());
+    }
+    listing
+        .files
+        .into_iter()
+        .find(|f| f.name == name)
+        .ok_or_else(|| format!("not deleted: '{name}' is no longer on the seedbox"))
+}
+
+/// Before a seedbox delete: lists the item afresh, compares every file of
+/// that listing with the copy here, and lists it again. Gives the files
+/// (paths under the seedbox folder) that were checked and are still as
+/// they were; nothing else may be deleted.
+async fn checked_files<L: RemoteLister>(
+    lister: &mut L,
+    mut job: TransferJob,
+) -> Result<Vec<String>, String> {
+    let before = listed_now(lister, &job.name).await?;
+    if before.is_dir != job.is_dir {
+        return Err("not deleted: the seedbox's copy is a different kind of item now".to_owned());
+    }
+    if before.is_dir {
+        job.files = remote_file_sizes(&before);
+    } else {
+        job.expected_size = Some(before.size);
+    }
+    match verify::verify(lister, &job).await {
+        Ok(verify::Checked::Same { .. }) => {}
+        Ok(verify::Checked::Unchecked(why)) => {
+            return Err(format!(
+                "not deleted: the copy here couldn't be checked against the seedbox's ({why})"
+            ));
+        }
+        Ok(verify::Checked::Differs(_)) => {
+            return Err("not deleted: the copy here no longer matches the seedbox's".to_owned());
+        }
+        Ok(verify::Checked::Changed(why)) => return Err(format!("not deleted: {why}")),
+        Err(e) => {
+            return Err(format!(
+                "not deleted: couldn't compare the copies first ({e})"
+            ));
+        }
+    }
+    let after = listed_now(lister, &job.name).await?;
+    if after.is_dir != before.is_dir
+        || seedsync_core::model::remote_fingerprint(&after)
+            != seedsync_core::model::remote_fingerprint(&before)
+    {
+        return Err("not deleted: the seedbox's copy changed while it was checked".to_owned());
+    }
+    Ok(if before.is_dir {
+        job.files
+            .iter()
+            .filter_map(|(rel, _)| {
+                let parts: Option<Vec<&str>> =
+                    rel.components().map(|c| c.as_os_str().to_str()).collect();
+                Some(format!("{}/{}", job.name, parts?.join("/")))
+            })
+            .collect()
+    } else {
+        vec![job.name.clone()]
+    })
+}
+
 /// Removes a file or folder if it is there; links are removed, not
 /// followed.
 fn remove_any(path: &std::path::Path) -> std::io::Result<()> {
@@ -2515,6 +2590,88 @@ async fn download<E: Engine, L: RemoteLister>(
             )),
         }
     };
+    // Tells the supervisor the copy is being moved into place, saving the
+    // check's record first, and waits until it is saved.
+    let placing = |copy: Option<CheckedCopy>| {
+        let name = job.name.clone();
+        async move {
+            let (saved, done) = oneshot::channel();
+            let _ = tx
+                .send(Event::Placing {
+                    name,
+                    config,
+                    copy,
+                    saved,
+                })
+                .await;
+            let _ = done.await;
+        }
+    };
+    // The copy as it is now in `dir`, for the check's record.
+    let scan_here = |dir: PathBuf| {
+        let (item, temp) = (job.name.clone(), job.use_temp_file);
+        async move {
+            tokio::task::spawn_blocking(move || {
+                LocalScanner::new(dir, temp)
+                    .scan_single(&item)
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+    };
+    if placement.staged && fetch::swap_pending(local_dir, &job.name) {
+        // An earlier try stopped half-way through moving the checked copy
+        // into place: that is finished first, then checked where it is.
+        let (stop, _) = StopHandle::new();
+        let _ = tx
+            .send(Event::Started {
+                name: job.name.clone(),
+                stop: stop.clone(),
+                temp_file: job.use_temp_file,
+            })
+            .await;
+        let (root, item) = (local_dir.to_owned(), job.name.clone());
+        blocking(
+            "could not finish moving the checked download into place",
+            Box::new(move || fetch::resume_swap(&root, &item).map(|_| ())),
+        )
+        .await?;
+        let _ = tx
+            .send(Event::Verifying {
+                name: job.name.clone(),
+            })
+            .await;
+        let mut in_place = job.clone();
+        in_place.local_dir = local_dir.to_owned();
+        let checked = tokio::select! {
+            c = verify::verify(lister, &in_place) => c?,
+            () = stop.stopped() => {
+                return Err(TransferError::new(
+                    TransferErrorKind::Stopped,
+                    "stopped while checking against the seedbox",
+                ));
+            }
+        };
+        return match checked {
+            verify::Checked::Same { copy, .. } => {
+                let here = scan_here(local_dir.to_owned()).await;
+                let copy = verify::with_trees(copy, remote, here.as_ref());
+                placing(Some(copy)).await;
+                Ok(Done::Checked(copy))
+            }
+            verify::Checked::Unchecked(why) => {
+                placing(None).await;
+                Ok(Done::Unchecked(why))
+            }
+            verify::Checked::Differs(_) | verify::Checked::Changed(_) => Err(TransferError::new(
+                TransferErrorKind::Temporary,
+                "the copy moved into place no longer matches the seedbox; it is downloaded again",
+            )),
+        };
+    }
     if placement.staged {
         let dir = placement.dir.clone();
         blocking(
@@ -2568,48 +2725,28 @@ async fn download<E: Engine, L: RemoteLister>(
     let (dir, name, is_dir) = (placement.dir.clone(), job.name.clone(), job.is_dir);
     let staged = placement.staged;
     let local_dir = local_dir.to_owned();
+    // Only the files that were checked are moved.
+    let verified: Vec<PathBuf> = if is_dir {
+        job.files.iter().map(|(rel, _)| rel.clone()).collect()
+    } else {
+        vec![PathBuf::new()]
+    };
     // Moves a finished copy into place (or, in place, ends SeedSync's claim).
     let put_in_place = {
         let (dir, name, local_dir) = (dir.clone(), name.clone(), local_dir.clone());
         move || -> std::io::Result<()> {
             if staged {
-                fetch::swap_in(&local_dir, &name)
+                fetch::swap_in(&local_dir, &name, &verified)
             } else {
                 fetch::finish(&dir, &name)
             }
-        }
-    };
-    // Tells the supervisor the copy is being moved into place, saving the
-    // check's record first, and waits until it is saved.
-    let placing = |copy: Option<CheckedCopy>| {
-        let name = name.clone();
-        async move {
-            let (saved, done) = oneshot::channel();
-            let _ = tx
-                .send(Event::Placing {
-                    name,
-                    config,
-                    copy,
-                    saved,
-                })
-                .await;
-            let _ = done.await;
         }
     };
     match checked {
         verify::Checked::Same { copy, .. } => {
             // The copy as it is now (in the fetch folder for a staged one;
             // moving it keeps every size and date).
-            let (root, item, temp) = (dir.clone(), name.clone(), job.use_temp_file);
-            let here = tokio::task::spawn_blocking(move || {
-                LocalScanner::new(root, temp)
-                    .scan_single(&item)
-                    .ok()
-                    .flatten()
-            })
-            .await
-            .ok()
-            .flatten();
+            let here = scan_here(dir.clone()).await;
             let copy = verify::with_trees(copy, remote, here.as_ref());
             placing(Some(copy)).await;
             blocking(
@@ -2628,7 +2765,7 @@ async fn download<E: Engine, L: RemoteLister>(
                 Box::new(move || fetch::drop_staged(&root, &item)),
             )
             .await?;
-            Ok(Done::Unchecked(format!(
+            Ok(Done::Kept(format!(
                 "{why}; the copy that was already here was kept"
             )))
         }

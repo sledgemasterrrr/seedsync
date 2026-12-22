@@ -287,6 +287,59 @@ async fn retry_gives_up_fast_on_errors_retrying_cannot_fix() {
     );
 }
 
+/// dot's third review: a seedbox delete removes only the files that were
+/// checked, then the folders they leave empty; a file that appeared since
+/// (and its folder) stays.
+#[tokio::test]
+async fn delete_files_removes_only_the_listed_files() {
+    let Some(s) = server() else { return };
+    let mut c = SshClient::new(s.target());
+    let dir = RemoteDir::new(&mut c).await;
+    let p = seedsync_remote::ssh::shell_quote(&dir.path);
+    sh(
+        &mut c,
+        &format!(
+            "cd {p} && mkdir -p 'Show S01/Sub' 'Show S01/Deep/er' 'Show S01/New' && echo a > 'Show S01/e1.mkv' \
+             && echo b > \"Show S01/Sub/it's -rf.mkv\" && echo c > 'Show S01/Deep/er/e3' \
+             && echo d > 'Show S01/New/late.mkv' && echo e > one.mkv"
+        ),
+    )
+    .await;
+    let mut scanner = RemoteScanner::new(c, &dir.path);
+    scanner
+        .delete_files(
+            "Show S01",
+            &[
+                "Show S01/e1.mkv".into(),
+                "Show S01/Sub/it's -rf.mkv".into(),
+                "Show S01/Deep/er/e3".into(),
+            ],
+        )
+        .await
+        .unwrap();
+    scanner
+        .delete_files("one.mkv", &["one.mkv".into()])
+        .await
+        .unwrap();
+    for (name, bad) in [
+        ("Show S01", "Show S01/../one.mkv"),
+        ("Show S01", "other/x"),
+        ("Show S01", "Show S01x/y"),
+        ("..", "../x"),
+        ("Show S01", "Show S01//x"),
+    ] {
+        let err = scanner.delete_files(name, &[bad.into()]).await.unwrap_err();
+        assert!(err.to_string().contains("refused"), "{bad:?}: {err}");
+    }
+    let files = scanner.scan().await.unwrap().files;
+    assert_eq!(files.len(), 1, "{files:?}");
+    let show = &files[0];
+    assert_eq!(show.name, "Show S01");
+    let names: Vec<&str> = show.children.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["New"], "{show:?}");
+    assert_eq!(show.children[0].children[0].name, "late.mkv");
+}
+
 #[tokio::test]
 async fn delete_entry_removes_only_the_named_item() {
     let Some(s) = server() else { return };

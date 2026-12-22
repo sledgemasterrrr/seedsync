@@ -30,7 +30,7 @@ pub(crate) fn fetch_dir(local_dir: &Path) -> PathBuf {
 /// Decides where `name` is downloaded. Blocking (a few file checks).
 pub(crate) fn place(local_dir: &Path, name: &str, is_dir: bool) -> Placement {
     let fetch = fetch_dir(local_dir);
-    let already_fetching = partial::exists(&fetch, name);
+    let already_fetching = partial::exists(&fetch, name) || swap_pending(local_dir, name);
     let in_the_way = partial::exists(local_dir, name) && !partial::owns(local_dir, name, is_dir);
     if already_fetching || in_the_way {
         Placement {
@@ -98,180 +98,537 @@ fn kind_at(path: &Path) -> Option<bool> {
     std::fs::symlink_metadata(path).ok().map(|m| m.is_dir())
 }
 
-/// Where the files a swap replaces are kept until the whole swap has
-/// landed: inside the fetch folder, so the scans never show them.
-const OLD_DIR: &str = ".seedsync-old";
+/// Where swaps keep their lists and the files they replace, inside the
+/// fetch folder so the scans never show them.
+const SWAPS_DIR: &str = ".seedsync-swaps";
+/// A swap's list, written before its first move; it is the plan.
+const LIST: &str = "list";
+/// The same list once every file is in place; only cleaning up is left.
+const PLACED: &str = "placed";
+/// A list given up because the user deleted the item meanwhile.
+const DROPPED: &str = "dropped";
+const HEADER: &str = "seedsync-swap 1";
 
-/// Moves the checked copy of `name` from the fetch folder into
-/// `local_dir`, replacing files of the same name and keeping anything else
-/// that is there. Everything in the way is checked first, so on a clash
-/// nothing is moved. Every file it replaces is kept until all files have
-/// landed; if a move fails, the ones already made are taken back and the
-/// originals are where they were. After a crash half-way, the kept
-/// originals stay until the next swap of `name` lands. Blocking.
-pub(crate) fn swap_in(local_dir: &Path, name: &str) -> io::Result<()> {
-    swap_in_failing_at(local_dir, name, None)
+// How a checked copy is swapped in, for whoever changes this:
+//
+// 1. Before the first move, the swap gets its own folder
+//    (`.seedsync-fetch/.seedsync-swaps/<name>.<n>`) with a list of every
+//    file to move and the size and date of each file it replaces, written
+//    and synced to disk. If that can't be made, nothing moves.
+// 2. Only the files that were checked are moved. Each file it replaces is
+//    first moved into the swap's folder as `old/<i>`, then the new one is
+//    moved into place. Nothing is ever renamed over something else.
+// 3. On any trouble it stops at once: nothing is taken back and nothing
+//    more is moved. The error says where every file is, and the next try
+//    goes on from the list. A step that was done is seen as done, so going
+//    over the list again never moves a file twice.
+// 4. Once every file is in place, the list becomes `placed` (synced), and
+//    only then are replaced files let go, and only those that are still
+//    exactly as listed. Anything else stays in the swap's folder.
+
+/// A swap's step, for tests to fail or stop at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Writing the list.
+    List,
+    /// Moving a replaced file aside.
+    Save,
+    /// Moving a checked file into place.
+    Place,
+    /// Marking the list as placed.
+    Placed,
+    /// Letting go of a replaced file.
+    Drop,
+    /// Removing the swap's folder and the copy's leftovers.
+    Clean,
 }
 
-/// One file placed by a swap: where it came from, where it went, which
-/// file it is (so an undo never touches a file someone put there since),
-/// and the kept original, if it replaced one.
-struct Placed {
-    from: PathBuf,
-    to: PathBuf,
-    id: FileId,
-    kept: Option<PathBuf>,
+type Fault<'a> = &'a dyn Fn(Step) -> io::Result<()>;
+
+/// One file of a swap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    /// Path inside the item (empty for a single file).
+    rel: PathBuf,
+    /// Size and date (ns) of the file it replaces, if one was there.
+    old: Option<(u64, i128)>,
 }
 
-fn swap_in_failing_at(local_dir: &Path, name: &str, fail_at: Option<usize>) -> io::Result<()> {
-    let fetch = fetch_dir(local_dir);
-    let src = fetch.join(name);
-    let dst = local_dir.join(name);
-    let old = fetch.join(OLD_DIR).join(name);
-    let entries = walk(&src)?;
-    for (rel, is_dir) in &entries {
-        if let Some(here_dir) = kind_at(&under(&dst, rel))
-            && here_dir != *is_dir
+/// How files are renamed without replacing anything. Tests turn the
+/// better ways off to try the fallbacks.
+#[derive(Debug, Clone, Copy)]
+struct Renamer {
+    no_replace_flag: bool,
+    links: bool,
+}
+
+const RENAMER: Renamer = Renamer {
+    no_replace_flag: true,
+    links: true,
+};
+
+/// Moves the checked files `verified` (paths inside `name`; one empty path
+/// for a single file) of `name` from the fetch folder into `local_dir`,
+/// replacing files of the same name and keeping anything else there. On a
+/// clash (a file where the seedbox has a folder, or the other way round)
+/// nothing moves. A swap left unfinished by an earlier try is finished
+/// first, instead. Blocking.
+pub(crate) fn swap_in(local_dir: &Path, name: &str, verified: &[PathBuf]) -> io::Result<()> {
+    swap_with(local_dir, name, verified, &|_| Ok(()), RENAMER)
+}
+
+/// Finishes a swap of `name` an earlier try left unfinished, if any. True
+/// if there was one. Blocking.
+pub(crate) fn resume_swap(local_dir: &Path, name: &str) -> io::Result<bool> {
+    resume_with(local_dir, name, &|_| Ok(()), RENAMER)
+}
+
+/// True if a swap of `name` is unfinished.
+pub(crate) fn swap_pending(local_dir: &Path, name: &str) -> bool {
+    pending(local_dir, name).is_some()
+}
+
+fn swaps_dir(local_dir: &Path) -> PathBuf {
+    fetch_dir(local_dir).join(SWAPS_DIR)
+}
+
+/// The swap folders of `name`, by number.
+fn swap_folders(local_dir: &Path, name: &str) -> Vec<(u64, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(swaps_dir(local_dir)) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let file_name = e.file_name();
+        let Some(s) = file_name.to_str() else {
+            continue;
+        };
+        if let Some((n, num)) = s.rsplit_once('.')
+            && n == name
+            && let Ok(num) = num.parse::<u64>()
         {
-            return Err(clash(name, rel, here_dir));
+            out.push((num, e.path()));
         }
     }
-    let mut made_dirs = Vec::new();
-    let mut placed: Vec<Placed> = Vec::new();
-    let mut files = 0;
-    let result = (|| -> io::Result<()> {
-        for (rel, is_dir) in &entries {
-            let (from, to) = (under(&src, rel), under(&dst, rel));
-            if *is_dir {
-                if kind_at(&to).is_none() {
-                    std::fs::create_dir(&to)?;
-                    made_dirs.push(to);
-                }
-                continue;
-            }
-            if fail_at == Some(files) {
-                return Err(io::Error::other("injected failure"));
-            }
-            files += 1;
-            let kept = if kind_at(&to).is_some() {
-                Some(keep_original(&to, &under(&old, rel))?)
-            } else {
-                None
-            };
-            let id = file_id(&from)?;
-            std::fs::rename(&from, &to)?;
-            placed.push(Placed { from, to, id, kept });
+    out.sort();
+    out
+}
+
+/// The unfinished swap of `name`, if any.
+fn pending(local_dir: &Path, name: &str) -> Option<PathBuf> {
+    swap_folders(local_dir, name)
+        .into_iter()
+        .map(|(_, p)| p)
+        .find(|p| kind_at(&p.join(LIST)).is_some() || kind_at(&p.join(PLACED)).is_some())
+}
+
+fn swap_with(
+    local_dir: &Path,
+    name: &str,
+    verified: &[PathBuf],
+    fault: Fault<'_>,
+    how: Renamer,
+) -> io::Result<()> {
+    if resume_with(local_dir, name, fault, how)? {
+        return Ok(());
+    }
+    let fetch = fetch_dir(local_dir);
+    let (src, dst) = (fetch.join(name), local_dir.join(name));
+    let mut entries = Vec::new();
+    let mut rels: Vec<&PathBuf> = verified.iter().collect();
+    rels.sort();
+    rels.dedup();
+    for rel in rels {
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(io::Error::other(format!(
+                "'{}' is not a path inside '{name}'",
+                rel.display()
+            )));
         }
-        Ok(())
-    })();
-    if let Err(e) = result {
-        let undone = undo(&placed, &made_dirs);
-        tracing::warn!(%name, error = %e, undone, "moving the checked download into place failed");
-        return Err(if undone {
-            e
-        } else {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "{e}; some files could not be put back, and the originals are kept in {}",
-                    old.display()
-                ),
-            )
+        let from = under(&src, rel);
+        if !std::fs::symlink_metadata(&from)?.is_file() {
+            return Err(io::Error::other(format!(
+                "'{}' is not a file",
+                from.display()
+            )));
+        }
+        // Every folder on the way must be a folder or missing.
+        let mut at = PathBuf::new();
+        let mut parts = rel.components().peekable();
+        if parts.peek().is_some() && kind_at(&dst) == Some(false) {
+            return Err(clash(name, &at, false));
+        }
+        while let Some(c) = parts.next() {
+            at.push(c);
+            if parts.peek().is_some() && kind_at(&under(&dst, &at)) == Some(false) {
+                return Err(clash(name, &at, false));
+            }
+        }
+        let to = under(&dst, rel);
+        let old = match std::fs::symlink_metadata(&to) {
+            Ok(m) if m.is_dir() => return Err(clash(name, rel, true)),
+            Ok(m) => Some(stamp_of(&m)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        entries.push(Entry {
+            rel: rel.clone(),
+            old,
         });
     }
-    sync_dir(local_dir);
-    // Everything landed: the originals can go.
-    match kind_at(&old) {
-        Some(true) => {
-            let _ = std::fs::remove_dir_all(&old);
-        }
-        Some(false) => {
-            let _ = std::fs::remove_file(&old);
-        }
-        None => {}
+    // Folders of tries that stopped before their list was written hold
+    // nothing; finished ones that keep files stay.
+    for (_, f) in swap_folders(local_dir, name) {
+        let _ = std::fs::remove_dir(f.join("old"));
+        let _ = std::fs::remove_dir(&f);
     }
-    let _ = std::fs::remove_dir(fetch.join(OLD_DIR));
-    if kind_at(&src) == Some(true) {
-        // Only empty folders are left.
-        std::fs::remove_dir_all(&src)?;
+    let folder = new_swap_folder(local_dir, name)?;
+    fault(Step::List)?;
+    write_synced(&folder, LIST, &encode(&entries))?;
+    run(local_dir, name, &folder, &entries, fault, how)
+}
+
+/// Size and date (ns) of a file, to tell later whether it changed.
+fn stamp_of(m: &std::fs::Metadata) -> (u64, i128) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        m.len(),
+        i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
+    )
+}
+
+fn new_swap_folder(local_dir: &Path, name: &str) -> io::Result<PathBuf> {
+    let swaps = swaps_dir(local_dir);
+    std::fs::create_dir_all(&swaps)?;
+    let mut n = swap_folders(local_dir, name)
+        .last()
+        .map_or(1, |(num, _)| num + 1);
+    loop {
+        let folder = swaps.join(format!("{name}.{n}"));
+        match std::fs::create_dir(&folder) {
+            Ok(()) => {
+                std::fs::create_dir(folder.join("old"))?;
+                sync_dir(&folder);
+                sync_dir(&swaps);
+                sync_dir(&fetch_dir(local_dir));
+                return Ok(folder);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
     }
-    finish(&fetch, name)?;
+}
+
+/// Writes `folder/file` so it is either whole or not there, and on disk.
+fn write_synced(folder: &Path, file: &str, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    let tmp = folder.join(format!("{file}.tmp"));
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, folder.join(file))?;
+    std::fs::File::open(folder)?.sync_all()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// One line per file: `<path in hex or -> <old size> <old date ns>` or
+/// `<path> new`, then `end`, so a cut-off list is never trusted.
+fn encode(entries: &[Entry]) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut s = format!("{HEADER}\n");
+    for e in entries {
+        let rel = if e.rel.as_os_str().is_empty() {
+            "-".to_owned()
+        } else {
+            hex(e.rel.as_os_str().as_bytes())
+        };
+        match e.old {
+            Some((size, ns)) => s.push_str(&format!("{rel} {size} {ns}\n")),
+            None => s.push_str(&format!("{rel} new\n")),
+        }
+    }
+    s.push_str("end\n");
+    s
+}
+
+fn decode(text: &str) -> Option<Vec<Entry>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut lines = text.lines();
+    if lines.next()? != HEADER {
+        return None;
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        if line == "end" {
+            return Some(out);
+        }
+        let mut f = line.split(' ');
+        let rel = match f.next()? {
+            "-" => PathBuf::new(),
+            h => PathBuf::from(std::ffi::OsStr::from_bytes(&unhex(h)?)),
+        };
+        let old = match (f.next()?, f.next()) {
+            ("new", None) => None,
+            (size, Some(ns)) => Some((size.parse().ok()?, ns.parse().ok()?)),
+            _ => return None,
+        };
+        out.push(Entry { rel, old });
+    }
+    None
+}
+
+fn resume_with(local_dir: &Path, name: &str, fault: Fault<'_>, how: Renamer) -> io::Result<bool> {
+    let Some(folder) = pending(local_dir, name) else {
+        return Ok(false);
+    };
+    let file = if kind_at(&folder.join(PLACED)).is_some() {
+        PLACED
+    } else {
+        LIST
+    };
+    let text = std::fs::read_to_string(folder.join(file))?;
+    let entries = decode(&text).ok_or_else(|| {
+        io::Error::other(format!(
+            "the list of an unfinished swap, {}, can't be read; nothing was moved. The checked copy is in {}",
+            folder.join(file).display(),
+            fetch_dir(local_dir).join(name).display()
+        ))
+    })?;
+    tracing::info!(%name, folder = %folder.display(), "finishing a swap an earlier try left");
+    run(local_dir, name, &folder, &entries, fault, how)?;
+    Ok(true)
+}
+
+/// Goes through the list: moves what is left, then cleans up.
+fn run(
+    local_dir: &Path,
+    name: &str,
+    folder: &Path,
+    entries: &[Entry],
+    fault: Fault<'_>,
+    how: Renamer,
+) -> io::Result<()> {
+    let fetch = fetch_dir(local_dir);
+    let (src, dst) = (fetch.join(name), local_dir.join(name));
+    let stopped = |e: io::Error| {
+        tracing::warn!(%name, error = %e, "moving the checked download into place stopped");
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{e}; moving it into place stopped there and nothing more was moved. \
+                 The checked files not yet moved are in {}, the files they replace are kept in {}, \
+                 and the next try finishes the move",
+                src.display(),
+                folder.join("old").display()
+            ),
+        )
+    };
+    if kind_at(&folder.join(PLACED)).is_none() {
+        for (i, e) in entries.iter().enumerate() {
+            let (from, to) = (under(&src, &e.rel), under(&dst, &e.rel));
+            let aside = folder.join("old").join(i.to_string());
+            if e.old.is_some() {
+                save(&to, &aside, fault, how).map_err(stopped)?;
+            }
+            place_one(&from, &to, fault, how).map_err(stopped)?;
+        }
+        // Every new file, and every folder on the way to one, on disk
+        // before anything goes; if that fails, the files replaced are kept.
+        let mut dirs: Vec<PathBuf> = vec![local_dir.to_owned()];
+        for e in entries {
+            let to = under(&dst, &e.rel);
+            std::fs::File::open(&to)
+                .and_then(|f| f.sync_all())
+                .map_err(stopped)?;
+            let mut at = to.parent();
+            while let Some(d) = at
+                && d.starts_with(&dst)
+            {
+                dirs.push(d.to_owned());
+                at = d.parent();
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        for d in dirs.iter().rev() {
+            std::fs::File::open(d)
+                .and_then(|f| f.sync_all())
+                .map_err(stopped)?;
+        }
+        fault(Step::Placed).map_err(stopped)?;
+        std::fs::rename(folder.join(LIST), folder.join(PLACED)).map_err(stopped)?;
+        std::fs::File::open(folder)
+            .and_then(|f| f.sync_all())
+            .map_err(stopped)?;
+    }
+    // Let go of the replaced files that are exactly as they were listed.
+    let mut kept = 0;
+    for (i, e) in entries.iter().enumerate() {
+        let Some(listed) = e.old else { continue };
+        let aside = folder.join("old").join(i.to_string());
+        match std::fs::symlink_metadata(&aside) {
+            Ok(m) if !m.is_dir() && stamp_of(&m) == listed => {
+                fault(Step::Drop)?;
+                std::fs::remove_file(&aside)?;
+            }
+            Ok(_) => {
+                kept += 1;
+                tracing::warn!(
+                    %name,
+                    file = %under(&dst, &e.rel).display(),
+                    kept = %aside.display(),
+                    "the file it replaced changed meanwhile; it is kept"
+                );
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    fault(Step::Clean)?;
+    if kept == 0 {
+        std::fs::remove_file(folder.join(PLACED))?;
+        let _ = std::fs::remove_dir(folder.join("old"));
+        let _ = std::fs::remove_dir(folder);
+        let _ = std::fs::remove_dir(swaps_dir(local_dir));
+    } else {
+        // Done; the folder stays for what it keeps.
+        std::fs::rename(folder.join(PLACED), folder.join("finished"))?;
+    }
+    // What is left of the copy was never checked: SeedSync's own, let go.
+    if let Err(e) = drop_staged(local_dir, name) {
+        tracing::warn!(%name, error = %e, "the checked copy is in place; what is left of it in the fetch folder stays");
+    }
     Ok(())
 }
 
-/// Keeps the file at `to` as `kept` before it is replaced: a second name
-/// for it where the file system allows (it then stays in place until the
-/// new file replaces it in one step), else moved aside. An original kept
-/// by an earlier, interrupted swap is never replaced.
-fn keep_original(to: &Path, kept: &Path) -> io::Result<PathBuf> {
-    if kind_at(kept).is_some() {
-        return Ok(kept.to_owned());
+/// Moves the file at `to` aside, unless that was done already.
+fn save(to: &Path, aside: &Path, fault: Fault<'_>, how: Renamer) -> io::Result<()> {
+    if kind_at(aside).is_some() {
+        return Ok(());
     }
-    if let Some(parent) = kept.parent() {
-        std::fs::create_dir_all(parent)?;
+    if kind_at(to).is_none() {
+        // Gone meanwhile: nothing to keep.
+        return Ok(());
     }
-    if std::fs::hard_link(to, kept).is_err() {
-        std::fs::rename(to, kept)?;
+    fault(Step::Save)?;
+    rename_new(to, aside, how)?;
+    if let Some(p) = aside.parent() {
+        std::fs::File::open(p)?.sync_all()?;
     }
-    if let Ok(f) = std::fs::File::open(kept.parent().unwrap_or(kept)) {
-        let _ = f.sync_all();
-    }
-    Ok(kept.to_owned())
+    Ok(())
 }
 
-/// Device, inode and creation time: which file this is, even if a
-/// deleted file's inode number is reused.
-type FileId = (u64, u64, Option<std::time::SystemTime>);
-
-fn file_id(p: &Path) -> io::Result<FileId> {
-    let m = std::fs::symlink_metadata(p)?;
-    let born = m.created().ok();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok((m.dev(), m.ino(), born))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok((0, 0, born))
-    }
-}
-
-/// Takes a failed swap back, newest move first: each placed file returns
-/// to the fetch folder and its original to its place. A file that isn't
-/// the one placed any more (someone changed it since) is left alone, and
-/// so is its kept original. False if anything stayed.
-fn undo(placed: &[Placed], made_dirs: &[PathBuf]) -> bool {
-    let mut complete = true;
-    for p in placed.iter().rev() {
-        if file_id(&p.to).ok() != Some(p.id) {
-            tracing::warn!(path = %p.to.display(), "changed since it was moved in; left as it is");
-            complete = false;
-            continue;
+/// Moves a checked file into place, unless that was done already.
+fn place_one(from: &Path, to: &Path, fault: Fault<'_>, how: Renamer) -> io::Result<()> {
+    match (
+        std::fs::symlink_metadata(from),
+        std::fs::symlink_metadata(to),
+    ) {
+        (Err(e), Ok(_)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        (Ok(f), Ok(t)) => {
+            use std::os::unix::fs::MetadataExt;
+            if (f.dev(), f.ino()) == (t.dev(), t.ino()) {
+                // A move by link cut off between its two steps.
+                fault(Step::Place)?;
+                return std::fs::remove_file(from);
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("something new is at {}", to.display()),
+            ))
         }
-        let back = std::fs::rename(&p.to, &p.from);
-        let restored = match (&back, &p.kept) {
-            (Ok(()), Some(kept)) => std::fs::rename(kept, &p.to),
-            (r, _) => r
-                .as_ref()
-                .map(|_| ())
-                .map_err(|e| io::Error::new(e.kind(), e.to_string())),
+        (Ok(_), Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            fault(Step::Place)?;
+            rename_new(from, to, how)
+        }
+        (Err(e), Err(_)) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("the checked file {} is gone", from.display()),
+        )),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    }
+}
+
+/// Renames `from` to `to`, never replacing anything at `to`.
+fn rename_new(from: &Path, to: &Path, how: Renamer) -> io::Result<()> {
+    if how.no_replace_flag {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            // Not every file system knows the flag (NFS, some FUSE ones).
+            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
+            other => return other.map_err(io::Error::from),
+        }
+    }
+    if how.links && !std::fs::symlink_metadata(from)?.is_dir() {
+        // Making a link refuses to replace, too. A crash between the two
+        // steps leaves two names of one file, which the next try sees.
+        match std::fs::hard_link(from, to) {
+            Ok(()) => return std::fs::remove_file(from),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => {}
+        }
+    }
+    // The best such a disk allows: a file appearing right between the
+    // check and the rename would be replaced.
+    if kind_at(to).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", to.display()),
+        ));
+    }
+    std::fs::rename(from, to)
+}
+
+/// Gives up an unfinished swap of `name` (the user deleted the item). The
+/// files it replaced stay in its folder. Blocking.
+pub(crate) fn drop_swap(local_dir: &Path, name: &str) -> io::Result<()> {
+    while let Some(folder) = pending(local_dir, name) {
+        let file = if kind_at(&folder.join(PLACED)).is_some() {
+            PLACED
+        } else {
+            LIST
         };
-        if let Err(e) = restored {
-            tracing::error!(path = %p.to.display(), error = %e, "could not take a move back");
-            complete = false;
-        }
+        std::fs::rename(folder.join(file), folder.join(DROPPED))?;
+        tracing::warn!(%name, kept = %folder.display(), "gave up an unfinished swap; the files it replaced are kept there");
     }
-    for d in made_dirs.iter().rev() {
-        let _ = std::fs::remove_dir(d);
-    }
-    complete
+    Ok(())
 }
 
 /// Lets go of SeedSync's copy of `name` in the fetch folder (one that
 /// mustn't replace what is in `local_dir`), with its resume records, and
 /// ends the claim. Only SeedSync's own copy is ever removed. Blocking.
 pub(crate) fn drop_staged(local_dir: &Path, name: &str) -> io::Result<()> {
+    if swap_pending(local_dir, name) {
+        return Err(io::Error::other(format!(
+            "'{name}' is half moved into place; that is finished first"
+        )));
+    }
     let fetch = fetch_dir(local_dir);
     let staged = fetch.join(name);
     let is_dir = kind_at(&staged) == Some(true);
@@ -431,7 +788,12 @@ mod tests {
         fs::create_dir_all(fetch.join("Show/Sub/Deeper")).unwrap();
         fs::write(fetch.join("Show/e1"), "new").unwrap();
         fs::write(fetch.join("Show/Sub/Deeper/e2"), "two").unwrap();
-        swap_in(local, "Show").unwrap();
+        swap_in(
+            local,
+            "Show",
+            &[PathBuf::from("e1"), PathBuf::from("Sub/Deeper/e2")],
+        )
+        .unwrap();
         assert_eq!(read(&local.join("Show/e1")), "new");
         assert_eq!(read(&local.join("Show/Sub/Deeper/e2")), "two");
         assert_eq!(read(&local.join("Show/notes.txt")), "user's");
@@ -442,110 +804,9 @@ mod tests {
         fs::create_dir_all(&fetch).unwrap();
         partial::claim(&fetch, "x").unwrap();
         fs::write(fetch.join("x"), "new").unwrap();
-        swap_in(local, "x").unwrap();
+        swap_in(local, "x", &[PathBuf::new()]).unwrap();
         assert_eq!(read(&local.join("x")), "new");
         assert!(!fetch.exists());
-    }
-
-    /// A swap cut off half-way (a crash between two renames) finishes on
-    /// the next try: what was moved stays, the rest follows.
-    #[test]
-    fn an_interrupted_swap_finishes_on_the_next_try() {
-        let d = tempfile::tempdir().unwrap();
-        let local = d.path();
-        fs::create_dir_all(local.join("Show/Sub")).unwrap();
-        fs::write(local.join("Show/e1"), "old1").unwrap();
-        fs::write(local.join("Show/Sub/e2"), "old2").unwrap();
-        let fetch = fetch_dir(local);
-        partial::claim(&fetch, "Show").unwrap();
-        fs::create_dir_all(fetch.join("Show/Sub")).unwrap();
-        fs::write(fetch.join("Show/e1"), "new1").unwrap();
-        fs::write(fetch.join("Show/Sub/e2"), "new2").unwrap();
-        // The first rename happened, then the crash.
-        fs::rename(fetch.join("Show/e1"), local.join("Show/e1")).unwrap();
-        assert!(partial::owns(&fetch, "Show", true), "still SeedSync's");
-        swap_in(local, "Show").unwrap();
-        assert_eq!(read(&local.join("Show/e1")), "new1");
-        assert_eq!(read(&local.join("Show/Sub/e2")), "new2");
-        assert!(!fetch.exists());
-    }
-
-    /// dot's review: a failure half-way through a swap must not cost the
-    /// user their old files. The moves made are taken back, the originals
-    /// are where they were, and the checked copy stays in the fetch folder.
-    #[test]
-    fn a_swap_that_fails_half_way_is_taken_back() {
-        let d = tempfile::tempdir().unwrap();
-        let local = d.path();
-        fs::create_dir_all(local.join("Show")).unwrap();
-        fs::write(local.join("Show/e1"), "old1").unwrap();
-        fs::write(local.join("Show/e2"), "old2").unwrap();
-        let fetch = fetch_dir(local);
-        partial::claim(&fetch, "Show").unwrap();
-        fs::create_dir_all(fetch.join("Show/New")).unwrap();
-        fs::write(fetch.join("Show/e1"), "new1").unwrap();
-        fs::write(fetch.join("Show/e2"), "new2").unwrap();
-        fs::write(fetch.join("Show/New/e3"), "new3").unwrap();
-        // Fails on the third file, after two have moved.
-        assert!(swap_in_failing_at(local, "Show", Some(2)).is_err());
-        assert_eq!(read(&local.join("Show/e1")), "old1");
-        assert_eq!(read(&local.join("Show/e2")), "old2");
-        assert!(!local.join("Show/New").exists(), "folders it made are gone");
-        assert_eq!(read(&fetch.join("Show/e1")), "new1");
-        assert_eq!(read(&fetch.join("Show/New/e3")), "new3");
-        assert!(
-            partial::owns(&fetch, "Show", true),
-            "still SeedSync's to retry"
-        );
-        // The next try lands, and only then are the originals let go.
-        swap_in(local, "Show").unwrap();
-        assert_eq!(read(&local.join("Show/e1")), "new1");
-        assert_eq!(read(&local.join("Show/New/e3")), "new3");
-        assert!(!fetch.exists());
-    }
-
-    /// An undo never throws away a file someone changed since it was
-    /// moved in; that file and the kept original both stay.
-    #[test]
-    fn an_undo_leaves_a_file_changed_since() {
-        let d = tempfile::tempdir().unwrap();
-        let local = d.path();
-        fs::create_dir_all(local.join("Show")).unwrap();
-        fs::write(local.join("Show/e1"), "old1").unwrap();
-        let fetch = fetch_dir(local);
-        fs::create_dir_all(fetch.join("Show")).unwrap();
-        fs::write(fetch.join("Show/e1"), "new1").unwrap();
-        fs::write(fetch.join("Show/e2"), "new2").unwrap();
-        let placed = vec![Placed {
-            from: fetch.join("Show/e1"),
-            to: local.join("Show/e1"),
-            id: file_id(&fetch.join("Show/e1")).unwrap(),
-            kept: Some(
-                keep_original(&local.join("Show/e1"), &fetch.join(".seedsync-old/Show/e1"))
-                    .unwrap(),
-            ),
-        }];
-        fs::rename(fetch.join("Show/e1"), local.join("Show/e1")).unwrap();
-        // Someone replaces it before the undo.
-        fs::remove_file(local.join("Show/e1")).unwrap();
-        fs::write(local.join("Show/e1"), "theirs").unwrap();
-        assert!(!undo(&placed, &[]));
-        assert_eq!(read(&local.join("Show/e1")), "theirs");
-        assert_eq!(read(&fetch.join(".seedsync-old/Show/e1")), "old1");
-    }
-
-    /// After a crash half-way, the kept original isn't overwritten by the
-    /// next swap's copy of the (already new) file there.
-    #[test]
-    fn a_kept_original_survives_a_second_swap() {
-        let d = tempfile::tempdir().unwrap();
-        let local = d.path();
-        fs::write(local.join("x"), "new").unwrap();
-        let kept = d.path().join("k/x");
-        fs::create_dir_all(d.path().join("k")).unwrap();
-        fs::write(&kept, "old").unwrap();
-        keep_original(&local.join("x"), &kept).unwrap();
-        assert_eq!(read(&kept), "old");
     }
 
     #[test]
@@ -560,7 +821,12 @@ mod tests {
         fs::create_dir_all(fetch.join("Show/Sub")).unwrap();
         fs::write(fetch.join("Show/e1"), "new").unwrap();
         fs::write(fetch.join("Show/Sub/e2"), "two").unwrap();
-        let err = swap_in(local, "Show").unwrap_err();
+        let err = swap_in(
+            local,
+            "Show",
+            &[PathBuf::from("e1"), PathBuf::from("Sub/e2")],
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("'Show/Sub' is a file here"),
             "{err}"
@@ -572,9 +838,286 @@ mod tests {
         // A folder where the seedbox has a file.
         fs::create_dir(local.join("y")).unwrap();
         fs::write(fetch.join("y"), "new").unwrap();
-        let err = swap_in(local, "y").unwrap_err();
+        let err = swap_in(local, "y", &[PathBuf::new()]).unwrap_err();
         assert!(err.to_string().contains("'y' is a folder here"), "{err}");
         assert!(local.join("y").is_dir());
+        assert!(!swap_pending(local, "Show") && !swap_pending(local, "y"));
+    }
+
+    #[test]
+    fn only_the_checked_files_are_moved() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        fs::create_dir_all(local.join("Show")).unwrap();
+        fs::write(local.join("Show/e1"), "old").unwrap();
+        let fetch = fetch_dir(local);
+        partial::claim(&fetch, "Show").unwrap();
+        fs::create_dir_all(fetch.join("Show")).unwrap();
+        fs::write(fetch.join("Show/e1"), "new").unwrap();
+        // Never checked: let go with the rest of the copy, never moved in.
+        fs::write(fetch.join("Show/stray"), "unchecked").unwrap();
+        swap_in(local, "Show", &[PathBuf::from("e1")]).unwrap();
+        assert_eq!(read(&local.join("Show/e1")), "new");
+        assert!(!local.join("Show/stray").exists());
+        assert!(!fetch.exists());
+    }
+
+    /// Every distinct content under `root`, by what it says.
+    fn contents(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        for (rel, is_dir) in walk(root).unwrap() {
+            let p = under(root, &rel);
+            let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !is_dir
+                && ![LIST, PLACED, DROPPED, "finished"].contains(&n)
+                && let Ok(s) = fs::read_to_string(&p)
+            {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    fn set_up(local: &Path) {
+        fs::create_dir_all(local.join("Show/sub")).unwrap();
+        fs::write(local.join("Show/a"), "old-a").unwrap();
+        fs::write(local.join("Show/sub/b"), "old-b").unwrap();
+        fs::write(local.join("Show/mine"), "mine").unwrap();
+        let fetch = fetch_dir(local);
+        partial::claim(&fetch, "Show").unwrap();
+        fs::create_dir_all(fetch.join("Show/sub")).unwrap();
+        fs::create_dir_all(fetch.join("Show/new")).unwrap();
+        fs::write(fetch.join("Show/a"), "new-a").unwrap();
+        fs::write(fetch.join("Show/sub/b"), "new-b").unwrap();
+        fs::write(fetch.join("Show/new/c"), "new-c").unwrap();
+        fs::write(fetch.join("Show/x"), "unchecked").unwrap();
+    }
+
+    fn checked() -> Vec<PathBuf> {
+        ["a", "sub/b", "new/c"].map(PathBuf::from).to_vec()
+    }
+
+    /// Runs one swap try that stops at step `stop` (counted from 0), if it
+    /// gets that far. True if it stopped there.
+    fn try_swap(local: &Path, how: Renamer, stop: Option<usize>) -> (io::Result<()>, bool) {
+        let count = std::cell::Cell::new(0);
+        let fault = |_: Step| {
+            let n = count.get();
+            count.set(n + 1);
+            if Some(n) == stop {
+                Err(io::Error::other("stopped here"))
+            } else {
+                Ok(())
+            }
+        };
+        let r = swap_with(local, "Show", &checked(), &fault, how);
+        let stopped = stop.is_some_and(|s| count.get() > s);
+        (r, stopped)
+    }
+
+    /// Every one of `need` is somewhere; once a try went through, the
+    /// unchanged originals it replaced are let go and need not be.
+    fn assert_kept(local: &Path, need: &[&str], done: bool, when: &str) {
+        let all = contents(local);
+        // Originals are let go only once every new file is in place, and
+        // that is on disk ("placed").
+        let placed = pending(local, "Show").is_some_and(|f| f.join(PLACED).exists());
+        let done = done || placed;
+        if done {
+            let show = local.join("Show");
+            let a = read(&show.join("a"));
+            assert!(a == "new-a" || a == "edited!", "{a} {when}");
+            assert_eq!(read(&show.join("sub/b")), "new-b", "{when}");
+            assert_eq!(read(&show.join("new/c")), "new-c", "{when}");
+        }
+        for n in need.iter().filter(|n| !(done && n.starts_with("old-"))) {
+            assert!(all.iter().any(|c| c == n), "'{n}' lost {when}");
+        }
+    }
+
+    /// One case: stop at `first`, maybe edit, stop at `second` of the next
+    /// try, then a try that runs through. False once `first` (or `second`)
+    /// is past the last step.
+    fn case(base: &Path, how: Renamer, edit: bool, first: usize, second: Option<usize>) -> bool {
+        let tmp = tempfile::tempdir_in(base).unwrap();
+        let local = tmp.path();
+        set_up(local);
+        let mut need = vec!["new-a", "new-b", "new-c", "mine", "old-a", "old-b"];
+        let when = format!("(stops {first}, {second:?}, edit {edit}, {how:?})");
+        let (r, stopped) = try_swap(local, how, Some(first));
+        if !stopped {
+            r.unwrap();
+            return false;
+        }
+        assert!(r.is_err());
+        assert_kept(local, &need, false, &when);
+        let mut conflict = false;
+        if edit {
+            // The user writes the file while the swap is half done.
+            let a = local.join("Show/a");
+            // Before the list is written nothing has started: what is there
+            // then is simply the file the swap replaces.
+            let listed = pending(local, "Show").is_some();
+            let text = if listed { "edited!" } else { "old-edited" };
+            match fs::read_to_string(&a) {
+                // The user writes over it: what it said is theirs to lose.
+                Ok(was) => need.retain(|n| *n != was),
+                // Moved aside, the new one not in yet: a new file there now
+                // must stop the swap for good, with everything kept.
+                Err(_) => conflict = true,
+            }
+            fs::write(&a, text).unwrap();
+            need.push(text);
+        }
+        let (r, stopped) = try_swap(local, how, second);
+        if second.is_some() && !stopped {
+            return false;
+        }
+        assert_kept(local, &need, r.is_ok(), &when);
+        let r = if stopped {
+            let (r, _) = try_swap(local, how, None);
+            assert_kept(local, &need, r.is_ok(), &when);
+            r
+        } else {
+            r
+        };
+        let show = local.join("Show");
+        if conflict {
+            let e = r.unwrap_err().to_string();
+            assert!(
+                e.contains("something new is at") && e.contains("next try"),
+                "{e} {when}"
+            );
+            assert!(swap_pending(local, "Show"));
+            return true;
+        }
+        r.unwrap_or_else(|e| panic!("{e} {when}"));
+        assert!(!swap_pending(local, "Show"), "{when}");
+        let a = read(&show.join("a"));
+        assert!(a == "new-a" || a == "edited!", "{a} {when}");
+        assert_eq!(read(&show.join("sub/b")), "new-b");
+        assert_eq!(read(&show.join("new/c")), "new-c");
+        assert_eq!(read(&show.join("mine")), "mine");
+        assert!(!show.join("x").exists(), "{when}");
+        assert!(!fetch_dir(local).join("Show").exists(), "{when}");
+        // Unchanged originals are let go; one the user edited is kept.
+        let all = contents(local);
+        assert!(!all.iter().any(|c| c == "old-b"), "{when}");
+        assert!(!all.iter().any(|c| c == "old-a"), "{when}");
+        assert_eq!(
+            all.iter().filter(|c| *c == "edited!").count(),
+            usize::from(need.contains(&"edited!")),
+            "{when}"
+        );
+        assert!(!all.iter().any(|c| c == "old-edited"), "{when}");
+        true
+    }
+
+    /// The coordinator's test for dot's third review: the swap is stopped
+    /// (a failure, or a kill: it does nothing more either way) at every
+    /// single step, and then at every step of the next try, with the user
+    /// writing the file in between or not, on disks with and without hard
+    /// links and a rename that refuses to replace. At every point every
+    /// byte of the old, the new and the written files is somewhere, and in
+    /// the end the new copy is in place with the user's writing kept.
+    fn stop_at_every_step_loses_nothing_in(base: &Path, pairs: bool) -> usize {
+        let ways = [
+            RENAMER,
+            Renamer {
+                no_replace_flag: false,
+                links: true,
+            },
+            Renamer {
+                no_replace_flag: false,
+                links: false,
+            },
+        ];
+        let mut cases = 0;
+        for how in ways {
+            for edit in [false, true] {
+                for first in 0.. {
+                    if !case(base, how, edit, first, None) {
+                        break;
+                    }
+                    cases += 1;
+                    if pairs {
+                        for second in 0.. {
+                            if !case(base, how, edit, first, Some(second)) {
+                                break;
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn stop_at_every_step_loses_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        let cases = stop_at_every_step_loses_nothing_in(base.path(), true);
+        assert!(cases > 300, "{cases}");
+    }
+
+    /// The same on a FUSE mount (bindfs), as Unraid's shares are. Needs
+    /// bindfs and root or passwordless sudo: set SEEDSYNC_TEST_FUSE=1.
+    #[test]
+    fn stop_at_every_step_loses_nothing_on_fuse() {
+        if std::env::var_os("SEEDSYNC_TEST_FUSE").is_none() {
+            return;
+        }
+        let under_dir = tempfile::tempdir().unwrap();
+        let mnt = tempfile::tempdir().unwrap();
+        let root = rustix::process::getuid().is_root();
+        let run = |cmd: &[&str]| {
+            let mut c = if root {
+                std::process::Command::new(cmd[0])
+            } else {
+                let mut c = std::process::Command::new("sudo");
+                c.arg("-n").arg(cmd[0]);
+                c
+            };
+            c.args(&cmd[1..]).status().unwrap().success()
+        };
+        let (u, m) = (
+            under_dir.path().to_str().unwrap().to_owned(),
+            mnt.path().to_str().unwrap().to_owned(),
+        );
+        assert!(run(&["bindfs", "-o", "allow_other", &u, &m]));
+        let result =
+            std::panic::catch_unwind(|| stop_at_every_step_loses_nothing_in(mnt.path(), true));
+        run(&["umount", &m]);
+        match result {
+            Ok(cases) => assert!(cases > 300, "{cases}"),
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    /// dot's edge from PR 15: what a swap keeps never goes with the item.
+    /// Deleting the item gives up a half-done swap, and its folder, with
+    /// the original in it, stays; so does one that kept an edited file.
+    #[test]
+    fn a_swaps_kept_files_outlive_deleting_the_item() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        set_up(local);
+        let (r, stopped) = try_swap(local, RENAMER, Some(3));
+        assert!(stopped && r.is_err());
+        assert!(swap_pending(local, "Show"));
+        // What delete_local does.
+        drop_swap(local, "Show").unwrap();
+        std::fs::remove_dir_all(local.join("Show")).unwrap();
+        std::fs::remove_dir_all(fetch_dir(local).join("Show")).unwrap();
+        finish(&fetch_dir(local), "Show").unwrap();
+        assert!(!swap_pending(local, "Show"));
+        assert!(contents(local).iter().any(|c| c == "old-a"));
+        // A new swap of the same name takes a folder of its own.
+        set_up(local);
+        swap_in(local, "Show", &checked()).unwrap();
+        assert!(contents(local).iter().any(|c| c == "old-a"));
+        assert_eq!(read(&local.join("Show/a")), "new-a");
     }
 
     #[test]

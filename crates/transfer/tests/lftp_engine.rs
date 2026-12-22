@@ -687,8 +687,18 @@ async fn stopped_at_any_moment_resumes_byte_exact() {
         while let Some(done) = running.join_next().await {
             let (ms, dir) = done.unwrap();
             assert_eq!(sha256(&dir.join("big.bin")), *want, "stopped at {ms} ms");
-            let left = std::fs::read_dir(&dir).unwrap().count();
-            assert_eq!(left, 1, "files left behind after a stop at {ms} ms");
+            // Besides the download, only SeedSync's claim on it, which the
+            // supervisor ends once it is checked.
+            let left: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n != ".seedsync-jobs")
+                .collect();
+            assert_eq!(
+                left.len(),
+                1,
+                "files left behind after a stop at {ms} ms: {left:?}"
+            );
         }
     }
 }
@@ -719,6 +729,8 @@ async fn folder_stopped_early_resumes_without_gaps() {
         .stdout;
     c.close().await;
     let pack = f.downloads().join("Pack");
+    // SeedSync's own download, left by an earlier start.
+    seedsync_transfer::partial::claim(&f.downloads(), "Pack").unwrap();
     std::fs::create_dir(&pack).unwrap();
     std::fs::write(pack.join("a.bin"), b"").unwrap();
     std::fs::write(pack.join("b.bin"), head).unwrap();
@@ -765,13 +777,9 @@ async fn a_users_own_file_with_holes_is_left_alone() {
     let mut job = f.job("big.bin", false);
     job.expected_size = Some(BIG_MB * 1024 * 1024);
     job.files = vec![(PathBuf::new(), BIG_MB * 1024 * 1024)];
-    LftpEngine::new(f.config(&s))
-        .start(&job)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
+    // Not SeedSync's: never started on (the supervisor fetches beside it).
+    let err = LftpEngine::new(f.config(&s)).start(&job).await.unwrap_err();
+    assert_eq!(err.kind, K::LocalExists, "{err}");
     assert_eq!(sha256(&own), before, "the user's file was changed");
     assert!(!f.downloads().join("big.bin.lftp-pget-status").exists());
 }

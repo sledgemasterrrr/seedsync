@@ -197,6 +197,87 @@ impl RemoteScanner {
         Ok(())
     }
 
+    /// Deletes the files `files` (paths under the seedbox folder, with `/`)
+    /// of the top-level item `name`, and then each folder of it that is left
+    /// empty. Anything else in it stays, and so does a folder still holding
+    /// something.
+    pub async fn delete_files(&mut self, name: &str, files: &[String]) -> Result<(), RemoteError> {
+        let refuse = |why: String| RemoteError::CommandFailed {
+            command: "delete".to_owned(),
+            exit: None,
+            stderr: format!("refused to delete in '{name}': {why}"),
+        };
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+        {
+            return Err(refuse("not a single file or folder name".into()));
+        }
+        if self.remote_path.trim().is_empty() {
+            return Err(refuse("the seedbox folder is not set".into()));
+        }
+        let mut dirs = std::collections::BTreeSet::new();
+        for f in files {
+            let inside = f == name || f.strip_prefix(name).is_some_and(|r| r.starts_with('/'));
+            if !inside
+                || f.contains('\0')
+                || f.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+            {
+                return Err(refuse(format!("'{f}' is not a path inside it")));
+            }
+            let mut at = f.as_str();
+            while let Some((parent, _)) = at.rsplit_once('/') {
+                dirs.insert(parent.to_owned());
+                at = parent;
+            }
+        }
+        let cd = format!(
+            "cd -- {} || exit {NO_DIR_EXIT}; ",
+            shell_quote(&self.remote_path)
+        );
+        // A few hundred at a time keeps each command well under any limit.
+        for chunk in files.chunks(200) {
+            let mut command = cd.clone();
+            command.push_str("rm -f --");
+            for f in chunk {
+                command.push(' ');
+                command.push_str(&shell_quote(f));
+            }
+            self.run_delete(&command).await?;
+        }
+        if !dirs.is_empty() {
+            // Deepest first; one still holding something stays.
+            let mut dirs: Vec<String> = dirs.into_iter().collect();
+            dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+            for chunk in dirs.chunks(200) {
+                let mut command = cd.clone();
+                for d in chunk {
+                    command.push_str(&format!("rmdir -- {} 2>/dev/null; ", shell_quote(d)));
+                }
+                command.push_str("true");
+                self.run_delete(&command).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_delete(&mut self, command: &str) -> Result<(), RemoteError> {
+        let out = self.client.exec(command, Duration::from_secs(600)).await?;
+        if out.exit_status == Some(NO_DIR_EXIT) {
+            return Err(RemoteError::RemotePathMissing(self.remote_path.clone()));
+        }
+        if !out.success() {
+            return Err(RemoteError::CommandFailed {
+                command: "delete".to_owned(),
+                exit: out.exit_status,
+                stderr: out.stderr_text(),
+            });
+        }
+        Ok(())
+    }
+
     /// The SHA-256 of one file under the scanned folder, worked out on the
     /// seedbox, with the file's size and date read just before and just
     /// after, so a file that changed while it was read can be told apart

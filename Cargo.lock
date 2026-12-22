@@ -2042,6 +2042,7 @@ name = "seedsync-supervisor"
 version = "1.0.0"
 dependencies = [
  "rand",
+ "rustix",
  "seedsync-core",
  "seedsync-extract",
  "seedsync-remote",
