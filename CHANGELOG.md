@@ -47,6 +47,8 @@ Fixes from a security and reliability review of 1.0.0.
   same file. Archives holding both used to lose one without a word; now
   nothing is extracted and the message says why. Folders that keep them
   apart work as before.
+- **Extracting into existing folders works on SMB shares.** It could fail
+  with "Directory not empty" after the files were already in place.
 - **An incomplete seedbox listing no longer drops queued downloads.** If the
   listing stops early or skips unreadable folders, files missing from it
   are kept instead of being treated as deleted.

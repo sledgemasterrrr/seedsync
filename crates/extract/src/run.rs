@@ -542,12 +542,21 @@ fn make_staging(out_dir: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+/// Removes the staging folders. Tries for a while: on a network share a
+/// deleted file can linger until the server has closed it, and its folder
+/// can't be removed before that.
 fn discard(staged: &[Staged]) {
+    const TRIES: u32 = 15;
     for s in staged {
-        if let Err(e) = std::fs::remove_dir_all(&s.staging)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(path = %s.staging.display(), error = %e, "could not remove a staging folder");
+        for attempt in 1..=TRIES {
+            match std::fs::remove_dir_all(&s.staging) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) if attempt == TRIES => {
+                    tracing::warn!(path = %s.staging.display(), error = %e, "could not remove a staging folder");
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            }
         }
     }
 }
@@ -630,13 +639,14 @@ fn commit(staged: &[Staged], overwrite: bool) -> Result<(), ExtractError> {
         });
     }
     for s in staged {
-        let moved = move_tree(&s.staging, &s.out_dir, overwrite)
-            .and_then(|()| std::fs::remove_dir(&s.staging));
-        if let Err(e) = moved {
+        if let Err(e) = move_tree(&s.staging, &s.out_dir, overwrite) {
             discard(staged);
             return Err(classify_io(&s.name, &s.out_dir, &e));
         }
     }
+    // Only emptied folders and copies of files already in place are left.
+    // Everything has landed, so trouble removing them isn't a failure.
+    discard(staged);
     Ok(())
 }
 
@@ -756,11 +766,14 @@ fn find_conflicts(
 
 /// Moves `src`'s contents into `dst`, merging folders. Identical files are
 /// left as they are; different ones are replaced (only reached with
-/// overwrite on, or when nothing conflicts).
+/// overwrite on, or when nothing conflicts). Merged folders and identical
+/// files stay behind in `src`, for the caller to remove.
 fn move_tree(src: &Path, dst: &Path, overwrite: bool) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
+    // Listed in full first: moving files out of a folder while listing it
+    // can make a network share skip some.
+    let entries = std::fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
+    for entry in entries {
         let from = entry.path();
         let to = dst.join(entry.file_name());
         let kind = entry.file_type()?;
@@ -768,11 +781,8 @@ fn move_tree(src: &Path, dst: &Path, overwrite: bool) -> std::io::Result<()> {
             None => std::fs::rename(&from, &to)?,
             Some(m) if kind.is_dir() && m.is_dir() => {
                 move_tree(&from, &to, overwrite)?;
-                std::fs::remove_dir(&from)?;
             }
-            Some(_) if same_entry(&from, &to)? => {
-                std::fs::remove_file(&from)?;
-            }
+            Some(_) if same_entry(&from, &to)? => {}
             Some(_) if !overwrite => {
                 // Appeared after the check: never replace it silently.
                 return Err(std::io::Error::new(
