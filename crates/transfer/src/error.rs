@@ -12,8 +12,12 @@ pub enum TransferErrorKind {
     Auth,
     /// The seedbox's host key changed. Don't retry; tell the user.
     HostKeyChanged,
-    /// The file is gone from the seedbox, or can't be read there.
+    /// The file is gone from the seedbox.
     RemoteMissing,
+    /// The seedbox refused to let SeedSync read the file (permissions).
+    /// Often temporary (a torrent client still owns it), so it is retried
+    /// and stays queued.
+    RemotePermission,
     /// The local disk is full. Pause downloads until there is room.
     DiskFull,
     /// The local folder can't be written. Tell the user.
@@ -30,7 +34,9 @@ impl TransferErrorKind {
     pub fn is_retryable(self) -> bool {
         matches!(
             self,
-            TransferErrorKind::Temporary | TransferErrorKind::DiskFull
+            TransferErrorKind::Temporary
+                | TransferErrorKind::DiskFull
+                | TransferErrorKind::RemotePermission
         )
     }
 }
@@ -72,6 +78,8 @@ pub fn classify_lftp_error(stderr: &str) -> TransferErrorKind {
         TransferErrorKind::HostKeyChanged
     } else if has("No space left on device") || has("Disk quota exceeded") || has("seek failed") {
         TransferErrorKind::DiskFull
+    } else if has("Access failed: Permission denied") {
+        TransferErrorKind::RemotePermission
     } else if has("Access failed") {
         // lftp prefixes remote-side errors with "Access failed".
         TransferErrorKind::RemoteMissing
@@ -101,12 +109,16 @@ mod tests {
             ("pget: /x: Login failed: Login incorrect", K::Auth),
             ("Permission denied (publickey,password).", K::Auth),
             (
+                "pget: Access failed: Permission denied (/data/locked.bin)",
+                K::RemotePermission,
+            ),
+            (
                 "pget: Access failed: No such file (/config/data/nope.bin)",
                 K::RemoteMissing,
             ),
             (
                 "mirror: Access failed: Permission denied (/root)",
-                K::RemoteMissing,
+                K::RemotePermission,
             ),
             ("pget-chunk: /config/data/big.bin: seek failed", K::DiskFull),
             (

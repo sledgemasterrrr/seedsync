@@ -184,17 +184,15 @@ fn from_remote(e: &RemoteError) -> TransferError {
 
 fn from_sftp(what: &str, e: &SftpError) -> TransferError {
     match e {
-        SftpError::Status(s)
-            if matches!(
-                s.status_code,
-                StatusCode::NoSuchFile | StatusCode::PermissionDenied
-            ) =>
-        {
-            err(
-                TransferErrorKind::RemoteMissing,
-                format!("{what} on the seedbox: {}", s.status_code),
-            )
-        }
+        SftpError::Status(s) if s.status_code == StatusCode::NoSuchFile => err(
+            TransferErrorKind::RemoteMissing,
+            format!("{what} on the seedbox: {}", s.status_code),
+        ),
+        // Not "missing": the file is there, the queue keeps it.
+        SftpError::Status(s) if s.status_code == StatusCode::PermissionDenied => err(
+            TransferErrorKind::RemotePermission,
+            format!("the seedbox won't let SeedSync read {what} (permission denied)"),
+        ),
         _ => err(TransferErrorKind::Temporary, format!("{what}: {e}")),
     }
 }
@@ -449,6 +447,17 @@ async fn backoff(
 
 /// True for a name a server may send in a folder listing that is safe to
 /// use as one local path part.
+/// A file's size as the seedbox reports it. A missing size is refused
+/// rather than taken as 0, which would "finish" an empty file.
+fn known_size(shown: &str, size: Option<u64>) -> Result<u64, TransferError> {
+    size.ok_or_else(|| {
+        err(
+            TransferErrorKind::Temporary,
+            format!("the seedbox did not report the size of {shown}"),
+        )
+    })
+}
+
 fn safe_child(name: &[u8]) -> bool {
     !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
 }
@@ -478,7 +487,7 @@ async fn list(
         return Ok(vec![Item {
             remote: remote.to_vec(),
             local: local.to_path_buf(),
-            size: attrs.size.unwrap_or(0),
+            size: known_size(&shown, attrs.size)?,
             mtime: attrs.mtime,
         }]);
     }
@@ -504,10 +513,11 @@ async fn list(
             if attrs.is_dir() {
                 dirs.push_back((r, l));
             } else if attrs.is_regular() {
+                let size = known_size(&String::from_utf8_lossy(&r), attrs.size)?;
                 items.push(Item {
                     remote: r,
                     local: l,
-                    size: attrs.size.unwrap_or(0),
+                    size,
                     mtime: attrs.mtime,
                 });
             } else {
@@ -1020,7 +1030,7 @@ async fn still_same_source(
             .map_err(|e| from_sftp(&shown, &e));
         if !retry_on_new_conn(pool, conn, &result, &mut attempt, stop).await? {
             let attrs = result?.attrs;
-            return Ok(attrs.size.unwrap_or(0) == item.size
+            return Ok(attrs.size == Some(item.size)
                 && (item.mtime.is_none() || attrs.mtime == item.mtime));
         }
     }
@@ -1648,6 +1658,14 @@ mod tests {
         assert_eq!(missing.len(), 1);
         assert!(missing[0].pos <= 200_000, "{missing:?}");
         assert_eq!(missing[0].limit, 12 * mib);
+    }
+
+    #[test]
+    fn a_missing_size_is_refused_not_taken_as_zero() {
+        assert_eq!(known_size("f", Some(0)).unwrap(), 0);
+        let e = known_size("f", None).unwrap_err();
+        assert_eq!(e.kind, TransferErrorKind::Temporary);
+        assert!(e.message.contains("did not report the size of f"), "{e}");
     }
 
     #[test]

@@ -987,6 +987,10 @@ impl<F: BackendFactory> Supervisor<F> {
             K::Auth => self.set_problem(Problem::login_refused(e.message)),
             K::HostKeyChanged => self.set_problem(Problem::host_key_changed(e.message)),
             K::EngineMissing => self.set_problem(Problem::engine_missing(e.message)),
+            // Kept queued and retried: permissions on a seedbox often
+            // change (a torrent client finishing), and after a few tries
+            // the "keeps failing" problem explains it.
+            K::RemotePermission => self.retry_later(name, e.message),
             K::RemoteMissing => {
                 self.remove_from_queue(name);
                 self.notice(format!(

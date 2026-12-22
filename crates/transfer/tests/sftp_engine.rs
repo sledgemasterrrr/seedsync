@@ -1009,3 +1009,29 @@ fn descendants(pid: u32) -> Vec<u32> {
     }
     out
 }
+
+/// dot's review: a file the seedbox won't let us read is not "missing"
+/// (that drops it from the queue); it is a permission error, retried.
+#[tokio::test]
+async fn unreadable_remote_file_is_a_permission_error() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let mut c = SshClient::new(s.target());
+    let q = seedsync_remote::ssh::shell_quote(&f.remote_root);
+    sh(
+        &mut c,
+        &format!("cd {q} && head -c 1000 /dev/urandom > locked.bin && chmod 000 locked.bin"),
+    )
+    .await;
+    let err = SftpEngine::new(f.config(&s))
+        .start(&f.job("locked.bin", false))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    sh(&mut c, &format!("chmod 644 {q}/locked.bin")).await;
+    c.close().await;
+    assert_eq!(err.kind, K::RemotePermission, "{err}");
+    assert!(err.kind.is_retryable());
+}

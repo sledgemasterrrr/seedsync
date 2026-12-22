@@ -1646,3 +1646,28 @@ async fn deleting_on_the_seedbox_without_a_local_copy_needs_confirming() {
     );
     h.shutdown().await;
 }
+
+/// dot's review: a seedbox permission error keeps the item queued and
+/// retries it, instead of dropping it as "no longer on the seedbox".
+#[tokio::test]
+async fn seedbox_permission_errors_are_retried_not_dropped() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("locked.mkv", 10)]);
+    env.fake.plan(
+        "locked.mkv",
+        &[Plan::Fail(K::RemotePermission), Plan::Succeed],
+    );
+    let h = env.start();
+    let snap = wait_for(&h, "downloaded after the retry", |s| {
+        state(s, "locked.mkv") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert_eq!(env.fake.started("locked.mkv"), 2);
+    assert!(
+        !snap
+            .notices
+            .iter()
+            .any(|n| n.text.contains("no longer on the seedbox"))
+    );
+    h.shutdown().await;
+}
