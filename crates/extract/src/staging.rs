@@ -31,6 +31,18 @@ pub(crate) fn make_backup(out_dir: &Path) -> std::io::Result<PathBuf> {
     make(out_dir, BACKUP)
 }
 
+/// Turns a staging folder into a backup folder, which no clean-up removes,
+/// and returns where it is now.
+pub(crate) fn protect(staging: &Path) -> std::io::Result<PathBuf> {
+    let name = staging.file_name().and_then(|n| n.to_str());
+    let Some(rest) = name.and_then(|n| n.strip_prefix(STAGING_PREFIX)) else {
+        return Err(std::io::Error::other("not a staging folder"));
+    };
+    let backup = staging.with_file_name(format!("{STAGING_PREFIX}{BACKUP}{rest}"));
+    std::fs::rename(staging, &backup)?;
+    Ok(backup)
+}
+
 fn make(out_dir: &Path, kind: &str) -> std::io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(out_dir)?;

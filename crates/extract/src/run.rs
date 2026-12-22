@@ -680,9 +680,10 @@ fn commit(
             } else {
                 classify_io(&s.name, &s.out_dir, &e)
             };
-            let undone = mover.moves.undo();
-            discard(staged);
-            if undone {
+            // This removes the staging folders too, but not one with a file
+            // in it that isn't surely ours.
+            let folders: Vec<_> = staged.iter().map(|s| s.staging.clone()).collect();
+            if mover.moves.undo(&folders) {
                 return Err(error);
             }
             return Err(ExtractError::Failed {
