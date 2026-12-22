@@ -17,8 +17,8 @@ pub const LFTP_STATUS_SUFFIX: &str = ".lftp-pget-status";
 
 /// Exit code our scan script uses when the folder is missing.
 const NO_DIR_EXIT: u32 = 3;
-/// Exit status for "no SHA-256 tool on the seedbox".
-const NO_TOOL_EXIT: u32 = 4;
+/// Exit status for "the file could not be read while hashing it".
+const READ_FAILED_EXIT: u32 = 5;
 
 /// Which listing command the seedbox supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,14 +198,19 @@ impl RemoteScanner {
     }
 
     /// The SHA-256 of one file under the scanned folder, worked out on the
-    /// seedbox with `sha256sum` (or `shasum -a 256`). `rel` is relative to
-    /// the folder and may not leave it. `None` if the seedbox has neither
-    /// tool, so the caller can say it could not check.
-    pub async fn sha256(
+    /// seedbox, with the file's size and date read just before and just
+    /// after, so a file that changed while it was read can be told apart
+    /// from one that differs. `rel` is relative to the folder and may not
+    /// leave it.
+    ///
+    /// The hash comes from the first of `sha256sum`, `shasum -a 256`,
+    /// `openssl dgst -sha256`, `python3` and `perl`'s Digest::SHA the
+    /// seedbox has; [`RemoteDigest::sha256`] is `None` if it has none.
+    pub async fn digest(
         &mut self,
         rel: &str,
         timeout: Duration,
-    ) -> Result<Option<[u8; 32]>, RemoteError> {
+    ) -> Result<RemoteDigest, RemoteError> {
         let refuse = |why: &str| RemoteError::CommandFailed {
             command: "sha256".to_owned(),
             exit: None,
@@ -223,40 +228,27 @@ impl RemoteScanner {
         if self.remote_path.trim().is_empty() {
             return Err(refuse("the seedbox folder is not set"));
         }
-        // Reading through a redirect keeps odd names out of the output.
-        let command = format!(
-            "cd -- {} || exit {NO_DIR_EXIT}; f={}; \
-             if command -v sha256sum >/dev/null 2>&1; then sha256sum < \"$f\"; \
-             elif command -v shasum >/dev/null 2>&1; then shasum -a 256 < \"$f\"; \
-             else exit {NO_TOOL_EXIT}; fi",
-            shell_quote(&self.remote_path),
-            shell_quote(rel)
-        );
-        let out = self.client.exec(&command, timeout).await?;
-        match out.exit_status {
-            Some(NO_DIR_EXIT) => {
-                return Err(RemoteError::RemotePathMissing(self.remote_path.clone()));
-            }
-            Some(NO_TOOL_EXIT) => return Ok(None),
-            _ => {}
+        let out = self
+            .client
+            .exec(&digest_command(&self.remote_path, rel), timeout)
+            .await?;
+        if out.exit_status == Some(NO_DIR_EXIT) {
+            return Err(RemoteError::RemotePathMissing(self.remote_path.clone()));
         }
+        let bad = |why: String| RemoteError::CommandFailed {
+            command: "sha256".to_owned(),
+            exit: out.exit_status,
+            stderr: why,
+        };
         if !out.success() {
-            return Err(RemoteError::CommandFailed {
-                command: "sha256".to_owned(),
-                exit: out.exit_status,
-                stderr: out.stderr_text(),
-            });
+            return Err(bad(out.stderr_text()));
         }
-        parse_sha256(&out.stdout)
-            .map(Some)
-            .ok_or_else(|| RemoteError::CommandFailed {
-                command: "sha256".to_owned(),
-                exit: out.exit_status,
-                stderr: format!(
-                    "unexpected output: {}",
-                    String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(100)])
-                ),
-            })
+        parse_digest(&out.stdout).ok_or_else(|| {
+            bad(format!(
+                "unexpected output: {}",
+                String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(200)])
+            ))
+        })
     }
 
     /// Scans, retrying temporary errors with backoff, up to `max_attempts`
@@ -383,6 +375,80 @@ pub fn parse_find_stat(out: &[u8]) -> (Vec<FlatEntry>, Vec<String>) {
 }
 
 /// The digest at the start of `sha256sum`/`shasum` output ("<64 hex>  -").
+/// What the seedbox said about one file: see [`RemoteScanner::digest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteDigest {
+    /// Size and modification time (seconds) before hashing; `None` if the
+    /// file wasn't there.
+    pub before: Option<(u64, Option<i64>)>,
+    /// The same, read again after hashing.
+    pub after: Option<(u64, Option<i64>)>,
+    /// The file's SHA-256, or `None` if the seedbox has no tool for it (or
+    /// the file wasn't there).
+    pub sha256: Option<[u8; 32]>,
+}
+
+impl RemoteDigest {
+    /// True if the file was there and didn't change while it was hashed.
+    pub fn steady(&self) -> bool {
+        self.before.is_some() && self.before == self.after
+    }
+}
+
+/// The script behind [`RemoteScanner::digest`]. Reading through a redirect
+/// keeps odd names out of the tools' output.
+fn digest_command(root: &str, rel: &str) -> String {
+    const PYTHON: &str = "import hashlib,sys\nh=hashlib.sha256()\n\
+        for b in iter(lambda: sys.stdin.buffer.read(1048576), b\"\"):\n    h.update(b)\n\
+        print(h.hexdigest())";
+    format!(
+        "cd -- {root} || exit {NO_DIR_EXIT}; f={rel}; \
+         st() {{ if [ -f \"$f\" ]; then stat -L -c '%s %Y' -- \"$f\" 2>/dev/null \
+         || stat -L -f '%z %m' -- \"$f\" 2>/dev/null || echo \"$(wc -c < \"$f\") -\"; \
+         else echo missing; fi; }}; \
+         a=$(st); \
+         if [ ! -f \"$f\" ]; then h=missing; \
+         elif command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum < \"$f\") || exit {READ_FAILED_EXIT}; \
+         elif command -v shasum >/dev/null 2>&1; then h=$(shasum -a 256 < \"$f\") || exit {READ_FAILED_EXIT}; \
+         elif command -v openssl >/dev/null 2>&1; then h=$(openssl dgst -sha256 -r < \"$f\") || exit {READ_FAILED_EXIT}; \
+         elif command -v python3 >/dev/null 2>&1; then h=$(python3 -c {python} < \"$f\") || exit {READ_FAILED_EXIT}; \
+         elif command -v perl >/dev/null 2>&1 && perl -MDigest::SHA -e 1 2>/dev/null; then \
+         h=$(perl -MDigest::SHA -e 'print Digest::SHA->new(256)->addfile(*STDIN)->hexdigest' < \"$f\") || exit {READ_FAILED_EXIT}; \
+         else h=none; fi; \
+         b=$(st); printf 'before %s\\nafter %s\\nsum %s\\n' \"$a\" \"$b\" \"$h\"",
+        root = shell_quote(root),
+        rel = shell_quote(rel),
+        python = shell_quote(PYTHON),
+    )
+}
+
+fn parse_digest(out: &[u8]) -> Option<RemoteDigest> {
+    let text = std::str::from_utf8(out).ok()?;
+    let mut lines = text.lines();
+    let mut field = |key: &str| lines.next()?.strip_prefix(key).map(str::trim);
+    let stat = |v: &str| -> Option<Option<(u64, Option<i64>)>> {
+        if v == "missing" {
+            return Some(None);
+        }
+        let mut parts = v.split_whitespace();
+        let size = parts.next()?.parse().ok()?;
+        let time = parts.next().and_then(|t| t.parse().ok());
+        Some(Some((size, time)))
+    };
+    let before = stat(field("before ")?)?;
+    let after = stat(field("after ")?)?;
+    let sum = field("sum ")?;
+    let sha256 = match sum {
+        "none" | "missing" => None,
+        hex => Some(parse_sha256(hex.as_bytes())?),
+    };
+    Some(RemoteDigest {
+        before,
+        after,
+        sha256,
+    })
+}
+
 fn parse_sha256(out: &[u8]) -> Option<[u8; 32]> {
     let hex = out.get(..64)?;
     if out.get(64).is_some_and(|c| !c.is_ascii_whitespace()) {
@@ -399,6 +465,120 @@ fn parse_sha256(out: &[u8]) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_output_is_parsed() {
+        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let d = parse_digest(
+            format!("before 10 1700000000\nafter 10 1700000000\nsum {hex}  -\n").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(d.before, Some((10, Some(1_700_000_000))));
+        assert!(d.steady());
+        assert_eq!(d.sha256.unwrap()[0], 0xe3);
+        // openssl -r prints "hash *stdin"; wc's fallback has no date.
+        let d = parse_digest(format!("before    10 -\nafter 11 -\nsum {hex} *stdin\n").as_bytes())
+            .unwrap();
+        assert_eq!(d.before, Some((10, None)));
+        assert!(!d.steady());
+        let d = parse_digest(b"before 10 5\nafter 10 5\nsum none\n").unwrap();
+        assert!(d.sha256.is_none());
+        let d = parse_digest(b"before missing\nafter missing\nsum missing\n").unwrap();
+        assert!(d.before.is_none() && !d.steady());
+        assert!(parse_digest(b"").is_none());
+        assert!(parse_digest(b"before x\nafter 1 1\nsum none\n").is_none());
+        assert!(parse_digest(b"before 1 1\nafter 1 1\nsum nothex\n").is_none());
+    }
+
+    /// Runs the real digest script with only some tools on the PATH, so
+    /// each fallback is tried the way a bare seedbox would run it.
+    #[cfg(unix)]
+    #[test]
+    fn digest_script_works_with_each_hash_tool() {
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+        use std::process::Command;
+        const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let which = |tool: &str| -> Option<std::path::PathBuf> {
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|d| d.join(tool))
+                    .find(|p| p.is_file())
+            })
+        };
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("it's a dir")).unwrap();
+        std::fs::write(root.path().join("it's a dir/-n x.bin"), b"abc").unwrap();
+        let run = |tools: &[&str], rel: &str| -> Option<RemoteDigest> {
+            let bin = tempfile::tempdir().unwrap();
+            for tool in tools {
+                let Some(path) = which(tool) else {
+                    eprintln!("skipping {tools:?}: no {tool} here");
+                    return None;
+                };
+                symlink(path, bin.path().join(tool)).unwrap();
+            }
+            let out = Command::new(which("sh").unwrap())
+                .arg("-c")
+                .arg(digest_command(root.path().to_str().unwrap(), rel))
+                .env_clear()
+                .env("PATH", bin.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{tools:?}: {out:?}");
+            Some(parse_digest(&out.stdout).unwrap_or_else(|| panic!("{tools:?}: {out:?}")))
+        };
+        let file = "it's a dir/-n x.bin";
+        for tool in [
+            &["sha256sum"][..],
+            &["shasum"],
+            &["openssl"],
+            &["python3"],
+            &["perl"],
+        ] {
+            let tools: Vec<&str> = ["stat"].iter().chain(tool).copied().collect();
+            // A bare perl may lack Digest::SHA; then the script rightly
+            // finds no tool.
+            let has_digest_sha = || {
+                which("perl").is_some_and(|perl| {
+                    Command::new(perl)
+                        .args(["-MDigest::SHA", "-e", "1"])
+                        .output()
+                        .is_ok_and(|o| o.status.success())
+                })
+            };
+            if tool == ["perl"] && !has_digest_sha() {
+                eprintln!("skipping perl: no Digest::SHA here");
+                continue;
+            }
+            let Some(d) = run(&tools, file) else { continue };
+            assert_eq!(d.sha256, parse_sha256(ABC.as_bytes()), "{tool:?}");
+            assert!(d.steady(), "{tool:?}");
+            assert_eq!(d.before.unwrap().0, 3);
+            assert!(d.before.unwrap().1.is_some(), "stat gives the date");
+        }
+        // No hash tool, and no stat either: the size still comes from wc.
+        if let Some(d) = run(&["wc"], file) {
+            assert_eq!(d.sha256, None);
+            assert_eq!(d.before, Some((3, None)));
+            assert!(d.steady());
+        }
+        if let Some(d) = run(&["stat", "sha256sum"], "it's a dir/gone") {
+            assert_eq!((d.before, d.after, d.sha256), (None, None, None));
+        }
+        let missing_root = root.path().join("nope");
+        let out = Command::new(which("sh").unwrap())
+            .arg("-c")
+            .arg(digest_command(missing_root.to_str().unwrap(), file))
+            .env_clear()
+            .env("PATH", Path::new("/nonexistent"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code().and_then(|c| u32::try_from(c).ok()),
+            Some(NO_DIR_EXIT)
+        );
+    }
 
     #[test]
     fn sha256_output_is_parsed() {

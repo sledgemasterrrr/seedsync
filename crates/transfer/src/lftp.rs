@@ -209,6 +209,7 @@ impl LftpEngine {
         validate(&self.config, job)?;
         write_known_hosts(&self.config)?;
         check_free_space(job).await?;
+        partial::take_for(job).await?;
         let start = prepare_resume(job).await?;
         let script = build_script(&self.config, job, start);
         debug!(name = %job.name, %script, "starting lftp");

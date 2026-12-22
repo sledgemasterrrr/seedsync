@@ -22,6 +22,9 @@ export function stateLabel(f: ModelFile, remoteKnown = true): { text: string; to
       return { text: "Extracting", tone: "info" };
     case "extracted":
       return { text: "Extracted", tone: "ok" };
+    case "unchecked":
+      // The right size, but not confirmed to be the seedbox's file.
+      return { text: "Not checked", tone: "info" };
     case "deleted":
       return { text: "Removed locally", tone: "" };
     default:
@@ -31,7 +34,7 @@ export function stateLabel(f: ModelFile, remoteKnown = true): { text: string; to
   }
 }
 
-const KEEP_STATES = ["default", "downloaded", "extracted"];
+const KEEP_STATES = ["default", "downloaded", "extracted", "unchecked"];
 
 export function allowed(f: ModelFile, command: FileCommand): boolean {
   switch (command) {
@@ -47,6 +50,8 @@ export function allowed(f: ModelFile, command: FileCommand): boolean {
       return [...KEEP_STATES, "deleted"].includes(f.state) && onRemote(f);
     case "delete-remote-anyway":
       return false;
+    case "check":
+      return ["downloaded", "extracted", "unchecked"].includes(f.state) && onRemote(f) && onLocal(f);
     case "download-again":
       return false;
   }
@@ -71,7 +76,7 @@ export function matches(f: ModelFile, filter: Filter): boolean {
     case "seedbox":
       return onRemote(f) && f.state === "default";
     case "done":
-      return ["downloaded", "extracted"].includes(f.state);
+      return ["downloaded", "extracted", "unchecked"].includes(f.state);
     case "local":
       return !onRemote(f) && onLocal(f);
   }

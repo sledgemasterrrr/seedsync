@@ -12,7 +12,7 @@ pub mod legacy;
 mod schema;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use seedsync_core::{AutoQueuePattern, SettingError, Settings};
+use seedsync_core::{AutoQueuePattern, CheckedCopy, SettingError, Settings};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -307,6 +307,48 @@ impl Store {
             Ok((
                 r.get::<_, String>(0)?,
                 size.and_then(|s| u64::try_from(s).ok()),
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ---- downloads checked against the seedbox ----
+
+    /// Records that the local copy of `name` matched the seedbox's, and
+    /// what the seedbox's copy was then.
+    pub fn record_checked(&self, name: &str, copy: CheckedCopy) -> Result<(), StoreError> {
+        let size = i64::try_from(copy.size).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "INSERT INTO checked_files (name, remote_size, remote_modified, recorded_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET remote_size = excluded.remote_size,
+                                             remote_modified = excluded.remote_modified,
+                                             recorded_at = excluded.recorded_at",
+            params![name, size, copy.modified, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets the check of `name` (its local copy is gone or replaced).
+    pub fn forget_checked(&self, name: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM checked_files WHERE name = ?1", params![name])?;
+        Ok(())
+    }
+
+    /// Every checked name with what the seedbox's copy was then.
+    pub fn checked(&self) -> Result<BTreeMap<String, CheckedCopy>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, remote_size, remote_modified FROM checked_files")?;
+        let rows = stmt.query_map([], |r| {
+            let size: i64 = r.get(1)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                CheckedCopy {
+                    size: u64::try_from(size).unwrap_or(0),
+                    modified: r.get(2)?,
+                },
             ))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -687,6 +729,34 @@ mod tests {
         assert!(!store.remove_file(FileList::Downloaded, "a").unwrap());
         assert_eq!(store.files(FileList::Downloaded).unwrap().len(), 1);
         assert_eq!(store.files(FileList::Extracted).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn checked_downloads_are_remembered_and_forgotten() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.checked().unwrap().is_empty());
+        let a = CheckedCopy {
+            size: 10,
+            modified: Some(5),
+        };
+        let b = CheckedCopy {
+            size: u64::MAX,
+            modified: None,
+        };
+        store.record_checked("a", a).unwrap();
+        store.record_checked("b", b).unwrap();
+        let newer = CheckedCopy {
+            size: 11,
+            modified: Some(6),
+        };
+        store.record_checked("a", newer).unwrap();
+        let all = store.checked().unwrap();
+        assert_eq!(all.get("a"), Some(&newer));
+        // Sizes past i64 are kept as the largest the database holds.
+        assert_eq!(all.get("b").unwrap().size, i64::MAX as u64);
+        store.forget_checked("a").unwrap();
+        store.forget_checked("never").unwrap();
+        assert_eq!(store.checked().unwrap().len(), 1);
     }
 
     #[test]

@@ -216,10 +216,12 @@ async fn file_download_is_exact() {
             "keeps the seedbox's date, like lftp"
         );
     }
-    // Leaves nothing but the files.
+    // Leaves nothing but the files (and its claim on them, which the
+    // supervisor ends once they are checked).
     let mut left: Vec<_> = std::fs::read_dir(f.downloads())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n != seedsync_core::JOBS_DIR)
         .collect();
     left.sort();
     assert_eq!(left, ["big.bin", "odd.bin"]);
@@ -261,6 +263,7 @@ async fn awkward_names_and_temp_files() {
     let left: Vec<_> = std::fs::read_dir(f.downloads())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n != seedsync_core::JOBS_DIR)
         .collect();
     assert_eq!(left, [AWKWARD], "temp file must be renamed");
 
@@ -1087,4 +1090,54 @@ async fn connection_scaling() {
             assert_eq!(sha256(&f.downloads().join("huge.bin")), want);
         }
     }
+}
+
+/// dot's review: neither engine ever writes into, cuts back or deletes
+/// something in the download folder that it didn't start: a file or folder
+/// of the same name that was already there, even one that looks like an
+/// unfinished download with gaps. The supervisor downloads beside it
+/// instead.
+#[tokio::test]
+async fn something_already_here_is_never_touched_by_either_engine() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    for eng in [Eng::Lftp, Eng::Native] {
+        // A short file with a hole in it and no download record: exactly
+        // what the gap fix cuts back when it is SeedSync's own.
+        f.clear("big.bin");
+        let path = f.downloads().join("big.bin");
+        {
+            use std::os::unix::fs::FileExt;
+            let file = std::fs::File::create(&path).unwrap();
+            file.write_all_at(&[7u8; 300_000], 0).unwrap();
+            file.write_all_at(&[9u8; 1000], 4 * 1024 * 1024).unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let err = f
+            .run(&s, eng, None, &f.real_job("big.bin"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, K::LocalExists, "{eng:?}: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{eng:?} changed it");
+        assert!(!seedsync_transfer::partial::owns(
+            &f.downloads(),
+            "big.bin",
+            false
+        ));
+
+        // A folder with something of the user's in it.
+        f.clear("Show S01");
+        let dir = f.downloads().join("Show S01");
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        std::fs::write(dir.join("Sub/e02.mkv"), b"mine").unwrap();
+        let err = f
+            .run(&s, eng, None, &f.real_job("Show S01"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, K::LocalExists, "{eng:?}: {err}");
+        assert_eq!(std::fs::read(dir.join("Sub/e02.mkv")).unwrap(), b"mine");
+        assert!(!dir.join("e01.mkv").exists(), "{eng:?} wrote into it");
+    }
+    f.clear("big.bin");
+    f.clear("Show S01");
 }

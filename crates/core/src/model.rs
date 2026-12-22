@@ -19,6 +19,29 @@ pub struct ActiveTransfer {
     pub speed: Option<u64>,
 }
 
+/// A download SeedSync compared with the seedbox and found identical:
+/// what the seedbox's copy was then. A local copy counts as Downloaded only
+/// while the seedbox still has this size (and, for a file, this date).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedCopy {
+    /// Total bytes on the seedbox when checked.
+    pub size: u64,
+    /// The seedbox file's modification time when checked (files only).
+    pub modified: Option<i64>,
+}
+
+impl CheckedCopy {
+    /// True if `remote` is still the seedbox copy that was checked.
+    pub fn still_matches(&self, remote: &ScannedFile) -> bool {
+        self.size == remote.size
+            && (remote.is_dir
+                || match (self.modified, remote.modified) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                })
+    }
+}
+
 /// Everything the model is built from.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ModelInputs<'a> {
@@ -34,6 +57,14 @@ pub struct ModelInputs<'a> {
     pub extracted: Option<&'a BTreeSet<String>>,
     /// Names being extracted right now.
     pub extracting: Option<&'a BTreeSet<String>>,
+    /// Names whose local copy was compared with the seedbox and matched.
+    /// Without an entry, a copy of the right size is only Unchecked.
+    pub checked: Option<&'a BTreeMap<String, CheckedCopy>>,
+    /// Names SeedSync started downloading and hasn't finished (its claim
+    /// is still in the download folder). A copy of the right size among
+    /// them is a download that stopped before its check, so it stays
+    /// Default and is fetched (and checked) again, never Unchecked.
+    pub unfinished: Option<&'a BTreeSet<String>>,
 }
 
 /// True if the name looks like an archive SeedSync can extract.
@@ -60,6 +91,9 @@ pub fn build_model(inputs: ModelInputs<'_>) -> Vec<ModelFile> {
     let downloaded = inputs.downloaded.unwrap_or(&empty_set);
     let extracted = inputs.extracted.unwrap_or(&empty_set);
     let extracting = inputs.extracting.unwrap_or(&empty_set);
+    let empty_checked = BTreeMap::new();
+    let checked = inputs.checked.unwrap_or(&empty_checked);
+    let unfinished = inputs.unfinished.unwrap_or(&empty_set);
 
     let remote: BTreeMap<&str, &ScannedFile> =
         inputs.remote.iter().map(|f| (f.name.as_str(), f)).collect();
@@ -108,13 +142,25 @@ pub fn build_model(inputs: ModelInputs<'_>) -> Vec<ModelFile> {
 
         if file.state == FileState::Default {
             if fully_downloaded(&file) {
-                file.state = FileState::Downloaded;
+                let matches =
+                    r.is_some_and(|r| checked.get(name).is_some_and(|c| c.still_matches(r)));
+                if matches {
+                    file.state = FileState::Downloaded;
+                } else if unfinished.contains(name) {
+                    // Stopped before its check: not done yet.
+                } else {
+                    file.state = FileState::Unchecked;
+                    mark_unchecked(&mut file);
+                }
             } else if file.local_size.is_none() && downloaded.contains(name) {
                 file.state = FileState::Deleted;
             }
         }
         if extracting.contains(name)
-            && matches!(file.state, FileState::Default | FileState::Downloaded)
+            && matches!(
+                file.state,
+                FileState::Default | FileState::Downloaded | FileState::Unchecked
+            )
             && file.local_size.is_some()
         {
             file.state = FileState::Extracting;
@@ -125,6 +171,16 @@ pub fn build_model(inputs: ModelInputs<'_>) -> Vec<ModelFile> {
         out.push(file);
     }
     out
+}
+
+/// Files inside an unchecked folder aren't shown as Downloaded either.
+fn mark_unchecked(dir: &mut ModelFile) {
+    for c in &mut dir.children {
+        if c.state == FileState::Downloaded {
+            c.state = FileState::Unchecked;
+        }
+        mark_unchecked(c);
+    }
 }
 
 fn eta(remaining: u64, speed: u64) -> Option<u64> {
@@ -241,6 +297,23 @@ mod tests {
         ScannedFile::dir(name, Some(100), children)
     }
 
+    /// Check records for `names`, as if each was just compared with `remote`.
+    fn checked_as(remote: &[ScannedFile], names: &[&str]) -> BTreeMap<String, CheckedCopy> {
+        remote
+            .iter()
+            .filter(|r| names.contains(&r.name.as_str()))
+            .map(|r| {
+                (
+                    r.name.clone(),
+                    CheckedCopy {
+                        size: r.size,
+                        modified: (!r.is_dir).then_some(r.modified).flatten(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     fn state_of(model: &[ModelFile], name: &str) -> FileState {
         model
             .iter()
@@ -275,10 +348,12 @@ mod tests {
             d("Show", vec![f("e1", 5), f("e2", 5)]),
         ];
         let downloaded: BTreeSet<String> = ["gone".to_owned()].into();
+        let checked = checked_as(&remote, &["done", "Show"]);
         let m = build_model(ModelInputs {
             remote: &remote,
             local: &local,
             downloaded: Some(&downloaded),
+            checked: Some(&checked),
             ..Default::default()
         });
         assert_eq!(state_of(&m, "new"), FileState::Default);
@@ -352,12 +427,14 @@ mod tests {
         );
         let extracting: BTreeSet<String> = ["x".to_owned()].into();
         let extracted: BTreeSet<String> = ["y".to_owned()].into();
+        let checked = checked_as(&remote, &["x", "y"]);
         let m = build_model(ModelInputs {
             remote: &remote,
             local: &local,
             active: Some(&active),
             extracting: Some(&extracting),
             extracted: Some(&extracted),
+            checked: Some(&checked),
             ..Default::default()
         });
         assert_eq!(m.len(), 3);
@@ -413,5 +490,88 @@ mod tests {
         let e2 = show.children.iter().find(|c| c.name == "e2").unwrap();
         assert_eq!(e1.state, FileState::Downloaded);
         assert_eq!(e2.state, FileState::Default);
+    }
+
+    /// dot's review: a copy of the right size that SeedSync didn't confirm
+    /// matches the seedbox is Unchecked, not Downloaded, and so is one whose
+    /// seedbox copy changed since it was checked.
+    #[test]
+    fn right_size_alone_is_unchecked() {
+        let remote = [
+            f("never-checked", 10),
+            f("checked", 10),
+            f("changed-date", 10),
+            f("changed-size", 12),
+            d("Show", vec![f("e1", 5), f("e2", 5)]),
+        ];
+        let local = [
+            f("never-checked", 10),
+            f("checked", 10),
+            f("changed-date", 10),
+            f("changed-size", 12),
+            d("Show", vec![f("e1", 5), f("e2", 5)]),
+        ];
+        let mut checked = checked_as(&remote, &["checked", "changed-date", "changed-size"]);
+        checked.get_mut("changed-date").unwrap().modified = Some(99);
+        checked.get_mut("changed-size").unwrap().size = 10;
+        let extracted: BTreeSet<String> = ["never-checked".to_owned()].into();
+        let m = build_model(ModelInputs {
+            remote: &remote,
+            local: &local,
+            checked: Some(&checked),
+            extracted: Some(&extracted),
+            ..Default::default()
+        });
+        assert_eq!(state_of(&m, "checked"), FileState::Downloaded);
+        // Extracted needs a checked copy too.
+        assert_eq!(state_of(&m, "never-checked"), FileState::Unchecked);
+        assert_eq!(state_of(&m, "changed-date"), FileState::Unchecked);
+        assert_eq!(state_of(&m, "changed-size"), FileState::Unchecked);
+        let show = m.iter().find(|x| x.name == "Show").unwrap();
+        assert_eq!(show.state, FileState::Unchecked);
+        assert!(
+            show.children
+                .iter()
+                .all(|c| c.state == FileState::Unchecked)
+        );
+
+        // A folder's date may change (a client touching it); its size is
+        // what counts.
+        let mut checked = checked_as(&remote, &["Show"]);
+        checked.get_mut("Show").unwrap().modified = Some(1);
+        let m = build_model(ModelInputs {
+            remote: &remote,
+            local: &local,
+            checked: Some(&checked),
+            ..Default::default()
+        });
+        assert_eq!(state_of(&m, "Show"), FileState::Downloaded);
+    }
+
+    /// A download SeedSync stopped after the last byte but before the check
+    /// isn't done: it stays Default so it is fetched and checked again.
+    #[test]
+    fn stopped_before_its_check_is_not_done() {
+        let remote = [f("a", 10), d("Show", vec![f("e1", 5)])];
+        let local = remote.clone();
+        let unfinished: BTreeSet<String> = ["a".to_owned(), "Show".to_owned()].into();
+        let m = build_model(ModelInputs {
+            remote: &remote,
+            local: &local,
+            unfinished: Some(&unfinished),
+            ..Default::default()
+        });
+        assert_eq!(state_of(&m, "a"), FileState::Default);
+        assert_eq!(state_of(&m, "Show"), FileState::Default);
+        // A matching check wins: that copy is done.
+        let checked = checked_as(&remote, &["a"]);
+        let m = build_model(ModelInputs {
+            remote: &remote,
+            local: &local,
+            unfinished: Some(&unfinished),
+            checked: Some(&checked),
+            ..Default::default()
+        });
+        assert_eq!(state_of(&m, "a"), FileState::Downloaded);
     }
 }

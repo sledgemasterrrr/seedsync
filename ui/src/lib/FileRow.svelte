@@ -50,7 +50,10 @@
     if (command === "delete-remote" && file.state !== "downloaded" && file.state !== "extracted") {
       const ok = await ask({
         title: `Delete ${file.name} from the seedbox?`,
-        body: "There is no finished download of this on this computer. Deleting it on the seedbox can't be undone, and no copy will be left anywhere.",
+        body:
+          file.state === "unchecked"
+            ? "The copy on this computer hasn't been checked against the seedbox, so it may not be the same file. Use Check first to be sure. Deleting it on the seedbox can't be undone."
+            : "There is no finished download of this on this computer. Deleting it on the seedbox can't be undone, and no copy will be left anywhere.",
         confirm: "Delete it anyway",
         danger: true,
       });
@@ -83,6 +86,7 @@
     (
       [
         { command: "queue", label: downloadLabel, icon: "download", primary: true },
+        { command: "check", label: "Check", icon: "shield", primary: false },
         { command: "stop", label: "Stop", icon: "stop", primary: false },
         { command: "extract", label: extractError ? "Try extracting again" : "Extract", icon: "archive", primary: false },
       ] as const
@@ -90,20 +94,24 @@
       (a) =>
         allowed(file, a.command) &&
         // A finished download is synced again from the menu, not a big button.
-        !(a.command === "queue" && (file.state === "downloaded" || file.state === "extracted")),
+        !(a.command === "queue" && ["downloaded", "extracted", "unchecked"].includes(file.state)) &&
+        // Check is a button only while it is needed.
+        (a.command !== "check" || file.state === "unchecked"),
     ),
   );
   const menuActions = $derived(
     (
       [
         { command: "queue", label: "Sync again from seedbox", danger: false },
+        { command: "check", label: "Check against seedbox", danger: false },
         { command: "delete-local", label: "Delete local copy", danger: true },
         { command: "delete-remote", label: "Delete on seedbox", danger: true },
       ] as const
     ).filter(
       (a) =>
         allowed(file, a.command) &&
-        (a.command !== "queue" || file.state === "downloaded" || file.state === "extracted"),
+        (a.command !== "queue" || ["downloaded", "extracted", "unchecked"].includes(file.state)) &&
+        (a.command !== "check" || file.state !== "unchecked"),
     ),
   );
 

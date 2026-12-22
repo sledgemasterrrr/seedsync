@@ -82,6 +82,116 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+// ---------- who owns what is on disk ----------
+
+fn marker(local_dir: &Path, name: &str) -> PathBuf {
+    local_dir.join(seedsync_core::JOBS_DIR).join(name)
+}
+
+/// Names with a SeedSync claim in `local_dir`: downloads it started there
+/// and hasn't finished.
+pub fn claimed(local_dir: &Path) -> std::collections::BTreeSet<String> {
+    let Ok(dir) = std::fs::read_dir(local_dir.join(seedsync_core::JOBS_DIR)) else {
+        return std::collections::BTreeSet::new();
+    };
+    dir.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect()
+}
+
+/// True if anything of `name` is in `local_dir`: the item itself or its
+/// lftp temp file.
+pub fn exists(local_dir: &Path, name: &str) -> bool {
+    let target = local_dir.join(name);
+    [target.clone(), with_suffix(&target, LFTP_TEMP_SUFFIX)]
+        .iter()
+        .any(|p| std::fs::symlink_metadata(p).is_ok())
+}
+
+/// True if what is at `local_dir/name` is SeedSync's own unfinished work:
+/// it has a job marker, or (for a single file) a download record or temp
+/// file of lftp's or SeedSync's. Only such data may be resumed, cut back or
+/// replaced; anything else was there before and is left alone.
+pub fn owns(local_dir: &Path, name: &str, is_dir: bool) -> bool {
+    if marker(local_dir, name).is_file() {
+        return true;
+    }
+    if is_dir {
+        return false;
+    }
+    let target = local_dir.join(name);
+    let temp = with_suffix(&target, LFTP_TEMP_SUFFIX);
+    status_path(&target).exists() || temp.exists() || status_path(&temp).exists()
+}
+
+/// Marks `local_dir/name` as SeedSync's before anything of it is written.
+/// The marker is on disk (and synced) before this returns.
+pub fn claim(local_dir: &Path, name: &str) -> io::Result<()> {
+    let dir = local_dir.join(seedsync_core::JOBS_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let f = File::create(dir.join(name))?;
+    f.sync_all()?;
+    File::open(&dir)?.sync_all()
+}
+
+/// Gives up the claim on `local_dir/name` once the download is finished
+/// and checked: from then on it is the user's file like any other.
+pub fn release(local_dir: &Path, name: &str) -> io::Result<()> {
+    match std::fs::remove_file(marker(local_dir, name)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // Only removed when empty.
+    let _ = std::fs::remove_dir(local_dir.join(seedsync_core::JOBS_DIR));
+    Ok(())
+}
+
+/// Something of the same name was already there and isn't SeedSync's.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "'{0}' is already in the download folder and SeedSync didn't start it, so it is left as it is"
+)]
+pub struct NotOurs(pub String);
+
+/// Claims `local_dir/name` for a download if nothing is there yet, or
+/// checks that what is there is SeedSync's. Never changes anything that
+/// isn't.
+pub fn take(local_dir: &Path, name: &str, is_dir: bool) -> io::Result<Result<(), NotOurs>> {
+    if owns(local_dir, name, is_dir) {
+        return Ok(Ok(()));
+    }
+    if exists(local_dir, name) {
+        return Ok(Err(NotOurs(name.to_owned())));
+    }
+    claim(local_dir, name)?;
+    Ok(Ok(()))
+}
+
+/// [`take`] for an engine about to start `job`.
+pub(crate) async fn take_for(job: &crate::TransferJob) -> Result<(), crate::TransferError> {
+    use crate::{TransferError, TransferErrorKind as K};
+    let (dir, name, is_dir) = (job.local_dir.clone(), job.name.clone(), job.is_dir);
+    let shown = job.name.clone();
+    let failed = |e: String| {
+        TransferError::new(
+            K::Temporary,
+            format!("could not prepare the download of '{shown}': {e}"),
+        )
+    };
+    match tokio::task::spawn_blocking(move || take(&dir, &name, is_dir)).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(not_ours))) => Err(TransferError::new(K::LocalExists, not_ours.to_string())),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => Err(TransferError::new(
+            K::LocalPermission,
+            format!("can't write in {}: {e}", job.local_dir.display()),
+        )),
+        Ok(Err(e)) => Err(failed(e.to_string())),
+        Err(e) => Err(failed(e.to_string())),
+    }
+}
+
 /// What [`prepare`] found for a single-file job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -92,6 +202,10 @@ pub enum Start {
 }
 
 /// Gets the local files of a job ready for `pget -c` / `mirror -c`.
+///
+/// Only for a target SeedSync owns (see [`take`]): files without a record
+/// are cut back to their solid part here, which is right only for
+/// SeedSync's own unfinished work.
 ///
 /// `target` is the local file or folder. `files` lists the seedbox sizes:
 /// for a file, one entry with an empty path; for a folder, every file in it
