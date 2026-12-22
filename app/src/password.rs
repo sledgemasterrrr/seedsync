@@ -18,12 +18,12 @@ pub fn load(store: &mut Store) -> Result<Auth, String> {
     if let Some(password) = std::env::var(ENV).ok().filter(|p| !p.is_empty()) {
         check_new_password(&password).map_err(|e| format!("{ENV}: {e}"))?;
         if let Some(hash) = saved.as_deref().filter(|h| verify_password(&password, h)) {
-            return Ok(Auth::new(hash.to_owned(), false));
+            return Ok(Auth::from_env(hash.to_owned()));
         }
         let hash = hash_password(&password)?;
         save(store, &hash, false)?;
         info!("web UI password set from {ENV}");
-        return Ok(Auth::new(hash, false));
+        return Ok(Auth::from_env(hash));
     }
     if let Some(hash) = saved {
         let temporary = store

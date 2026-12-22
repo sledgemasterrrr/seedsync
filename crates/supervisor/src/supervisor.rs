@@ -8,6 +8,7 @@
 //! which one happened and how to fix it.
 
 use crate::backend::{BackendFactory, Listing, PinnedHostKey, RemoteLister, Unpacker};
+use crate::naming;
 use crate::problem::{FixAction, Problem, ProblemId};
 use crate::snapshot::{
     Activity, ExtractView, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot,
@@ -272,6 +273,7 @@ enum Event<R> {
     Started {
         name: String,
         stop: StopHandle,
+        temp_file: bool,
     },
     /// The engine finished; the files are being checked against the seedbox.
     Verifying {
@@ -326,6 +328,8 @@ struct QueueItem {
 struct Running {
     /// The settings generation it started under.
     config: u64,
+    /// It writes to a temporary name.
+    temp_file: bool,
     stop: Option<StopHandle>,
     stop_reason: Option<StopReason>,
     started: Instant,
@@ -630,9 +634,15 @@ impl<F: BackendFactory> Supervisor<F> {
                 _ = tick.tick() => self.on_tick(),
             }
             if self.dirty {
+                let before = (self.queue.len(), self.running.len());
                 self.rebuild();
                 self.schedule();
                 self.schedule_extract();
+                if (self.queue.len(), self.running.len()) != before {
+                    // Show what was just queued or started as such, or the
+                    // page would refuse to stop it until the next event.
+                    self.rebuild();
+                }
                 self.publish();
                 self.dirty = false;
             }
@@ -730,11 +740,23 @@ impl<F: BackendFactory> Supervisor<F> {
     fn start_local_scan(&mut self) {
         self.scanning_local = true;
         let path = PathBuf::from(&self.settings.lftp.local_path);
-        let temp = self.settings.lftp.use_temp_file;
+        // A download keeps the naming it started with when the setting is
+        // changed, so go on recognising its temporary file.
+        let temp = self.settings.lftp.use_temp_file || self.running.values().any(|r| r.temp_file);
+        let waiting: Vec<String> = if temp {
+            Vec::new()
+        } else {
+            self.queue.iter().map(|q| q.name.clone()).collect()
+        };
         let tx = self.events_tx.clone();
         let config = self.config_generation;
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
+                // The same for one that waits to go on.
+                let temp = temp
+                    || waiting
+                        .iter()
+                        .any(|n| naming::unfinished(&path, n, false) == Some(true));
                 let files = LocalScanner::new(&path, temp)
                     .scan()
                     .map(|s| s.files)
@@ -756,20 +778,20 @@ impl<F: BackendFactory> Supervisor<F> {
     fn measure_progress(&mut self) {
         self.measuring = true;
         // Each in the folder it is written to (the fetch folder for a
-        // download beside something that isn't SeedSync's).
-        let names: Vec<(String, PathBuf)> = self
+        // download beside something that isn't SeedSync's), with the names
+        // that download uses.
+        let names: Vec<(String, PathBuf, bool)> = self
             .running
             .iter()
-            .map(|(n, r)| (n.clone(), r.dir.clone()))
+            .map(|(n, r)| (n.clone(), r.dir.clone(), r.temp_file))
             .collect();
-        let temp = self.settings.lftp.use_temp_file;
         let tx = self.events_tx.clone();
         let config = self.config_generation;
         tokio::spawn(async move {
             let entries = tokio::task::spawn_blocking(move || {
                 names
                     .into_iter()
-                    .map(|(n, dir)| {
+                    .map(|(n, dir, temp)| {
                         let f = LocalScanner::new(dir, temp).scan_single(&n).ok().flatten();
                         (n, f)
                     })
@@ -873,8 +895,13 @@ impl<F: BackendFactory> Supervisor<F> {
                     r.last_bytes = Some(bytes);
                 }
             }
-            Event::Started { name, stop } => {
+            Event::Started {
+                name,
+                stop,
+                temp_file,
+            } => {
                 if let Some(r) = self.running.get_mut(&name) {
+                    r.temp_file = temp_file;
                     if r.stop_reason.is_some() {
                         stop.stop();
                     }
@@ -1341,6 +1368,7 @@ impl<F: BackendFactory> Supervisor<F> {
             || self.settings.lftp.remote_port != settings.lftp.remote_port;
         // Queued names mean files of that seedbox account and folder.
         let queue_scope_changed = queue_identity(&self.settings) != queue_identity(&settings);
+        let local_path_changed = self.settings.lftp.local_path != settings.lftp.local_path;
         self.settings = settings;
         if address_changed {
             // A different server has a different key.
@@ -1379,16 +1407,19 @@ impl<F: BackendFactory> Supervisor<F> {
             self.engine = Arc::new(self.factory.build(&self.settings, &self.pinned()).engine);
         }
         // Anything that was waiting on a setting gets another go.
-        self.problems.retain(|id, _| {
-            !matches!(
-                id,
-                ProblemId::LoginRefused
-                    | ProblemId::RemoteFolder
-                    | ProblemId::LocalFolder
-                    | ProblemId::EngineMissing
-                    | ProblemId::NotConfigured
-            )
+        self.problems.retain(|id, _| match id {
+            ProblemId::LoginRefused
+            | ProblemId::RemoteFolder
+            | ProblemId::LocalFolder
+            | ProblemId::EngineMissing
+            | ProblemId::NotConfigured => false,
+            // These were about the old download folder.
+            ProblemId::DiskFull | ProblemId::LocalPermission(_) => !local_path_changed,
+            _ => true,
         });
+        for q in &mut self.queue {
+            q.retry_at = None;
+        }
         self.remote_failures = 0;
         self.next_remote_scan = Instant::now();
         self.next_local_scan = Instant::now();
@@ -1603,6 +1634,7 @@ impl<F: BackendFactory> Supervisor<F> {
             name.clone(),
             Running {
                 config: self.config_generation,
+                temp_file: job.use_temp_file,
                 stop: None,
                 stop_reason: None,
                 started: now,
@@ -1620,6 +1652,16 @@ impl<F: BackendFactory> Supervisor<F> {
         let tx = self.events_tx.clone();
         let config = self.config_generation;
         tokio::spawn(async move {
+            // Go on with the names an earlier attempt used, whatever the
+            // setting says by now, in the folder this download writes to.
+            let (root, item) = (placement.dir.clone(), name.clone());
+            let earlier =
+                tokio::task::spawn_blocking(move || naming::unfinished(&root, &item, is_dir))
+                    .await
+                    .unwrap_or_default();
+            if let Some(temp) = earlier {
+                job.use_temp_file = temp;
+            }
             let result = download(&*engine, &mut lister, &job, &placement, &local_dir, &tx).await;
             let _ = tx
                 .send(Event::Ended {
@@ -2269,7 +2311,7 @@ impl<F: BackendFactory> Supervisor<F> {
         let deadline = Instant::now() + Duration::from_secs(10);
         while (!self.running.is_empty() || self.extracting.is_some()) && Instant::now() < deadline {
             match tokio::time::timeout_at(deadline, self.events_rx.recv()).await {
-                Ok(Some(Event::Started { name, stop })) => {
+                Ok(Some(Event::Started { name, stop, .. })) => {
                     stop.stop();
                     if let Some(r) = self.running.get_mut(&name) {
                         r.stop = Some(stop);
@@ -2374,6 +2416,7 @@ async fn download<E: Engine, L: RemoteLister>(
         .send(Event::Started {
             name: job.name.clone(),
             stop: stop.clone(),
+            temp_file: job.use_temp_file,
         })
         .await;
     let ended = t.wait().await;
