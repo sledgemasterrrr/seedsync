@@ -142,16 +142,20 @@ early, delete the local copy and download it again.
 
 **On Unraid:**
 
-1. On the **Docker** tab, press **Check for Updates**, then **apply update**
-   next to SeedSync-Revamped.
-2. Click the container's icon and open **Logs**. Look for the box with this
+1. On the **Docker** tab, click the container's icon and choose **Stop**.
+   Copy its config folder (`/mnt/user/appdata/seedsync-revamped` unless you
+   changed it) to a safe place. It holds your seedbox password, so keep the
+   copy private.
+2. Press **Check for Updates**, then **apply update** next to
+   SeedSync-Revamped. Start the container if it isn't running.
+3. Click the container's icon and open **Logs**. Look for the box with this
    line and copy the password at its end:
 
    ```
    SeedSync web UI password (made up on first start): ...
    ```
 
-3. Open the web UI, log in with it, and pick your own password under
+4. Open the web UI, log in with it, and pick your own password under
    **Settings, Login**.
 
 The password is printed only once, and Unraid drops a container's old log
@@ -173,8 +177,28 @@ Press **Add**, then **Apply**. SeedSync uses this password on every start,
 and doesn't make one up. With a shorter one it stops with an error in its
 log.
 
-**With Docker or the package,** read the password from the log or set
+**With Docker or the package,** stop SeedSync and copy its config folder
+first too. Then read the password from the log or set
 `SEEDSYNC_WEB_PASSWORD` as described under [Logging in](#logging-in).
+
+### Going back to 1.0.0
+
+1.0.0 starts on the config folder 1.1.0 used and keeps the settings, saved
+server key, queue and download history. If it ever doesn't, stop it and put
+back the copy you made before updating.
+
+1. Let half-done downloads finish first.
+2. Stop the container and use the image tag `1.0.0`. On Unraid: **Edit**, set
+   **Repository** to `ghcr.io/sledgemasterrrr/seedsync-revamped:1.0.0`, then
+   **Apply**.
+
+Keep in mind that 1.0.0:
+
+- has no login, so anyone on your network can open the web page;
+- has the old download bugs, so a download that is stopped can end up with
+  gaps and still say Downloaded;
+- replaces different files that are already there when it extracts, whatever
+  **Replace existing files when extracting** was set to.
 
 ## Moving over from SeedSync 0.8.6
 

@@ -16,6 +16,10 @@ Everyone on 1.0.0 should update.
 - **Let running downloads finish first.** 1.0.0 could leave gaps in a
   download that was stopped in its first 10 seconds, and 1.1.0
   can't see those gaps.
+- **Then stop SeedSync and copy its config folder,** so you can always go
+  back. "Going back to 1.0.0" in
+  [docs/install.md](https://github.com/sledgemasterrrr/seedsync/blob/master/docs/install.md#going-back-to-100)
+  says how.
 - **Files 1.0.0 already damaged are not repaired.** If a file or folder was
   downloaded with lftp and was stopped early (a restart, a pause, a crash),
   or was resumed after you set its connections to 1, delete the local copy
