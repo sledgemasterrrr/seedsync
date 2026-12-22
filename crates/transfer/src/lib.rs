@@ -10,6 +10,7 @@
 pub mod engine;
 pub mod error;
 pub mod lftp;
+pub mod partial;
 pub mod progress;
 pub mod sftp;
 
