@@ -379,6 +379,8 @@ impl Extractor {
         let ok = status.success()
             || (!is_tar && (status.code() == Some(1) || only_skipped_links(&stderr_text)));
         if ok {
+            remove_link_placeholders(staging, &stderr_text)
+                .map_err(|e| classify_io(&name, staging, &e))?;
             let said = tidy(&stderr_text);
             if !stderr_text.trim().is_empty() {
                 tracing::warn!(archive = %name, %said, "the extractor left something out");
@@ -479,6 +481,37 @@ fn only_skipped_links(stderr: &str) -> bool {
         .peekable();
     lines.peek().is_some()
         && lines.all(|l| l.starts_with("ERROR: Dangerous ") && l.contains(" was ignored : "))
+}
+
+/// Newer versions of 7-Zip (26.00 does, 23.01 doesn't) leave an empty file
+/// where they skipped a link. It isn't in the archive, so it goes.
+fn remove_link_placeholders(staging: &Path, stderr: &str) -> std::io::Result<()> {
+    for line in stderr.lines() {
+        // "ERROR: Dangerous link path was ignored : <link> : <target>"
+        let Some((_, rest)) = line
+            .trim()
+            .strip_prefix("ERROR: Dangerous ")
+            .and_then(|l| l.split_once(" was ignored : "))
+        else {
+            continue;
+        };
+        // Either name can hold " : " itself, so try each place to split.
+        for (end, _) in rest.match_indices(" : ") {
+            let link = Path::new(&rest[..end]);
+            if !link
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                continue;
+            }
+            let path = staging.join(link);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                std::fs::remove_file(&path)?;
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn refuse_case_clash(name: &str, members: &[Member]) -> Result<(), ExtractError> {

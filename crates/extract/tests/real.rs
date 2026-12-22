@@ -731,6 +731,7 @@ async fn links_that_lead_outside_are_left_out() {
     std::fs::write(src.join("lib/real.so.1"), b"library").unwrap();
     symlink("real.so.1", src.join("lib/real.so")).unwrap();
     symlink("../secret", src.join("relative")).unwrap();
+    symlink("../../secret", src.join("lib/nested : one")).unwrap();
     symlink("/etc/hostname", src.join("absolute")).unwrap();
     let all = ["absolute", "lib", "relative"];
     let with = |first: &[&'static str]| [first, &all].concat();
@@ -748,6 +749,13 @@ async fn links_that_lead_outside_are_left_out() {
             .await
             .unwrap_or_else(|err| panic!("{name}: {err}"));
         assert_eq!(links(&out), ["lib/real.so"], "{name}");
+        // Nor an empty file in a link's place.
+        assert_eq!(entries(&out), ["lib"], "{name}");
+        assert_eq!(
+            entries(&out.join("lib")),
+            ["real.so", "real.so.1"],
+            "{name}"
+        );
         assert_eq!(
             std::fs::read(out.join("lib/real.so")).unwrap(),
             b"library",
