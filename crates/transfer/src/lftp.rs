@@ -130,7 +130,7 @@ pub struct TransferJob {
     pub connections_per_file: u32,
     /// Files at the same time inside a folder.
     pub parallel_files: u32,
-    /// Cap on connections for this process. 0 means no cap.
+    /// Cap on this download's connections. 0 means no cap.
     pub connection_limit: u32,
     /// Download to `name.lftp` and rename when done.
     pub use_temp_file: bool,
@@ -168,6 +168,33 @@ impl TransferJob {
                 _ => Vec::new(),
             },
         }
+    }
+
+    /// Files at the same time and connections per file that fit under
+    /// [`TransferJob::connection_limit`], for engines that open
+    /// files x connections with no cap of their own.
+    ///
+    /// Picks the split that uses the most of the limit. Between equal ones
+    /// it keeps more connections per file, so a folder holding one big file
+    /// stays fast.
+    pub fn connection_split(&self) -> (u32, u32) {
+        let files = if self.is_dir {
+            self.parallel_files.max(1)
+        } else {
+            1
+        };
+        let per_file = self.connections_per_file.max(1);
+        let limit = self.connection_limit;
+        if limit == 0 || files.saturating_mul(per_file) <= limit {
+            return (files, per_file);
+        }
+        (1..=files.min(limit))
+            .map(|f| (f, per_file.min(limit / f)))
+            // On a tie max_by_key keeps the last one; reversed, that is the
+            // one with the fewest files.
+            .rev()
+            .max_by_key(|(f, n)| f * n)
+            .unwrap_or((1, 1))
     }
 
     fn remote_path(&self) -> String {
@@ -373,6 +400,7 @@ impl RunningTransfer {
                     }
                 },
                 _ = space.tick() => {
+                    partial::name_if_unnamed(&self.local_dir, &self.name);
                     match progress::free_bytes(&self.local_dir) {
                         Ok(free) if free < DISK_FULL_BELOW => {
                             full_checks += 1;
@@ -428,6 +456,7 @@ impl RunningTransfer {
             Ok(()) => info!(name = %self.name, "transfer finished"),
             Err(e) => info!(name = %self.name, kind = ?e.kind, error = %e, "transfer ended"),
         }
+        partial::stamp_after(&self.local_dir, &self.name).await;
         result
     }
 
@@ -618,27 +647,26 @@ fn has_line_break(s: &str) -> bool {
 
 /// Makes partial files safe for lftp to resume (see [`partial`]).
 async fn prepare_resume(job: &TransferJob) -> Result<partial::Start, TransferError> {
-    let (target, is_dir) = (job.local_path(), job.is_dir);
-    let files = if is_dir || !job.files.is_empty() {
-        job.files.clone()
-    } else {
-        vec![(PathBuf::new(), u64::MAX)]
-    };
+    let (target, is_dir, temp) = (job.local_path(), job.is_dir, job.use_temp_file);
+    let (files, connections) = (job.files.clone(), job.connection_split().1);
     let shown = target.display().to_string();
-    match tokio::task::spawn_blocking(move || partial::prepare(&target, is_dir, &files)).await {
+    let failed = |kind, e: String| {
+        TransferError::new(
+            kind,
+            format!("could not check the partial download {shown}: {e}"),
+        )
+    };
+    match tokio::task::spawn_blocking(move || {
+        partial::prepare(&target, is_dir, &files, temp, connections)
+    })
+    .await
+    {
         Ok(Ok(start)) => Ok(start),
-        Ok(Err(e)) => Err(TransferError::new(
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                TransferErrorKind::LocalPermission
-            } else {
-                TransferErrorKind::Temporary
-            },
-            format!("could not check the partial download {shown}: {e}"),
-        )),
-        Err(e) => Err(TransferError::new(
-            TransferErrorKind::Temporary,
-            format!("could not check the partial download {shown}: {e}"),
-        )),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(failed(TransferErrorKind::LocalPermission, e.to_string()))
+        }
+        Ok(Err(e)) => Err(failed(TransferErrorKind::Temporary, e.to_string())),
+        Err(e) => Err(failed(TransferErrorKind::Temporary, e.to_string())),
     }
 }
 
@@ -744,7 +772,14 @@ fn connect_program(config: &LftpConfig) -> String {
 
 /// The whole lftp script for one job.
 fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -> String {
-    let n = job.connections_per_file.max(1);
+    // lftp 4.9's own net:connection-limit does nothing: the counter it checks
+    // (NetAccess::SiteData::current_connection_limit) starts at 0, which it
+    // reads as "no limit", and setting a limit never raises it. So the limit
+    // is kept by asking for no more connections than it allows.
+    let (mut files, mut n) = job.connection_split();
+    if start == partial::Start::ContinueParts {
+        (files, n) = at_least_two_connections(files, n, job.connection_limit);
+    }
     let mut s: Vec<String> = vec![
         // Stop at the first failing command and exit non-zero.
         "set cmd:fail-exit yes".into(),
@@ -761,9 +796,6 @@ fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -
         format!("set net:connection-limit {}", job.connection_limit),
         "set net:limit-rate 0".into(),
         "set pget:min-chunk-size 1M".into(),
-        // Progress is read from the status file, and a fresher one means
-        // less to fetch again after a stop (lftp's default is 10 s).
-        "set pget:save-status 1s".into(),
         format!(
             "set xfer:use-temp-file {}",
             if job.use_temp_file { "yes" } else { "no" }
@@ -795,21 +827,49 @@ fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -
     ));
     let remote = lftp_quote(&job.remote_path());
     let local = lftp_quote(&job.local_path().to_string_lossy());
+    // A new file's status is saved every second: progress is read from it,
+    // and less is fetched again after a stop. Not on a resume: lftp 4.9
+    // saves while still connecting, before it has read the old status, and
+    // would forget the parts already done (lftp's default is 10 s).
+    if !job.is_dir && start == partial::Start::Fresh {
+        s.push("set pget:save-status 1s".into());
+    }
     if job.is_dir {
         s.push(format!(
-            "mirror -c --no-perms --no-symlinks --parallel={} --use-pget-n={n} {remote} {local}",
-            job.parallel_files.max(1)
+            "mirror -c --no-perms --no-symlinks --parallel={files} --use-pget-n={n} {remote} {local}"
         ));
     } else {
-        // Fresh: lftp writes its status file before any connection writes.
-        // `-c` would delay it by pget:save-status (see `partial`).
-        let c = match start {
-            partial::Start::Fresh => "",
-            partial::Start::Continue => "-c ",
-        };
-        s.push(format!("pget {c}-n {n} {remote} -o {local}"));
+        match start {
+            // lftp writes its status file before any connection writes, and
+            // `-c` would delay that (see `partial`). Progress is read from
+            // that file, so it is refreshed every second. Not when resuming:
+            // lftp also saves while it is still connecting, before it has
+            // read the old status, and then forgets the finished parts.
+            partial::Start::Fresh => {
+                s.push("set pget:save-status 1s".into());
+                s.push(format!("pget -n {n} {remote} -o {local}"));
+            }
+            partial::Start::Continue | partial::Start::ContinueParts => {
+                s.push(format!("pget -c -n {n} {remote} -o {local}"));
+            }
+        }
     }
     s.join("; ")
+}
+
+/// Files at the same time and connections per file for a download with files
+/// fetched in parts: never one connection per file, whatever chose it,
+/// because lftp then leaves gaps (see [`partial`]). Fewer files at once
+/// make room for it under `limit` (0: none). Under a limit of 1 there is no
+/// room to make, and whole files matter more than the limit.
+fn at_least_two_connections(files: u32, per_file: u32, limit: u32) -> (u32, u32) {
+    if per_file >= 2 {
+        return (files, per_file);
+    }
+    match limit {
+        0 => (files, 2),
+        _ => (files.min((limit / 2).max(1)), 2),
+    }
 }
 
 /// IPv6 literals need brackets in a URL.
@@ -912,6 +972,39 @@ mod tests {
     }
 
     #[test]
+    fn a_download_begun_in_parts_never_gets_one_connection() {
+        let script = |files, per_file, limit, start| {
+            let mut j = job("Show S01", true);
+            j.parallel_files = files;
+            j.connections_per_file = per_file;
+            j.connection_limit = limit;
+            build_script(&config(LftpAuth::Key(Vec::new())), &j, start)
+        };
+        for (files, per_file, limit, want) in [
+            (4, 1, 0, "--parallel=4 --use-pget-n=2 "),
+            (4, 1, 8, "--parallel=4 --use-pget-n=2 "),
+            (4, 1, 5, "--parallel=2 --use-pget-n=2 "),
+            (4, 1, 2, "--parallel=1 --use-pget-n=2 "),
+            (4, 1, 1, "--parallel=1 --use-pget-n=2 "),
+            (3, 4, 0, "--parallel=3 --use-pget-n=4 "),
+        ] {
+            let s = script(files, per_file, limit, partial::Start::ContinueParts);
+            assert!(s.contains(want), "{want}: {s}");
+        }
+        let mut j = job("a.mkv", false);
+        j.connections_per_file = 1;
+        let s = build_script(
+            &config(LftpAuth::Key(Vec::new())),
+            &j,
+            partial::Start::ContinueParts,
+        );
+        assert!(s.contains("; pget -c -n 2 "), "{s}");
+        // Nothing begun in parts: one connection stays one.
+        let s = script(4, 1, 0, partial::Start::Continue);
+        assert!(s.contains("--parallel=4 --use-pget-n=1 "), "{s}");
+    }
+
+    #[test]
     fn dir_script() {
         let s = build_script(
             &config(LftpAuth::Key(Vec::new())),
@@ -920,6 +1013,50 @@ mod tests {
         );
         assert!(s.contains(r#"open -u "seed," -p 2222"#));
         assert!(s.ends_with(r#"mirror -c --no-perms --no-symlinks --parallel=3 --use-pget-n=4 "/home/seed/done/Show S01" "/downloads/Show S01""#));
+    }
+
+    #[test]
+    fn connections_fit_the_limit() {
+        let split = |files, per_file, limit, is_dir| {
+            let mut j = job("x", is_dir);
+            j.parallel_files = files;
+            j.connections_per_file = per_file;
+            j.connection_limit = limit;
+            j.connection_split()
+        };
+        // No limit, or enough room: as asked.
+        assert_eq!(split(4, 4, 0, true), (4, 4));
+        assert_eq!(split(4, 4, 16, true), (4, 4));
+        assert_eq!(split(4, 8, 0, false), (1, 8));
+        // Single files are capped too.
+        assert_eq!(split(4, 8, 3, false), (1, 3));
+        // The defaults: 16 in all, shared by 2 downloads.
+        assert_eq!(split(4, 4, 8, true), (2, 4));
+        assert_eq!(split(4, 4, 6, true), (2, 3));
+        assert_eq!(split(4, 16, 32, true), (2, 16));
+        assert_eq!(split(4, 4, 1, true), (1, 1));
+        for files in 1..=8 {
+            for per_file in 1..=16 {
+                for limit in 1..=40 {
+                    let (f, n) = split(files, per_file, limit, true);
+                    assert!(f >= 1 && n >= 1 && f <= files && n <= per_file);
+                    assert!(f * n <= limit, "{files}x{per_file} under {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dir_script_keeps_the_limit() {
+        let mut j = job("Show S01", true);
+        j.parallel_files = 4;
+        j.connection_limit = 8;
+        let s = build_script(
+            &config(LftpAuth::Key(Vec::new())),
+            &j,
+            partial::Start::Continue,
+        );
+        assert!(s.contains("--parallel=2 --use-pget-n=4 "), "{s}");
     }
 
     #[test]

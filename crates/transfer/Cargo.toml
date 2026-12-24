@@ -14,6 +14,7 @@ russh-sftp = { version = "4.0.0", features = ["raw-string"] }
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 seedsync-core.workspace = true
 seedsync-remote.workspace = true
+sha2 = "0.11.3"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.45"

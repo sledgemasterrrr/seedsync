@@ -56,6 +56,14 @@ pub enum StoreError {
          or FAT/exFAT drive), or log in with an SSH key instead of a password"
     )]
     NotPrivate { path: PathBuf, detail: String },
+    /// The database needs upgrading, but a copy of it as it was couldn't
+    /// be saved first, so it was left unchanged.
+    #[error(
+        "the database at {path} must be upgraded for this version, but a copy of it couldn't be saved \
+         first ({detail}), so nothing was changed. Free some space in the config folder or fix its \
+         permissions, then start SeedSync again"
+    )]
+    BackupFailed { path: PathBuf, detail: String },
 }
 
 /// What happened while opening the store.
@@ -93,6 +101,10 @@ pub struct QueueEntry {
     pub is_dir: bool,
     /// Failed attempts so far.
     pub attempts: u32,
+    /// Downloads that didn't match the seedbox, or went out of date while
+    /// they were fetched, so far. Capped, so a copy that never checks out
+    /// isn't downloaded over and over, also across restarts.
+    pub mismatches: u32,
 }
 
 /// The SeedSync database.
@@ -136,6 +148,20 @@ impl Store {
         let mut conn = Connection::open_in_memory()?;
         schema::migrate(&mut conn, Path::new(":memory:"))?;
         Ok(Self::with(conn, None))
+    }
+
+    /// Opens an existing `seedsync.db` to read from it next to a running
+    /// SeedSync. Nothing in it can be changed through this store: no
+    /// migration, no repair, no new file if it is missing.
+    pub fn open_read_only(config_dir: &Path) -> Result<Self, StoreError> {
+        let path = config_dir.join(DB_FILE_NAME);
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        schema::check_version(&conn, &path)?;
+        Ok(Self::with(conn, Some(path)))
     }
 
     fn open_file(path: &Path) -> Result<Self, StoreError> {
@@ -319,12 +345,23 @@ impl Store {
     pub fn record_checked(&self, name: &str, copy: CheckedCopy) -> Result<(), StoreError> {
         let size = i64::try_from(copy.size).unwrap_or(i64::MAX);
         self.conn.execute(
-            "INSERT INTO checked_files (name, remote_size, remote_modified, recorded_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO checked_files
+                 (name, remote_size, remote_modified, remote_tree, local_tree, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(name) DO UPDATE SET remote_size = excluded.remote_size,
                                              remote_modified = excluded.remote_modified,
+                                             remote_tree = excluded.remote_tree,
+                                             local_tree = excluded.local_tree,
                                              recorded_at = excluded.recorded_at",
-            params![name, size, copy.modified, now()],
+            params![
+                name,
+                size,
+                copy.modified,
+                // Stored bit for bit: SQLite integers are signed.
+                copy.remote_tree.cast_signed(),
+                copy.local_tree.cast_signed(),
+                now()
+            ],
         )?;
         Ok(())
     }
@@ -338,9 +375,9 @@ impl Store {
 
     /// Every checked name with what the seedbox's copy was then.
     pub fn checked(&self) -> Result<BTreeMap<String, CheckedCopy>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name, remote_size, remote_modified FROM checked_files")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT name, remote_size, remote_modified, remote_tree, local_tree FROM checked_files",
+        )?;
         let rows = stmt.query_map([], |r| {
             let size: i64 = r.get(1)?;
             Ok((
@@ -348,6 +385,8 @@ impl Store {
                 CheckedCopy {
                     size: u64::try_from(size).unwrap_or(0),
                     modified: r.get(2)?,
+                    remote_tree: r.get::<_, i64>(3)?.cast_unsigned(),
+                    local_tree: r.get::<_, i64>(4)?.cast_unsigned(),
                 },
             ))
         })?;
@@ -388,14 +427,16 @@ impl Store {
         tx.execute("DELETE FROM queue", [])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO queue (name, is_dir, position, attempts) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO queue (name, is_dir, position, attempts, mismatches)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for (pos, item) in items.iter().enumerate() {
                 stmt.execute(params![
                     item.name,
                     item.is_dir,
                     i64::try_from(pos).unwrap_or(i64::MAX),
-                    i64::from(item.attempts)
+                    i64::from(item.attempts),
+                    i64::from(item.mismatches)
                 ])?;
             }
         }
@@ -407,13 +448,15 @@ impl Store {
     pub fn queue(&self) -> Result<Vec<QueueEntry>, StoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, is_dir, attempts FROM queue ORDER BY position")?;
+            .prepare("SELECT name, is_dir, attempts, mismatches FROM queue ORDER BY position")?;
         let rows = stmt.query_map([], |r| {
             let attempts: i64 = r.get(2)?;
+            let mismatches: i64 = r.get(3)?;
             Ok(QueueEntry {
                 name: r.get(0)?,
                 is_dir: r.get(1)?,
                 attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+                mismatches: u32::try_from(mismatches).unwrap_or(u32::MAX),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -738,16 +781,22 @@ mod tests {
         let a = CheckedCopy {
             size: 10,
             modified: Some(5),
+            remote_tree: 1,
+            local_tree: u64::MAX,
         };
         let b = CheckedCopy {
             size: u64::MAX,
             modified: None,
+            remote_tree: 0,
+            local_tree: 7,
         };
         store.record_checked("a", a).unwrap();
         store.record_checked("b", b).unwrap();
         let newer = CheckedCopy {
             size: 11,
             modified: Some(6),
+            remote_tree: u64::MAX - 1,
+            local_tree: 3,
         };
         store.record_checked("a", newer).unwrap();
         let all = store.checked().unwrap();
@@ -785,11 +834,13 @@ mod tests {
                 name: "b".into(),
                 is_dir: true,
                 attempts: 2,
+                mismatches: 1,
             },
             QueueEntry {
                 name: "a".into(),
                 is_dir: false,
                 attempts: 0,
+                mismatches: 0,
             },
         ];
         {
@@ -826,6 +877,104 @@ mod tests {
         let (store, _) = Store::open(dir.path()).unwrap();
         assert_eq!(store.download_history().unwrap().get("kept"), Some(&None));
         assert!(store.queue().unwrap().is_empty());
+    }
+
+    /// The coordinator's ask: 1.0.0 refuses a newer database, so the one
+    /// before an upgrade is saved beside it, private, and going back to it
+    /// works. If it can't be saved, nothing is upgraded.
+    #[test]
+    fn an_upgrade_saves_the_old_database_first() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        let make_v2 = || {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            for sql in &schema::MIGRATIONS[..2] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute(
+                "INSERT INTO downloaded_files (name, recorded_at) VALUES ('kept', 1)",
+                [],
+            )
+            .unwrap();
+            // Left open: the row is still only in the WAL when the copy
+            // is made.
+            conn
+        };
+        let open_v2 = make_v2();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        schema::FAIL_BACKUP.with(|f| f.set(true));
+        let err = Store::open(dir.path()).unwrap_err();
+        schema::FAIL_BACKUP.with(|f| f.set(false));
+        assert!(matches!(err, StoreError::BackupFailed { .. }), "{err}");
+        assert!(err.to_string().contains("nothing was changed"), "{err}");
+        {
+            let c = Connection::open(&path).unwrap();
+            let v: i64 = c
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 2, "not upgraded without a copy");
+        }
+
+        let (store, _) = Store::open(dir.path()).unwrap();
+        drop(open_v2);
+        let copy = dir.path().join("seedsync.db.v2-backup");
+        let m = std::fs::metadata(&copy).unwrap();
+        let db = std::fs::metadata(&path).unwrap();
+        assert_eq!(m.mode() & 0o777, 0o600);
+        assert_eq!((m.uid(), m.gid()), (db.uid(), db.gid()));
+        assert_eq!(store.download_history().unwrap().get("kept"), Some(&None));
+        drop(store);
+
+        // Going back: the copy is a whole version 2 database with the row
+        // that was only in the WAL.
+        for side in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{side}", path.display()));
+        }
+        std::fs::copy(&copy, &path).unwrap();
+        let c = Connection::open(&path).unwrap();
+        let v: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 2);
+        let n: i64 = c
+            .query_row(
+                "SELECT count(*) FROM downloaded_files WHERE name = 'kept'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(c);
+        // A second upgrade never overwrites the first copy.
+        drop(Store::open(dir.path()).unwrap());
+        assert!(dir.path().join("seedsync.db.v2-backup.2").exists());
+        assert_eq!(std::fs::read(&copy).unwrap().len() as u64, m.len());
+    }
+
+    #[test]
+    fn read_only_reads_beside_a_running_store_and_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Store::open_read_only(dir.path()).is_err());
+        assert!(
+            !dir.path().join(DB_FILE_NAME).exists(),
+            "must not create one"
+        );
+        let (mut running, _) = Store::open(dir.path()).unwrap();
+        let mut settings = Settings::default();
+        settings.lftp.remote_address = "box.example".into();
+        running.save_settings(&settings).unwrap();
+        let store = Store::open_read_only(dir.path()).unwrap();
+        assert_eq!(
+            store.load_settings().unwrap().0.lftp.remote_address,
+            "box.example"
+        );
+        assert!(store.set_value("k", "v").is_err());
+        assert_eq!(running.value("k").unwrap(), None);
+        running.set_value("k", "v").unwrap();
     }
 
     #[test]

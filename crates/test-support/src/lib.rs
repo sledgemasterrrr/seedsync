@@ -162,21 +162,21 @@ pub struct FaultProxy {
     accept: JoinHandle<()>,
 }
 
-/// How many proxied connections are open, and the most there ever were.
+/// Connections open now, and the most there have been at once.
 #[derive(Debug, Default)]
 struct OpenCount {
     now: AtomicUsize,
     peak: AtomicUsize,
 }
 
-/// One open connection; counted until dropped.
+/// Counts one connection until dropped, also when its task is aborted.
 struct Counted(Arc<OpenCount>);
 
 impl Counted {
-    fn new(count: Arc<OpenCount>) -> Self {
+    fn new(count: &Arc<OpenCount>) -> Self {
         let now = count.now.fetch_add(1, Ordering::SeqCst) + 1;
         count.peak.fetch_max(now, Ordering::SeqCst);
-        Self(count)
+        Self(count.clone())
     }
 }
 
@@ -216,7 +216,7 @@ impl FaultProxy {
                     let up = upstream.clone();
                     let lat = latency_ms.clone();
                     let delay = delay_ms.load(Ordering::SeqCst);
-                    let counted = Counted::new(open.clone());
+                    let counted = Counted::new(&open);
                     let task = tokio::spawn(async move {
                         let _counted = counted;
                         let Ok(outbound) = TcpStream::connect(up).await else {

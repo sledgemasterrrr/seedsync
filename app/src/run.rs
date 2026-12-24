@@ -2,7 +2,7 @@
 
 use seedsync_store::Store;
 use seedsync_supervisor::{LftpBackend, SupervisorConfig};
-use seedsync_web::{AppState, LogBuffer};
+use seedsync_web::{AppState, DebugSwitch, LogBuffer};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,17 +42,18 @@ pub fn main(args: &[String]) -> Result<(), String> {
         .with(tracing_subscriber::fmt::layer().with_target(false))
         .with(logs.layer())
         .init();
-    let set_debug = move |on: bool| {
-        if from_env.is_none() && on {
-            let _ = filter_handle.reload(EnvFilter::new(DEBUG_FILTER));
+    let debug_logs = DebugSwitch::new(move |on| {
+        if from_env.is_none() {
+            let filter = if on { DEBUG_FILTER } else { "info" };
+            let _ = filter_handle.reload(EnvFilter::new(filter));
         }
-    };
+    });
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("could not start: {e}"))?;
-    runtime.block_on(serve(config_dir, logs, set_debug))
+    runtime.block_on(serve(config_dir, logs, debug_logs))
 }
 
 /// Debug output for SeedSync itself; libraries stay at info so the log
@@ -62,7 +63,7 @@ const DEBUG_FILTER: &str = "info,seedsync=debug,seedsync_core=debug,seedsync_sto
 async fn serve(
     config_dir: PathBuf,
     logs: LogBuffer,
-    set_debug: impl FnOnce(bool),
+    debug_logs: DebugSwitch,
 ) -> Result<(), String> {
     info!(version = seedsync_core::VERSION, config = %config_dir.display(), "starting SeedSync");
     let (mut store, report) = Store::open(&config_dir).map_err(|e| e.to_string())?;
@@ -92,7 +93,7 @@ async fn serve(
             warn!(error = %e, "could not save the default download folder");
         }
     }
-    set_debug(settings.general.debug);
+    debug_logs.set(settings.general.debug);
     let port = settings.web.port.get();
     let bind: IpAddr = match std::env::var("SEEDSYNC_BIND") {
         Ok(v) if !v.is_empty() => v
@@ -118,6 +119,8 @@ async fn serve(
         config_dir: Some(Arc::new(config_dir)),
         hosts: seedsync_web::HostCheck::new(&settings.web.allowed_hosts),
         auth,
+        listen: Some(SocketAddr::new(bind, port)),
+        debug_logs,
     };
 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

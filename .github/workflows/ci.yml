@@ -63,15 +63,27 @@ jobs:
           sudo add-apt-repository -y -n universe
           sudo add-apt-repository -y -n multiverse
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lftp openssh-client 7zip 7zip-rar rar
+          sudo apt-get install -y --no-install-recommends lftp openssh-client 7zip 7zip-rar rar bindfs
           lftp --version | head -n 1
           7z i | sed -n 1p
+      - name: Allow the FUSE share test (an Unraid user share is FUSE)
+        # Its inode and device numbers change with a remount; the test
+        # mounts bindfs with sudo and remounts it.
+        run: |
+          bindfs --version | head -n 1
+          echo "SEEDSYNC_TEST_FUSE=1" >> "$GITHUB_ENV"
       - name: Mount a 10 MB disk for the disk-full test
         run: |
           sudo mkdir -p /mnt/seedsync-small
           sudo mount -t tmpfs -o size=10m tmpfs /mnt/seedsync-small
           sudo chown "$(id -u):$(id -g)" /mnt/seedsync-small
           echo "SEEDSYNC_TEST_SMALL_DISK=/mnt/seedsync-small" >> "$GITHUB_ENV"
+      - name: Mount folders that ignore upper and lower case (an SMB share and NTFS)
+        run: |
+          sudo apt-get install -y --no-install-recommends samba cifs-utils ntfs-3g
+          smb="$(tests/e2e/caseless-disk.sh start smb)"
+          ntfs="$(tests/e2e/caseless-disk.sh start ntfs)"
+          echo "SEEDSYNC_TEST_CASELESS_DIRS=$smb:$ntfs" >> "$GITHUB_ENV"
       - name: Build tests
         run: cargo test --workspace --locked --no-run
       - name: Start SSH test server
@@ -134,6 +146,33 @@ jobs:
           name: ui-dist
           path: ui/dist
           retention-days: 7
+
+  browser:
+    name: Browser tests (real page, server and SSH server)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install lftp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lftp openssh-client
+      - name: Build the web UI and SeedSync
+        run: |
+          (cd ui && npm ci && npm run build && npx playwright install --with-deps chromium)
+          cargo build --locked
+      - name: Start SSH test server
+        run: tests/e2e/ssh-test-server.sh start | sed "s/^export //" >> "$GITHUB_ENV"
+      - name: Run the browser tests
+        env:
+          SEEDSYNC_REQUIRE_SSH_TESTS: "1"
+        run: cd ui && npx playwright test
 
   release:
     name: Release build (with the web UI)

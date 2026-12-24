@@ -13,7 +13,7 @@
 //! still being written) is told apart from a download that went wrong.
 
 use crate::backend::RemoteLister;
-use seedsync_core::CheckedCopy;
+use seedsync_core::{CheckedCopy, ScannedFile};
 use seedsync_remote::{ErrorClass, RemoteError};
 use seedsync_transfer::{TransferError, TransferErrorKind, TransferJob};
 use sha2::{Digest, Sha256};
@@ -26,7 +26,12 @@ use tracing::{info, warn};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Checked {
     /// Every file matches the seedbox; `copy` is what the seedbox had.
-    Same { copy: CheckedCopy, files: usize },
+    Same {
+        copy: CheckedCopy,
+        files: usize,
+        /// Each local file that was compared, with its SHA-256.
+        sums: Vec<(PathBuf, [u8; 32])>,
+    },
     /// The sizes match but the contents could not be compared; the reason
     /// is shown to the user.
     Unchecked(String),
@@ -145,6 +150,7 @@ async fn compare<L: RemoteLister>(
     let mut differs = Vec::new();
     let mut changed: Option<String> = None;
     let mut no_tool = false;
+    let mut sums = Vec::new();
     let mut total = 0u64;
     let mut modified = None;
     for item in &items {
@@ -199,7 +205,9 @@ async fn compare<L: RemoteLister>(
             continue;
         };
         let local = local.map_err(|e| temporary(format!("can't read '{}': {e}", item.remote)))?;
-        if local != remote {
+        if local == remote {
+            sums.push((item.local.clone(), local));
+        } else {
             warn!(file = %item.remote, "finished file differs from the seedbox");
             differs.push(item.local.clone());
         }
@@ -216,11 +224,34 @@ async fn compare<L: RemoteLister>(
         )
     } else {
         Checked::Same {
+            // The caller adds what both copies are (`with_trees`).
             copy: CheckedCopy {
                 size: total,
                 modified,
+                remote_tree: 0,
+                local_tree: 0,
             },
             files: items.len(),
+            sums,
         }
     })
+}
+
+/// `copy` with the fingerprints of the seedbox's copy (`remote`, as the scan
+/// listed it) and the local copy (`local`, scanned after the check), so the
+/// record stops counting once either changes. Without `remote` it never
+/// counts.
+pub(crate) fn with_trees(
+    mut copy: CheckedCopy,
+    remote: Option<&ScannedFile>,
+    local: Option<&ScannedFile>,
+) -> CheckedCopy {
+    if let Some(r) = remote {
+        copy.remote_tree = seedsync_core::model::remote_fingerprint(r);
+        copy.local_tree = seedsync_core::model::local_fingerprint(r, local);
+    } else {
+        copy.remote_tree = 0;
+        copy.local_tree = 0;
+    }
+    copy
 }

@@ -13,8 +13,14 @@
 //! sub-folder under the output folder. Only the first part of a split
 //! archive is opened; 7-Zip reads the other parts from it.
 
+mod links;
+mod marks;
+mod moves;
+mod names;
 mod plan;
 mod run;
+mod staging;
 
 pub use plan::{Job, is_archive_path, plan};
 pub use run::{ExtractError, Extractor};
+pub use staging::{kept_error, kept_files_in};

@@ -47,6 +47,16 @@ sudo apt install 7zip 7zip-rar rar   # rar and 7zip-rar are in multiverse / non-
 SEEDSYNC_REQUIRE_EXTRACT_TESTS=1 cargo test -p seedsync-extract
 ```
 
+The tests for folders that ignore upper and lower case need such a folder.
+`tests/e2e/caseless-disk.sh` makes one, as a local SMB share (`samba`,
+`cifs-utils`) or an NTFS image (`ntfs-3g`); CI runs both:
+
+```sh
+export SEEDSYNC_TEST_CASELESS_DIRS="$(tests/e2e/caseless-disk.sh start smb)"
+cargo test -p seedsync-extract
+tests/e2e/caseless-disk.sh stop
+```
+
 ## Web UI
 
 The UI in `ui/` is Svelte 5 + TypeScript, built with Vite into `ui/dist`,
@@ -65,6 +75,22 @@ and fails on any warning, as CI does.
 Without a built UI the binary still works and shows a page saying how to
 build it.
 
+### Browser tests
+
+`ui/e2e` opens the real page in Chromium against the real binary, each test
+with its own port and config folder. They save and reload every setting and
+try bad values. With the test SSH server running they also check that the
+settings change what is downloaded and how; those need `lftp`.
+
+```sh
+cd ui && npm run build && cargo build && npx playwright install chromium
+eval "$(../tests/e2e/ssh-test-server.sh start)"   # optional
+npm run e2e
+```
+
+A new field on the Settings page has to be added to
+`ui/e2e/settings.spec.ts`; a test there fails until it is.
+
 `cargo run` stores its settings in `~/.config/seedsync` (or `/config` in
 Docker). Use `--config-dir` or `SEEDSYNC_CONFIG_DIR` for another folder.
 
@@ -76,12 +102,13 @@ Docker). Use `--config-dir` or `SEEDSYNC_CONFIG_DIR` for another folder.
 | Lint | Clippy warnings, `unwrap`/`expect` outside tests |
 | Unit tests on x86_64 and arm64 | Logic errors on both CPU types |
 | Integration tests | Real SSH logins, scans and downloads with both engines (lftp and native SFTP) checked by SHA-256; stop and resume, cut links, outages, slow links, wrong password, changed host key, full disk; the whole backend restarted mid-download and resuming; real archive extraction (zip, 7z, RAR, tar) and delete on both sides; run three times |
+| Browser tests | The real page against the real server: every setting saves, survives a restart and takes effect; login, logs, auto-queue |
 | Dependency audit | Known vulnerabilities, unmaintained crates, license problems, unknown sources |
 | Docs | Broken doc links |
 | Web UI | TypeScript and Svelte errors or warnings, UI build |
 | Release build | Optimised build with the UI embedded; starts and serves it |
 | Minimum Rust version | Builds on Rust 1.89 |
-| Docker image (amd64, arm64) | Builds natively on each CPU type and runs `packaging/docker/test-image.sh`: v0.8.6 import, PUID/PGID, `--user`, key login, web UI login (printed password and `SEEDSYNC_WEB_PASSWORD`), benchmark, health check, lftp and 7-Zip versions |
+| Docker image (amd64, arm64) | Builds natively on each CPU type and runs `packaging/docker/test-image.sh`: v0.8.6 import, PUID/PGID, `--user`, key login, web UI login (printed password and `SEEDSYNC_WEB_PASSWORD`), benchmark, health check, lftp and 7-Zip versions. Then `packaging/docker/test-upgrade.py`: the published 1.0.0 image is upgraded halfway through a 200 MB download (settings, server key, queue and history are kept, the download carries on and matches), and the new version is killed outright during another one |
 | Debian package (amd64, arm64) | Builds the `.deb` and runs `packaging/debian/test-deb.sh` on Ubuntu 26.04 and Debian testing |
 | Version | `Cargo.toml` version has a CHANGELOG section and matches the tag on a release |
 | Fuzz | Each fuzz target for a minute (15 minutes each, nightly, with the corpus kept) |
@@ -142,7 +169,14 @@ docker exec -u seedsync seedsync seedsync benchmark "Some.Big.File.mkv" --runs 3
 ```
 
 Always benchmark a release build; a debug build is limited by encryption
-speed. `--dir` needs room for two copies.
+speed. `--dir` needs room for one copy of everything named. Several names with
+`--parallel` and `--connections` lists time every combination; see
+`seedsync benchmark --help` and [install.md](install.md).
+
+lftp 4.9 never applies its own `net:connection-limit`: the counter it checks
+starts at 0, meaning no limit, and setting the option doesn't raise it. The
+lftp engine therefore asks for no more files and connections than the limit
+allows (`TransferJob::connection_split`).
 
 ## Layout
 

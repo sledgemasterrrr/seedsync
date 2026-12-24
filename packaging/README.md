@@ -22,8 +22,8 @@ packaging/docker/test-image.sh seedsync:test
 
 # Debian package
 cargo build --release --bin seedsync
-packaging/debian/build-deb.sh target/release/seedsync 1.0.0 amd64 dist
-packaging/debian/test-deb.sh dist/seedsync_1.0.0_amd64.deb ubuntu:26.04
+packaging/debian/build-deb.sh target/release/seedsync 1.1.0 amd64 dist
+packaging/debian/test-deb.sh dist/seedsync_1.1.0_amd64.deb ubuntu:26.04
 ```
 
 `test-image.sh` checks, against the SSH test server: an old v0.8.6

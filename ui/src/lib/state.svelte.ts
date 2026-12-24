@@ -2,7 +2,7 @@
 // health check every 10 s notices when SeedSync itself stops answering, so
 // the page never sits there looking fine while nothing works.
 
-import { api, onLoginNeeded } from "./api";
+import { api, onLoginNeeded, type Session } from "./api";
 import type { LogLine, Snapshot } from "./types";
 
 export type Link = "connecting" | "live" | "lost" | "worker-stopped";
@@ -20,7 +20,12 @@ export const live = $state({
 });
 
 /** Login state. `checked` turns true once the server has answered. */
-export const auth = $state({ checked: false, loggedIn: false, temporary: false });
+export const auth = $state({ checked: false, loggedIn: false, temporary: false, passwordFromEnv: false });
+
+/** Settings typed but not saved yet, by "Section.key". Kept here so looking
+ *  at another page doesn't throw them away. `showLogin` asks the Settings
+ *  page to scroll to its Login part. */
+export const settingsDraft = $state({ values: {} as Record<string, string>, showLogin: false });
 
 let source: EventSource | null = null;
 let lastLogId = 0;
@@ -85,14 +90,16 @@ function loggedOut() {
   source = null;
   auth.loggedIn = false;
   auth.temporary = false;
+  settingsDraft.values = {};
   live.snapshot = null;
   live.link = "connecting";
 }
 
 /** After a successful login. */
-export function loggedIn(temporary: boolean) {
+export function loggedIn(s: Omit<Session, "logged_in">) {
   auth.loggedIn = true;
-  auth.temporary = temporary;
+  auth.temporary = s.temporary;
+  auth.passwordFromEnv = s.password_from_env;
   connect();
 }
 
@@ -129,6 +136,7 @@ export async function start() {
       const s = await api.session();
       auth.loggedIn = s.logged_in;
       auth.temporary = s.temporary;
+      auth.passwordFromEnv = s.password_from_env;
       break;
     } catch {
       // SeedSync not answering yet; try again shortly.

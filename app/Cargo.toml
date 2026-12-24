@@ -9,18 +9,18 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
 seedsync-core.workspace = true
+seedsync-remote.workspace = true
 seedsync-store.workspace = true
 seedsync-supervisor.workspace = true
 seedsync-transfer.workspace = true
 sha2 = "0.11.3"
 seedsync-web.workspace = true
+tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
-
-[dev-dependencies]
-tempfile = "3.27.0"
 
 [lints]
 workspace = true

@@ -37,6 +37,10 @@ pub enum TransferErrorKind {
     /// The finished download doesn't match the seedbox's file. Fetched
     /// again a few times, then reported.
     Mismatch,
+    /// The seedbox's copy changed while it was downloaded or checked, so
+    /// what came down is out of date. Fetched again a few times, then
+    /// reported.
+    RemoteChanged,
 }
 
 impl TransferErrorKind {
@@ -51,6 +55,7 @@ impl TransferErrorKind {
                 | TransferErrorKind::RemotePermission
                 | TransferErrorKind::LocalExists
                 | TransferErrorKind::Mismatch
+                | TransferErrorKind::RemoteChanged
         )
     }
 }

@@ -74,7 +74,7 @@ async fn fixture(s: &Server) -> Fixture {
     sums.sort();
     c.close().await;
     let local = tempfile::tempdir().unwrap();
-    std::fs::create_dir(local.path().join("downloads")).unwrap();
+    std::fs::create_dir(local.path().join(seedsync_core::FETCH_DIR)).unwrap();
     Fixture {
         remote_root: remote.path.clone(),
         _remote: remote,
@@ -85,8 +85,15 @@ async fn fixture(s: &Server) -> Fixture {
 }
 
 impl Fixture {
+    /// Where the tests download: a folder named like SeedSync's fetch
+    /// folder. Since dot's fifth review, leftovers that are only probably
+    /// SeedSync's (a hard kill before the engine named its file, lftp's
+    /// records from before claims) are continued only there: the
+    /// supervisor copies them in first (`fetch::seed`). In any other
+    /// folder the engines leave them alone; see
+    /// `a_probably_own_file_elsewhere_is_never_written_to`.
     fn downloads(&self) -> PathBuf {
-        self.local.path().join("downloads")
+        self.local.path().join(seedsync_core::FETCH_DIR)
     }
 
     fn config(&self, s: &Server) -> SftpConfig {
@@ -349,6 +356,9 @@ async fn resume_never_mixes_two_different_files() {
         f.assert_matches("odd.bin");
         assert!(!status.exists() && !record.exists(), "{case}");
         assert_eq!(mtime(&local), remote_t, "{case}");
+        // Finished: SeedSync ends its claim, then the next case starts
+        // from a new half file.
+        seedsync_transfer::partial::release(&f.downloads(), "odd.bin").unwrap();
         std::fs::remove_file(&local).unwrap();
     }
 }
@@ -1176,4 +1186,215 @@ async fn something_already_here_is_never_touched_by_either_engine() {
     }
     f.clear("big.bin");
     f.clear("Show S01");
+}
+
+/// dot's fifth review: in the download folder, a file that is only
+/// probably SeedSync's is never written to by either engine, also when its
+/// bytes don't match the seedbox (the native engine would start it over and
+/// cut it to zero). Three ways to be "probably": lftp's records from before
+/// claims, claimed but never named (a hard kill), and named under other
+/// numbers but with the same content (the Unraid mover). Every byte, the
+/// date and the records stay; the supervisor continues a copy instead.
+#[tokio::test]
+async fn a_probably_own_file_elsewhere_is_never_written_to() {
+    use seedsync_transfer::partial;
+    use std::os::unix::fs::MetadataExt;
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let here = f.local.path().join("downloads");
+    let size = 5_000_001u64;
+    let half = size / 2;
+    for eng in [Eng::Native, Eng::Lftp] {
+        for how in [
+            "lftp's record",
+            "claimed, never named",
+            "moved by the mover",
+        ] {
+            let _ = std::fs::remove_dir_all(&here);
+            std::fs::create_dir(&here).unwrap();
+            let path = here.join("odd.bin");
+            let status = partial::status_path(&path);
+            // Half a file of the right length but the wrong bytes.
+            std::fs::write(&path, vec![0xAB; half as usize]).unwrap();
+            std::fs::write(
+                &status,
+                format!("size={size}\n0.pos={half}\n0.limit={size}\n"),
+            )
+            .unwrap();
+            match how {
+                "claimed, never named" => {
+                    std::fs::remove_file(&path).unwrap();
+                    partial::claim(&here, "odd.bin").unwrap();
+                    std::fs::write(&path, vec![0xAB; half as usize]).unwrap();
+                }
+                "moved by the mover" => {
+                    std::fs::remove_file(&path).unwrap();
+                    partial::claim(&here, "odd.bin").unwrap();
+                    std::fs::write(&path, vec![0xAB; half as usize]).unwrap();
+                    partial::stamp(&here, "odd.bin").unwrap();
+                    // A new inode, same bytes and date.
+                    let t = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    let tmp = here.join("moving");
+                    std::fs::copy(&path, &tmp).unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&tmp)
+                        .unwrap()
+                        .set_modified(t)
+                        .unwrap();
+                    std::fs::rename(&tmp, &path).unwrap();
+                }
+                _ => {}
+            }
+            assert_eq!(
+                partial::ownership(&here, "odd.bin", false),
+                partial::Ownership::Adopted,
+                "{how}"
+            );
+            let before = std::fs::read(&path).unwrap();
+            let meta = std::fs::metadata(&path).unwrap();
+            let status_before = std::fs::read(&status).unwrap();
+            let mut job = f.real_job("odd.bin");
+            job.local_dir = here.clone();
+            let err = f.run(&s, eng, None, &job).await.unwrap_err();
+            assert_eq!(err.kind, K::LocalExists, "{eng:?} {how}: {err}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{eng:?} {how}");
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!(
+                (after.ino(), after.mtime(), after.mtime_nsec(), after.len()),
+                (meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len()),
+                "{eng:?} {how}"
+            );
+            assert_eq!(
+                std::fs::read(&status).unwrap(),
+                status_before,
+                "{eng:?} {how}"
+            );
+            assert_eq!(
+                partial::ownership(&here, "odd.bin", false),
+                partial::Ownership::Adopted,
+                "{eng:?} {how}: still only probably SeedSync's"
+            );
+        }
+    }
+}
+
+/// The coordinator's question: on an Unraid user share (FUSE) the device
+/// and inode numbers can change with a remount or the mover. A download
+/// stopped half way is still SeedSync's afterwards and is resumed, not
+/// fetched again beside it; and a finished copy's check record (its files'
+/// sizes and dates) still fits after another remount and a move, so it
+/// doesn't turn "Not checked". Needs bindfs and root or passwordless sudo:
+/// set SEEDSYNC_TEST_FUSE=1 (CI does).
+#[tokio::test]
+async fn a_download_on_a_remounted_fuse_share_is_resumed() {
+    if std::env::var_os("SEEDSYNC_TEST_FUSE").is_none() {
+        return;
+    }
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let under = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = rustix::process::getuid().is_root();
+    let run = |cmd: &[&str]| {
+        let mut c = if root {
+            std::process::Command::new(cmd[0])
+        } else {
+            let mut c = std::process::Command::new("sudo");
+            c.arg("-n").arg(cmd[0]);
+            c
+        };
+        let st = c.args(&cmd[1..]).status().unwrap();
+        assert!(st.success(), "{cmd:?}");
+    };
+    let dl = f.downloads();
+    let (u, d, sc) = (
+        under.path().to_str().unwrap().to_owned(),
+        dl.to_str().unwrap().to_owned(),
+        scratch.path().to_str().unwrap().to_owned(),
+    );
+    let mount = || run(&["bindfs", "-o", "allow_other", &u, &d]);
+    // Remounted after another mount appeared: a new device number.
+    let remount = || {
+        run(&["umount", &d]);
+        run(&["mount", "-t", "tmpfs", "none", &sc]);
+        mount();
+    };
+    let unmount_all = || {
+        let _ = std::process::Command::new(if root { "umount" } else { "sudo" })
+            .args(if root {
+                vec![d.as_str()]
+            } else {
+                vec!["-n", "umount", d.as_str()]
+            })
+            .status();
+        let _ = std::process::Command::new(if root { "umount" } else { "sudo" })
+            .args(if root {
+                vec![sc.as_str()]
+            } else {
+                vec!["-n", "umount", sc.as_str()]
+            })
+            .status();
+    };
+    mount();
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(30);
+    let job = f.real_job("big.bin");
+    let t = SftpEngine::new(f.config_via(&s, "127.0.0.1", proxy.port))
+        .start(&job)
+        .await
+        .unwrap();
+    let stop = t.stop_handle();
+    let waiter = tokio::spawn(t.wait());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    stop.stop();
+    let _ = waiter.await.unwrap();
+    // What the supervisor does when an engine run ends.
+    seedsync_transfer::partial::stamp(&dl, "big.bin").unwrap();
+    let dev = |p: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).unwrap().dev()
+    };
+    let before = dev(&dl.join("big.bin"));
+    remount();
+    let after = dev(&dl.join("big.bin"));
+    let done = match SftpEngine::new(f.config(&s)).start(&job).await {
+        Ok(t) => t.wait().await,
+        Err(e) => Err(e),
+    };
+    let records = done.is_ok().then(|| {
+        f.assert_matches("big.bin");
+        // The check record's view of the local copy, before and after
+        // another remount and a move like the mover's (a copy keeping the
+        // date, then the old file removed).
+        let remote = seedsync_core::ScannedFile::file("big.bin", BIG_MB * 1024 * 1024, Some(1));
+        let fp = || {
+            let l = seedsync_remote::LocalScanner::new(&dl, false)
+                .scan_single("big.bin")
+                .unwrap();
+            seedsync_core::model::local_fingerprint(&remote, l.as_ref())
+        };
+        let first = fp();
+        // The mover works on the disks under the share, not through it.
+        run(&["umount", &d]);
+        let target = under.path().join("big.bin");
+        let moved = under.path().join("big.bin.moving");
+        let t = std::fs::metadata(&target).unwrap().modified().unwrap();
+        std::fs::copy(&target, &moved).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&moved)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        std::fs::rename(&moved, &target).unwrap();
+        run(&["mount", "-t", "tmpfs", "none", &sc]);
+        mount();
+        (first, fp())
+    });
+    unmount_all();
+    assert_ne!(before, after, "the remount should change the device number");
+    done.expect("the half download is SeedSync's after the remount");
+    let (first, again) = records.unwrap();
+    assert_eq!(first, again, "the check record no longer fits");
 }

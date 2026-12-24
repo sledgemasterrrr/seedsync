@@ -71,7 +71,7 @@ pub struct Problem {
 }
 
 /// The words the Settings page uses for a setting key.
-fn setting_name(key: &str) -> &str {
+pub fn setting_name(key: &str) -> &str {
     match key {
         "remote_address" => "seedbox address",
         "remote_username" => "user name",
@@ -153,7 +153,7 @@ impl Problem {
             steps: steps(&[
                 "This is normal if your provider reinstalled or moved your seedbox. Check their emails or status page.",
                 "If you didn't expect it, don't accept it: someone could be intercepting the connection. Contact your provider.",
-                "If it's expected, press Accept new host key. SeedSync records the new identity and carries on.",
+                "If it's expected, press Trust the new key. SeedSync records the new identity and carries on.",
             ]),
             actions: vec![FixAction::AcceptNewHostKey],
             blocks_downloads: true,
@@ -168,7 +168,7 @@ impl Problem {
             steps: steps(&[
                 "Open Settings and check the seedbox folder path (for example /home/you/downloads/complete).",
                 "Make sure the folder exists on the seedbox and your user can read it.",
-                "Save, or press Retry now once it's fixed.",
+                "Save, or press Try again now once it's fixed.",
             ]),
             actions: vec![FixAction::OpenSettings, FixAction::RetryNow],
             blocks_downloads: true,
@@ -198,7 +198,7 @@ impl Problem {
             steps: steps(&[
                 "Free up space on the disk that holds your download folder.",
                 "SeedSync checks again every 30 seconds and resumes by itself. Nothing already downloaded is lost.",
-                "Press Check disk space now to resume straight away.",
+                "Press Check disk space again to resume straight away.",
             ]),
             actions: vec![FixAction::RecheckDiskSpace],
             blocks_downloads: true,
@@ -228,7 +228,7 @@ impl Problem {
             steps: steps(&[
                 "If you use the Docker image or Unraid, update the container: lftp comes with it.",
                 "On Debian or Ubuntu, run: sudo apt install lftp",
-                "Press Retry now afterwards.",
+                "Press Try again now afterwards.",
             ]),
             actions: vec![FixAction::RetryNow],
             blocks_downloads: true,
@@ -264,6 +264,26 @@ impl Problem {
                 "Nothing you already had was changed or deleted.",
                 "The seedbox copy may be damaged, or something between here and the seedbox changes data. Try another tool on the seedbox (sha256sum) to see if the file reads correctly there.",
                 "Press Restart download to try again, or Remove from queue to leave it.",
+            ]),
+            actions: vec![
+                FixAction::RestartDownload(name.to_owned()),
+                FixAction::ClearJob(name.to_owned()),
+            ],
+            blocks_downloads: false,
+        }
+    }
+
+    pub(crate) fn keeps_changing(name: &str, attempts: u32, detail: String) -> Self {
+        Self {
+            id: ProblemId::DownloadFailing(name.to_owned()),
+            title: format!(
+                "'{name}' changed on the seedbox during {attempts} downloads, so SeedSync stopped trying"
+            ),
+            detail,
+            steps: steps(&[
+                "Nothing you already had was changed or deleted.",
+                "Something on the seedbox is still writing it, often a torrent that hasn't finished or is being moved.",
+                "Once it has finished on the seedbox, press Restart download, or Remove from queue to leave it.",
             ]),
             actions: vec![
                 FixAction::RestartDownload(name.to_owned()),

@@ -6,7 +6,7 @@
 //! from bytes on disk instead of lftp's output, and archive names are matched
 //! without regard to case (`.RAR` counts).
 
-use crate::file::{FileState, ModelFile};
+use crate::file::{FileState, ModelFile, Phase};
 use crate::scan::ScannedFile;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -17,29 +17,115 @@ pub struct ActiveTransfer {
     pub running: bool,
     /// Speed in bytes per second, if known.
     pub speed: Option<u64>,
+    /// What a running transfer is doing after its last byte, if anything.
+    pub phase: Option<Phase>,
 }
 
 /// A download SeedSync compared with the seedbox and found identical:
-/// what the seedbox's copy was then. A local copy counts as Downloaded only
-/// while the seedbox still has this size (and, for a file, this date).
+/// what both copies were then. A local copy counts as Downloaded only while
+/// neither has changed since: every seedbox file still has the size and
+/// date it had, and every local file of those the size and date it had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckedCopy {
     /// Total bytes on the seedbox when checked.
     pub size: u64,
     /// The seedbox file's modification time when checked (files only).
     pub modified: Option<i64>,
+    /// [`remote_fingerprint`] of the seedbox's copy when checked.
+    pub remote_tree: u64,
+    /// [`local_fingerprint`] of the local copy when checked.
+    pub local_tree: u64,
 }
 
 impl CheckedCopy {
-    /// True if `remote` is still the seedbox copy that was checked.
-    pub fn still_matches(&self, remote: &ScannedFile) -> bool {
-        self.size == remote.size
-            && (remote.is_dir
-                || match (self.modified, remote.modified) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                })
+    /// The record for a check that just matched `remote` and `local`.
+    pub fn of(remote: &ScannedFile, local: &ScannedFile) -> Self {
+        Self {
+            size: remote.size,
+            modified: (!remote.is_dir).then_some(remote.modified).flatten(),
+            remote_tree: remote_fingerprint(remote),
+            local_tree: local_fingerprint(remote, Some(local)),
+        }
     }
+
+    /// True if `remote` and `local` are still the copies that were checked.
+    pub fn still_matches(&self, remote: &ScannedFile, local: Option<&ScannedFile>) -> bool {
+        self.size == remote.size
+            && self.remote_tree == remote_fingerprint(remote)
+            && self.local_tree == local_fingerprint(remote, local)
+    }
+}
+
+/// FNV-1a, so a fingerprint means the same in every build.
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn add(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 ^= u64::from(*b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    fn file(&mut self, path: &str, f: Option<&ScannedFile>) {
+        self.add(path.as_bytes());
+        self.add(&[0]);
+        match f {
+            Some(f) if !f.is_dir => {
+                self.add(&f.size.to_le_bytes());
+                self.add(&f.modified.unwrap_or(i64::MIN).to_le_bytes());
+            }
+            _ => self.add(b"-"),
+        }
+    }
+}
+
+/// Every file in `f` (itself for a file), by path inside it.
+fn files_of<'a>(f: &'a ScannedFile, at: &str, out: &mut Vec<(String, &'a ScannedFile)>) {
+    if f.is_dir {
+        for c in &f.children {
+            let path = if at.is_empty() {
+                c.name.clone()
+            } else {
+                format!("{at}/{}", c.name)
+            };
+            files_of(c, &path, out);
+        }
+    } else {
+        out.push((at.to_owned(), f));
+    }
+}
+
+/// The paths, sizes and dates of every seedbox file of an item.
+pub fn remote_fingerprint(remote: &ScannedFile) -> u64 {
+    let mut files = Vec::new();
+    files_of(remote, "", &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = Fnv::new();
+    for (path, f) in files {
+        h.file(&path, Some(f));
+    }
+    h.0
+}
+
+/// The sizes and dates of the local copies of the seedbox's files of an
+/// item. Other local files (extracted ones, the user's own) don't count.
+pub fn local_fingerprint(remote: &ScannedFile, local: Option<&ScannedFile>) -> u64 {
+    let mut files = Vec::new();
+    files_of(remote, "", &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = Fnv::new();
+    for (path, _) in files {
+        let here = match local {
+            None => None,
+            Some(l) if path.is_empty() => Some(l),
+            Some(l) => l.find(&path),
+        };
+        h.file(&path, here);
+    }
+    h.0
 }
 
 /// Everything the model is built from.
@@ -133,6 +219,7 @@ pub fn build_model(inputs: ModelInputs<'_>) -> Vec<ModelFile> {
         }
         if let Some(status) = status.filter(|s| s.running) {
             file.downloading_speed = status.speed;
+            file.phase = status.phase;
             if let (Some(speed), Some(total), Some(done)) =
                 (status.speed, file.remote_size, file.transferred_size)
             {
@@ -143,11 +230,12 @@ pub fn build_model(inputs: ModelInputs<'_>) -> Vec<ModelFile> {
         if file.state == FileState::Default {
             if fully_downloaded(&file) {
                 let matches =
-                    r.is_some_and(|r| checked.get(name).is_some_and(|c| c.still_matches(r)));
-                if matches {
+                    r.is_some_and(|r| checked.get(name).is_some_and(|c| c.still_matches(r, l)));
+                if unfinished.contains(name) {
+                    // SeedSync's download of it isn't finished (or not yet
+                    // checked): not done, whatever an older check said.
+                } else if matches {
                     file.state = FileState::Downloaded;
-                } else if unfinished.contains(name) {
-                    // Stopped before its check: not done yet.
                 } else {
                     file.state = FileState::Unchecked;
                     mark_unchecked(&mut file);
@@ -302,15 +390,7 @@ mod tests {
         remote
             .iter()
             .filter(|r| names.contains(&r.name.as_str()))
-            .map(|r| {
-                (
-                    r.name.clone(),
-                    CheckedCopy {
-                        size: r.size,
-                        modified: (!r.is_dir).then_some(r.modified).flatten(),
-                    },
-                )
-            })
+            .map(|r| (r.name.clone(), CheckedCopy::of(r, r)))
             .collect()
     }
 
@@ -384,6 +464,7 @@ mod tests {
             ActiveTransfer {
                 running: true,
                 speed: Some(4),
+                phase: None,
             },
         );
         let m = build_model(ModelInputs {
@@ -416,6 +497,7 @@ mod tests {
             ActiveTransfer {
                 running: false,
                 speed: None,
+                phase: None,
             },
         );
         active.insert(
@@ -423,6 +505,7 @@ mod tests {
             ActiveTransfer {
                 running: false,
                 speed: None,
+                phase: None,
             },
         );
         let extracting: BTreeSet<String> = ["x".to_owned()].into();
@@ -512,7 +595,7 @@ mod tests {
             d("Show", vec![f("e1", 5), f("e2", 5)]),
         ];
         let mut checked = checked_as(&remote, &["checked", "changed-date", "changed-size"]);
-        checked.get_mut("changed-date").unwrap().modified = Some(99);
+        checked.get_mut("changed-date").unwrap().remote_tree ^= 1;
         checked.get_mut("changed-size").unwrap().size = 10;
         let extracted: BTreeSet<String> = ["never-checked".to_owned()].into();
         let m = build_model(ModelInputs {
@@ -548,6 +631,42 @@ mod tests {
         assert_eq!(state_of(&m, "Show"), FileState::Downloaded);
     }
 
+    /// dot's review: a check covers the copies as they were. A local file
+    /// changed since (another date, same size) or a seedbox file inside a
+    /// folder changed since (same total) makes it Unchecked again; files
+    /// added here (extracted ones) don't.
+    #[test]
+    fn a_check_covers_both_copies_as_they_were() {
+        let remote = [d("Show", vec![f("e1", 5), f("e2", 5)]), f("a", 10)];
+        let local = remote.clone();
+        let checked = checked_as(&remote, &["Show", "a"]);
+        let state = |remote: &[ScannedFile], local: &[ScannedFile]| {
+            let m = build_model(ModelInputs {
+                remote,
+                local,
+                checked: Some(&checked),
+                ..Default::default()
+            });
+            (state_of(&m, "Show"), state_of(&m, "a"))
+        };
+        assert_eq!(
+            state(&remote, &local),
+            (FileState::Downloaded, FileState::Downloaded)
+        );
+        let mut touched = local.clone();
+        touched[1].modified = Some(999);
+        touched[0].children[0].modified = Some(999);
+        assert_eq!(
+            state(&remote, &touched),
+            (FileState::Unchecked, FileState::Unchecked)
+        );
+        // A seedbox file inside the folder replaced by another of the same
+        // size: the folder's total is the same, its record isn't.
+        let mut replaced = remote.clone();
+        replaced[0].children[0].modified = Some(999);
+        assert_eq!(state(&replaced, &local).0, FileState::Unchecked);
+    }
+
     /// A download SeedSync stopped after the last byte but before the check
     /// isn't done: it stays Default so it is fetched and checked again.
     #[test]
@@ -563,7 +682,7 @@ mod tests {
         });
         assert_eq!(state_of(&m, "a"), FileState::Default);
         assert_eq!(state_of(&m, "Show"), FileState::Default);
-        // A matching check wins: that copy is done.
+        // An older check doesn't make a download in progress done.
         let checked = checked_as(&remote, &["a"]);
         let m = build_model(ModelInputs {
             remote: &remote,
@@ -572,6 +691,6 @@ mod tests {
             checked: Some(&checked),
             ..Default::default()
         });
-        assert_eq!(state_of(&m, "a"), FileState::Downloaded);
+        assert_eq!(state_of(&m, "a"), FileState::Default);
     }
 }

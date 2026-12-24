@@ -166,7 +166,11 @@
       </div>
       <div class="sizes">
         <span>{bytes(done ?? 0)} of {bytes(total)}</span>
-        {#if file.state === "downloading"}
+        {#if file.state === "downloading" && file.phase === "checking"}
+          <span>Comparing with the seedbox…</span>
+        {:else if file.state === "downloading" && file.phase === "finishing"}
+          <span title="Stop waits until this is done, so nothing is left half moved">Moving into place…</span>
+        {:else if file.state === "downloading"}
           <span>{speed(file.downloading_speed)}{file.eta_secs != null ? ` · ${duration(file.eta_secs)} left` : ""}</span>
         {/if}
       </div>
@@ -178,7 +182,15 @@
   <div class="actions">
     {#if depth === 0}
       {#each mainActions as a (a.command)}
-        <button class="small" class:primary={a.primary} disabled={busy || deleting} onclick={() => run(a.command)}>
+        <button
+          class="small"
+          class:primary={a.primary}
+          disabled={busy || deleting || (a.command === "stop" && file.phase === "finishing")}
+          title={a.command === "stop" && file.phase === "finishing"
+            ? "The checked copy is being moved into place. That can't be stopped half way; it takes a moment."
+            : undefined}
+          onclick={() => run(a.command)}
+        >
           <Icon name={a.icon} size={14} />{a.label}
         </button>
       {/each}

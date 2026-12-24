@@ -115,8 +115,22 @@ pub struct ModelFile {
     pub remote_created: Option<i64>,
     /// Remote modification time, Unix seconds.
     pub remote_modified: Option<i64>,
+    /// What a running download is doing after its last byte, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<Phase>,
     /// Children of a folder. Always empty for a file.
     pub children: Vec<ModelFile>,
+}
+
+/// What a download does between its last byte and Downloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// Comparing the copy with the seedbox's. Stop ends it.
+    Checking,
+    /// Moving the checked copy into place (and the copy it replaces out of
+    /// the way). Short, and never cut off half way: Stop waits for it.
+    Finishing,
 }
 
 impl ModelFile {
@@ -140,6 +154,7 @@ impl ModelFile {
             local_modified: None,
             remote_created: None,
             remote_modified: None,
+            phase: None,
             children: Vec::new(),
         })
     }

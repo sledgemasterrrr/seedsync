@@ -80,6 +80,10 @@ jobs:
         run: tests/e2e/ssh-test-server.sh start | sed 's/^export //' >> "$GITHUB_ENV"
       - name: Test the image end to end
         run: packaging/docker/test-image.sh seedsync:test
+      - name: Upgrade from 1.0.0 in the middle of a download
+        run: |
+          docker pull --quiet "$IMAGE:1.0.0"
+          packaging/docker/test-upgrade.py "$IMAGE:1.0.0" seedsync:test
       - name: Log in to ghcr.io
         if: github.event_name == 'push'
         uses: docker/login-action@v4
