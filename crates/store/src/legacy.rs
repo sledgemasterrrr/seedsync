@@ -60,12 +60,12 @@ pub(crate) fn import(store: &mut Store, dir: &Path) -> Result<ImportReport, Stor
 
     // Read and parse everything first, then write it all in one transaction.
     let (mut settings, _) = store.load_settings()?;
-    if let Some(text) = read(dir, SETTINGS_FILE, &mut report) {
+    if let Some(text) = read(dir, SETTINGS_FILE)? {
         report.settings_found = true;
         import_settings(&text, &mut settings, &mut report);
     }
 
-    let (downloaded, extracted) = match read(dir, CONTROLLER_PERSIST_FILE, &mut report) {
+    let (downloaded, extracted) = match read(dir, CONTROLLER_PERSIST_FILE)? {
         Some(text) => parse_controller_persist(&text).unwrap_or_else(|e| {
             report.warnings.push(format!(
                 "{CONTROLLER_PERSIST_FILE} could not be read ({e}); the list of downloaded \
@@ -76,7 +76,7 @@ pub(crate) fn import(store: &mut Store, dir: &Path) -> Result<ImportReport, Stor
         None => Default::default(),
     };
 
-    let patterns = match read(dir, AUTOQUEUE_PERSIST_FILE, &mut report) {
+    let patterns = match read(dir, AUTOQUEUE_PERSIST_FILE)? {
         Some(text) => parse_autoqueue_persist(&text, &mut report.warnings).unwrap_or_else(|e| {
             report.warnings.push(format!(
                 "{AUTOQUEUE_PERSIST_FILE} could not be read ({e}); no auto-queue patterns imported"
@@ -126,19 +126,20 @@ pub(crate) fn import(store: &mut Store, dir: &Path) -> Result<ImportReport, Stor
     Ok(report)
 }
 
-/// Reads a legacy file. A missing file is normal and returns `None`; any
-/// other problem is a warning.
-fn read(dir: &Path, name: &str, report: &mut ImportReport) -> Option<String> {
+/// Reads a legacy file. A missing file is normal and returns `None`. A
+/// file that is there but can't be read (permissions, a disk error) stops
+/// the whole import before anything is written, so it is not marked done
+/// and is tried again on the next start instead of losing that file.
+fn read(dir: &Path, name: &str) -> Result<Option<String>, StoreError> {
     let path = dir.join(name);
     match std::fs::read(&path) {
-        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            report
-                .warnings
-                .push(format!("could not read {}: {e}", path.display()));
-            None
-        }
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(StoreError::Io {
+            action: "can't read the old SeedSync file",
+            path,
+            source,
+        }),
     }
 }
 
@@ -462,6 +463,34 @@ auto_extract = False
         assert_eq!(report.warnings.len(), 4, "{:?}", report.warnings);
         assert!(report.warnings.iter().any(|w| w.contains("Web.port '0'")));
         assert!(report.warnings.iter().any(|w| w.contains("[Extra]")));
+    }
+
+    /// dot's review: a legacy file that is there but can't be read must not
+    /// let the import mark itself done (it would never be retried).
+    #[test]
+    fn unreadable_legacy_file_imports_nothing_and_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        write_legacy(dir.path(), LEGACY_CFG, LEGACY_CONTROLLER, LEGACY_AUTOQUEUE);
+        // Unreadable even as root: a folder where the file should be.
+        let ctl = dir.path().join(CONTROLLER_PERSIST_FILE);
+        std::fs::remove_file(&ctl).unwrap();
+        std::fs::create_dir(&ctl).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let err = store.import_legacy(dir.path()).unwrap_err();
+        assert!(err.to_string().contains(CONTROLLER_PERSIST_FILE), "{err}");
+        assert!(!store.legacy_import_done().unwrap());
+        let (s, _) = store.load_settings().unwrap();
+        assert_ne!(
+            s.lftp.remote_address, "seedbox.example.com",
+            "nothing written"
+        );
+
+        // Readable again: the next start imports everything.
+        std::fs::remove_dir(&ctl).unwrap();
+        std::fs::write(&ctl, LEGACY_CONTROLLER).unwrap();
+        let report = store.import_legacy(dir.path()).unwrap();
+        assert_eq!(report.downloaded, 2);
+        assert!(store.legacy_import_done().unwrap());
     }
 
     #[test]

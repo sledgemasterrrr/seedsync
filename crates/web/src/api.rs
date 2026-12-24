@@ -581,6 +581,8 @@ async fn file_command(
         "extract" => sup.command(&name, Command::Extract).await,
         "delete-local" => sup.command(&name, Command::DeleteLocal).await,
         "delete-remote" => sup.command(&name, Command::DeleteRemote).await,
+        "delete-remote-anyway" => sup.command(&name, Command::DeleteRemoteAnyway).await,
+        "check" => sup.command(&name, Command::Check).await,
         "download-again" => sup.download_again(&name).await,
         other => {
             return Err(ApiError(

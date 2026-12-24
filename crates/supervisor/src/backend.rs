@@ -4,7 +4,7 @@
 use seedsync_core::TransferEngine;
 use seedsync_core::{ScannedFile, Settings};
 use seedsync_extract::{ExtractError, Extractor};
-use seedsync_remote::{RemoteError, RemoteScanner, SshClient, SshTarget};
+use seedsync_remote::{RemoteDigest, RemoteError, RemoteScanner, SshClient, SshTarget};
 use seedsync_transfer::{AnyEngine, Engine, LftpConfig, LftpEngine, SftpConfig, SftpEngine};
 use std::future::Future;
 use std::path::PathBuf;
@@ -39,6 +39,22 @@ pub trait RemoteLister: Send + 'static {
 
     /// Deletes one top-level file or folder in the seedbox folder.
     fn delete(&mut self, name: &str) -> impl Future<Output = Result<(), RemoteError>> + Send;
+
+    /// Deletes the files `files` (paths under the seedbox folder, with
+    /// `/`) of the top-level item `name`, then its folders left empty.
+    fn delete_files(
+        &mut self,
+        name: &str,
+        files: &[String],
+    ) -> impl Future<Output = Result<(), RemoteError>> + Send;
+
+    /// The SHA-256 of a file under the seedbox folder (`rel` uses `/`),
+    /// worked out on the seedbox, with its size and date before and after.
+    fn digest(
+        &mut self,
+        rel: &str,
+        timeout: std::time::Duration,
+    ) -> impl Future<Output = Result<RemoteDigest, RemoteError>> + Send;
 }
 
 impl RemoteLister for RemoteScanner {
@@ -67,6 +83,18 @@ impl RemoteLister for RemoteScanner {
 
     async fn delete(&mut self, name: &str) -> Result<(), RemoteError> {
         self.delete_entry(name).await
+    }
+
+    async fn delete_files(&mut self, name: &str, files: &[String]) -> Result<(), RemoteError> {
+        RemoteScanner::delete_files(self, name, files).await
+    }
+
+    async fn digest(
+        &mut self,
+        rel: &str,
+        timeout: std::time::Duration,
+    ) -> Result<RemoteDigest, RemoteError> {
+        RemoteScanner::digest(self, rel, timeout).await
     }
 }
 

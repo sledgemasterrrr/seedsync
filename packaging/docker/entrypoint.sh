@@ -18,6 +18,18 @@ is_number() {
     esac
 }
 
+# Keys mounted at /keys (any owner, read-only is fine) are copied into
+# $HOME/.ssh with the owner and permissions ssh insists on.
+copy_keys() {
+    [ -d /keys ] || return 0
+    ssh_dir="${HOME:-/home/seedsync}/.ssh"
+    install -d -o "$1" -g "$2" -m 700 "$ssh_dir"
+    for key in /keys/*; do
+        [ -f "$key" ] || continue
+        install -o "$1" -g "$2" -m 600 "$key" "$ssh_dir/$(basename "$key")"
+    done
+}
+
 if [ "$(id -u)" = 0 ]; then
     puid="${PUID:-1000}"
     pgid="${PGID:-1000}"
@@ -27,6 +39,8 @@ if [ "$(id -u)" = 0 ]; then
     fi
     if [ "$puid" = 0 ]; then
         echo "warning: PUID is 0, so SeedSync runs as root; set PUID/PGID to your own user" >&2
+        # Keys go where SeedSync looks ($HOME/.ssh), for root too.
+        copy_keys 0 0
         exec "$@"
     fi
     if [ "$(id -g seedsync)" != "$pgid" ]; then
@@ -43,14 +57,7 @@ if [ "$(id -u)" = 0 ]; then
             -exec chown -h "$puid:$pgid" {} + 2>/dev/null \
             || echo "note: could not give everything in $dir to $puid:$pgid" >&2
     done
-    # Keys mounted at /keys (any owner, read-only is fine) are copied in
-    # with the owner and permissions ssh insists on.
-    if [ -d /keys ]; then
-        for key in /keys/*; do
-            [ -f "$key" ] || continue
-            install -o "$puid" -g "$pgid" -m 600 "$key" "/home/seedsync/.ssh/$(basename "$key")"
-        done
-    fi
+    copy_keys "$puid" "$pgid"
     if [ ! -w /downloads ] || [ "$(stat -c %u /downloads)" = 0 ]; then
         echo "note: /downloads is owned by $(stat -c %u:%g /downloads); SeedSync runs as $puid:$pgid and needs to write there" >&2
     fi

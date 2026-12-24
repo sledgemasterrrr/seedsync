@@ -253,6 +253,46 @@ impl Problem {
         }
     }
 
+    pub(crate) fn keeps_differing(name: &str, attempts: u32, detail: String) -> Self {
+        Self {
+            id: ProblemId::DownloadFailing(name.to_owned()),
+            title: format!(
+                "'{name}' didn't match the seedbox after {attempts} downloads, so SeedSync stopped trying"
+            ),
+            detail,
+            steps: steps(&[
+                "Nothing you already had was changed or deleted.",
+                "The seedbox copy may be damaged, or something between here and the seedbox changes data. Try another tool on the seedbox (sha256sum) to see if the file reads correctly there.",
+                "Press Restart download to try again, or Remove from queue to leave it.",
+            ]),
+            actions: vec![
+                FixAction::RestartDownload(name.to_owned()),
+                FixAction::ClearJob(name.to_owned()),
+            ],
+            blocks_downloads: false,
+        }
+    }
+
+    pub(crate) fn keeps_changing(name: &str, attempts: u32, detail: String) -> Self {
+        Self {
+            id: ProblemId::DownloadFailing(name.to_owned()),
+            title: format!(
+                "'{name}' changed on the seedbox during {attempts} downloads, so SeedSync stopped trying"
+            ),
+            detail,
+            steps: steps(&[
+                "Nothing you already had was changed or deleted.",
+                "Something on the seedbox is still writing it, often a torrent that hasn't finished or is being moved.",
+                "Once it has finished on the seedbox, press Restart download, or Remove from queue to leave it.",
+            ]),
+            actions: vec![
+                FixAction::RestartDownload(name.to_owned()),
+                FixAction::ClearJob(name.to_owned()),
+            ],
+            blocks_downloads: false,
+        }
+    }
+
     pub(crate) fn local_permission(name: &str, detail: String) -> Self {
         Self {
             id: ProblemId::LocalPermission(name.to_owned()),

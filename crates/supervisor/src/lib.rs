@@ -8,10 +8,12 @@
 //! [`FixAction`] buttons.
 
 pub mod backend;
+mod fetch;
 mod naming;
 pub mod problem;
 pub mod snapshot;
 mod supervisor;
+mod verify;
 
 pub use backend::{
     Backend, BackendFactory, LftpBackend, Listing, PinnedHostKey, ProgressFn, RemoteLister,

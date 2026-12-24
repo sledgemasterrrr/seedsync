@@ -27,8 +27,9 @@ use tracing::{debug, info, warn};
 pub enum LftpAuth {
     /// Password login. lftp answers ssh's password prompt itself.
     Password(Secret),
-    /// SSH key login. `None` uses ssh's default key files.
-    Key(Option<PathBuf>),
+    /// SSH key login with these key files. Empty leaves the choice to
+    /// ssh, which looks in the home folder of the user in /etc/passwd.
+    Key(Vec<PathBuf>),
 }
 
 /// Connection settings shared by every transfer.
@@ -90,7 +91,15 @@ impl LftpConfig {
     pub fn from_settings(settings: &Settings, known_hosts: PathBuf) -> Self {
         let l = &settings.lftp;
         let auth = if l.use_ssh_key {
-            LftpAuth::Key(None)
+            // The same key files the scan and the native engine use
+            // ($HOME/.ssh). ssh itself ignores $HOME and reads the passwd
+            // home, which differs when, say, the container runs as root.
+            LftpAuth::Key(
+                seedsync_remote::ssh::Auth::default_keys()
+                    .into_iter()
+                    .filter(|k| k.is_file())
+                    .collect(),
+            )
         } else {
             LftpAuth::Password(l.remote_password.clone())
         };
@@ -227,6 +236,7 @@ impl LftpEngine {
         validate(&self.config, job)?;
         write_known_hosts(&self.config)?;
         check_free_space(job).await?;
+        partial::take_for(job).await?;
         let start = prepare_resume(job).await?;
         let script = build_script(&self.config, job, start);
         debug!(name = %job.name, %script, "starting lftp");
@@ -314,6 +324,13 @@ impl StopHandle {
     pub fn stop(&self) {
         self.0.send_replace(true);
     }
+
+    /// Resolves once [`StopHandle::stop`] has been called.
+    pub async fn stopped(&self) {
+        let mut rx = self.0.subscribe();
+        // The sender lives in `self`, so this can only end by a stop.
+        let _ = rx.wait_for(|stopped| *stopped).await;
+    }
 }
 
 /// An lftp process that is downloading.
@@ -383,6 +400,7 @@ impl RunningTransfer {
                     }
                 },
                 _ = space.tick() => {
+                    partial::name_if_unnamed(&self.local_dir, &self.name);
                     match progress::free_bytes(&self.local_dir) {
                         Ok(free) if free < DISK_FULL_BELOW => {
                             full_checks += 1;
@@ -438,6 +456,7 @@ impl RunningTransfer {
             Ok(()) => info!(name = %self.name, "transfer finished"),
             Err(e) => info!(name = %self.name, kind = ?e.kind, error = %e, "transfer ended"),
         }
+        partial::stamp_after(&self.local_dir, &self.name).await;
         result
     }
 
@@ -554,8 +573,8 @@ fn validate(config: &LftpConfig, job: &TransferJob) -> Result<(), TransferError>
         ));
     }
     for path in std::iter::once(&config.known_hosts).chain(match &config.auth {
-        LftpAuth::Key(Some(p)) => Some(p),
-        _ => None,
+        LftpAuth::Key(keys) => keys.iter(),
+        LftpAuth::Password(_) => [].iter(),
     }) {
         let s = path.to_string_lossy();
         if s.contains('"') || has_line_break(&s) || path.to_str().is_none() {
@@ -740,13 +759,11 @@ fn connect_program(config: &LftpConfig) -> String {
                 ]
                 .map(String::from),
             );
-            if let Some(key) = key {
-                args.extend([
-                    "-o".into(),
-                    "IdentitiesOnly=yes".into(),
-                    "-i".into(),
-                    lftp_quote(&key.display().to_string()),
-                ]);
+            if !key.is_empty() {
+                args.extend(["-o".into(), "IdentitiesOnly=yes".into()]);
+            }
+            for k in key {
+                args.extend(["-i".into(), lftp_quote(&k.display().to_string())]);
             }
         }
     }
@@ -810,9 +827,16 @@ fn build_script(config: &LftpConfig, job: &TransferJob, start: partial::Start) -
     ));
     let remote = lftp_quote(&job.remote_path());
     let local = lftp_quote(&job.local_path().to_string_lossy());
+    // A new file's status is saved every second: progress is read from it,
+    // and less is fetched again after a stop. Not on a resume: lftp 4.9
+    // saves while still connecting, before it has read the old status, and
+    // would forget the parts already done (lftp's default is 10 s).
+    if !job.is_dir && start == partial::Start::Fresh {
+        s.push("set pget:save-status 1s".into());
+    }
     if job.is_dir {
         s.push(format!(
-            "mirror -c --no-perms --parallel={files} --use-pget-n={n} {remote} {local}"
+            "mirror -c --no-perms --no-symlinks --parallel={files} --use-pget-n={n} {remote} {local}"
         ));
     } else {
         match start {
@@ -940,7 +964,7 @@ mod tests {
         assert!(!s.contains("pw"), "password must not be in the script");
         // Nothing on disk yet: no -c, so lftp saves its status before writing.
         let fresh = build_script(
-            &config(LftpAuth::Key(None)),
+            &config(LftpAuth::Key(Vec::new())),
             &job("new.mkv", false),
             partial::Start::Fresh,
         );
@@ -954,7 +978,7 @@ mod tests {
             j.parallel_files = files;
             j.connections_per_file = per_file;
             j.connection_limit = limit;
-            build_script(&config(LftpAuth::Key(None)), &j, start)
+            build_script(&config(LftpAuth::Key(Vec::new())), &j, start)
         };
         for (files, per_file, limit, want) in [
             (4, 1, 0, "--parallel=4 --use-pget-n=2 "),
@@ -970,7 +994,7 @@ mod tests {
         let mut j = job("a.mkv", false);
         j.connections_per_file = 1;
         let s = build_script(
-            &config(LftpAuth::Key(None)),
+            &config(LftpAuth::Key(Vec::new())),
             &j,
             partial::Start::ContinueParts,
         );
@@ -983,12 +1007,12 @@ mod tests {
     #[test]
     fn dir_script() {
         let s = build_script(
-            &config(LftpAuth::Key(None)),
+            &config(LftpAuth::Key(Vec::new())),
             &job("Show S01", true),
             partial::Start::Continue,
         );
         assert!(s.contains(r#"open -u "seed," -p 2222"#));
-        assert!(s.ends_with(r#"mirror -c --no-perms --parallel=3 --use-pget-n=4 "/home/seed/done/Show S01" "/downloads/Show S01""#));
+        assert!(s.ends_with(r#"mirror -c --no-perms --no-symlinks --parallel=3 --use-pget-n=4 "/home/seed/done/Show S01" "/downloads/Show S01""#));
     }
 
     #[test]
@@ -1027,7 +1051,11 @@ mod tests {
         let mut j = job("Show S01", true);
         j.parallel_files = 4;
         j.connection_limit = 8;
-        let s = build_script(&config(LftpAuth::Key(None)), &j, partial::Start::Continue);
+        let s = build_script(
+            &config(LftpAuth::Key(Vec::new())),
+            &j,
+            partial::Start::Continue,
+        );
         assert!(s.contains("--parallel=2 --use-pget-n=4 "), "{s}");
     }
 
@@ -1039,11 +1067,20 @@ mod tests {
             "{c}"
         );
         assert!(c.contains("PubkeyAuthentication=no"));
-        let k = connect_program(&config(LftpAuth::Key(Some(PathBuf::from(
-            "/config/id key",
-        )))));
+        let k = connect_program(&config(LftpAuth::Key(vec![
+            PathBuf::from("/config/id key"),
+            PathBuf::from("/config/id_rsa"),
+        ])));
         assert!(k.contains(r#"-i "/config/id key""#), "{k}");
+        assert!(k.contains(r#"-i "/config/id_rsa""#), "{k}");
+        assert!(k.contains("IdentitiesOnly=yes"), "{k}");
         assert!(k.contains("BatchMode=yes"));
+        // No key files found: ssh picks, so it isn't told to use none.
+        let none = connect_program(&config(LftpAuth::Key(Vec::new())));
+        assert!(
+            !none.contains("IdentitiesOnly") && !none.contains("-i "),
+            "{none}"
+        );
     }
 
     #[test]
@@ -1055,7 +1092,7 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_names() {
-        let c = config(LftpAuth::Key(None));
+        let c = config(LftpAuth::Key(Vec::new()));
         for name in ["", ".", "..", "a/b", "line\nbreak"] {
             let err = validate(&c, &job(name, false)).unwrap_err();
             assert_eq!(err.kind, TransferErrorKind::RemoteMissing, "{name:?}");

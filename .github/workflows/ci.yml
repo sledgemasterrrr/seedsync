@@ -63,9 +63,15 @@ jobs:
           sudo add-apt-repository -y -n universe
           sudo add-apt-repository -y -n multiverse
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lftp openssh-client 7zip 7zip-rar rar
+          sudo apt-get install -y --no-install-recommends lftp openssh-client 7zip 7zip-rar rar bindfs
           lftp --version | head -n 1
           7z i | sed -n 1p
+      - name: Allow the FUSE share test (an Unraid user share is FUSE)
+        # Its inode and device numbers change with a remount; the test
+        # mounts bindfs with sudo and remounts it.
+        run: |
+          bindfs --version | head -n 1
+          echo "SEEDSYNC_TEST_FUSE=1" >> "$GITHUB_ENV"
       - name: Mount a 10 MB disk for the disk-full test
         run: |
           sudo mkdir -p /mnt/seedsync-small

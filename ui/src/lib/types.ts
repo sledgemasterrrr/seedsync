@@ -8,7 +8,8 @@ export type FileState =
   | "downloaded"
   | "deleted"
   | "extracting"
-  | "extracted";
+  | "extracted"
+  | "unchecked";
 
 export interface ModelFile {
   name: string;
@@ -24,6 +25,8 @@ export interface ModelFile {
   local_modified: number | null;
   remote_created: number | null;
   remote_modified: number | null;
+  // What a download does after its last byte; absent otherwise.
+  phase?: "checking" | "finishing";
   children: ModelFile[];
 }
 
@@ -131,4 +134,6 @@ export type FileCommand =
   | "extract"
   | "delete-local"
   | "delete-remote"
+  | "delete-remote-anyway"
+  | "check"
   | "download-again";

@@ -331,11 +331,19 @@ async fn awkward_names_and_temp_files() {
     job.use_temp_file = true;
     engine.start(&job).await.unwrap().wait().await.unwrap();
     f.assert_matches(AWKWARD);
+    // The engine's claim on the download stays until the supervisor has
+    // checked it; nothing else may be left.
     let left: Vec<_> = std::fs::read_dir(f.downloads())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n != seedsync_core::JOBS_DIR)
         .collect();
     assert_eq!(left, [AWKWARD], "temp file must be renamed");
+    assert!(seedsync_transfer::partial::owns(
+        &f.downloads(),
+        AWKWARD,
+        false
+    ));
 
     let mut job = f.job("Show S01", true);
     job.use_temp_file = true;
@@ -497,7 +505,7 @@ async fn no_pinned_key_waits() {
         "127.0.0.1",
         22,
         "x",
-        LftpAuth::Key(None),
+        LftpAuth::Key(Vec::new()),
         dir.path().join("kh"),
     );
     let job = TransferJob {
@@ -542,7 +550,7 @@ async fn key_login() {
     .await;
     c.close().await;
     let mut config = f.config(&s);
-    config.auth = LftpAuth::Key(Some(key));
+    config.auth = LftpAuth::Key(vec![key]);
     LftpEngine::new(config)
         .start(&f.job(AWKWARD, false))
         .await
@@ -604,13 +612,12 @@ async fn unwritable_local_folder() {
     std::fs::set_permissions(&ro, perms).unwrap();
     let mut job = f.job(AWKWARD, false);
     job.local_dir = ro;
-    let err = LftpEngine::new(f.config(&s))
-        .start(&job)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap_err();
+    // Refused when the download claims its target, before anything runs,
+    // or by the engine itself: either way a permission error.
+    let err = match LftpEngine::new(f.config(&s)).start(&job).await {
+        Ok(t) => t.wait().await.unwrap_err(),
+        Err(e) => e,
+    };
     assert_eq!(err.kind, K::LocalPermission, "{err}");
 }
 
@@ -621,7 +628,7 @@ async fn missing_lftp_is_reported() {
         "127.0.0.1",
         22,
         "x",
-        LftpAuth::Key(None),
+        LftpAuth::Key(Vec::new()),
         dir.path().join("kh"),
     );
     config.host_key = Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA".into());
@@ -728,8 +735,18 @@ async fn stopped_at_any_moment_resumes_byte_exact() {
         while let Some(done) = running.join_next().await {
             let (ms, dir) = done.unwrap();
             assert_eq!(sha256(&dir.join("big.bin")), *want, "stopped at {ms} ms");
-            let left = std::fs::read_dir(&dir).unwrap().count();
-            assert_eq!(left, 1, "files left behind after a stop at {ms} ms");
+            // Besides the download, only SeedSync's claim on it, which the
+            // supervisor ends once it is checked.
+            let left: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n != ".seedsync-jobs")
+                .collect();
+            assert_eq!(
+                left.len(),
+                1,
+                "files left behind after a stop at {ms} ms: {left:?}"
+            );
         }
     }
 }
@@ -760,9 +777,13 @@ async fn folder_stopped_early_resumes_without_gaps() {
         .stdout;
     c.close().await;
     let pack = f.downloads().join("Pack");
+    // SeedSync's own download, left by an earlier start (and named when
+    // that start ended).
+    seedsync_transfer::partial::claim(&f.downloads(), "Pack").unwrap();
     std::fs::create_dir(&pack).unwrap();
     std::fs::write(pack.join("a.bin"), b"").unwrap();
     std::fs::write(pack.join("b.bin"), head).unwrap();
+    seedsync_transfer::partial::stamp(&f.downloads(), "Pack").unwrap();
 
     let mut job = f.job("Pack", true);
     let size = BIG_MB * 1024 * 1024;
@@ -806,13 +827,9 @@ async fn a_users_own_file_with_holes_is_left_alone() {
     let mut job = f.job("big.bin", false);
     job.expected_size = Some(BIG_MB * 1024 * 1024);
     job.files = vec![(PathBuf::new(), BIG_MB * 1024 * 1024)];
-    LftpEngine::new(f.config(&s))
-        .start(&job)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
+    // Not SeedSync's: never started on (the supervisor fetches beside it).
+    let err = LftpEngine::new(f.config(&s)).start(&job).await.unwrap_err();
+    assert_eq!(err.kind, K::LocalExists, "{err}");
     assert_eq!(sha256(&own), before, "the user's file was changed");
     assert!(!f.downloads().join("big.bin.lftp-pget-status").exists());
 }
@@ -846,6 +863,97 @@ async fn one_connection_resumes_without_leaving_a_status_file() {
         progress::local_bytes(&f.downloads(), "big.bin", false),
         BIG_MB * 1024 * 1024
     );
+}
+
+/// dot's review: a file the seedbox won't let us read is not "missing"
+/// (that drops it from the queue); it is a permission error, retried.
+#[tokio::test]
+async fn unreadable_remote_file_is_a_permission_error() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let mut c = SshClient::new(s.target());
+    let q = seedsync_remote::ssh::shell_quote(&f.remote_root);
+    sh(
+        &mut c,
+        &format!("cd {q} && head -c 1000 /dev/urandom > locked.bin && chmod 000 locked.bin"),
+    )
+    .await;
+    let err = LftpEngine::new(f.config(&s))
+        .start(&f.job("locked.bin", false))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    sh(&mut c, &format!("chmod 644 {q}/locked.bin")).await;
+    c.close().await;
+    assert_eq!(err.kind, K::RemotePermission, "{err}");
+    assert!(err.kind.is_retryable());
+}
+
+/// A folder resumed with one connection per file: lftp's mirror then
+/// fetches each file with a plain `get -c`, which ignores the status file
+/// an earlier run with more connections left and carries on at the file's
+/// end, over the gaps (seen with lftp 4.9.3, exit 0). The file is cut back
+/// to the part done from the start first, so it comes out exact, with and
+/// without temporary names, and no status file is left behind.
+#[tokio::test]
+async fn a_folder_resumed_with_one_connection_has_no_gaps() {
+    let Some(s) = server() else { return };
+    let f = fixture(&s).await;
+    let engine = LftpEngine::new(f.config(&s));
+    let mut job = f.job("Show S01", true);
+    job.files = vec![
+        (PathBuf::from("e01.mkv"), 300_000),
+        (PathBuf::from("Sub/e02.mkv"), 2_000_000),
+        (PathBuf::from(AWKWARD), 10),
+        (PathBuf::from("empty"), 0),
+    ];
+    // An older file on the seedbox than here: only then does mirror -c
+    // continue a file instead of fetching it whole.
+    let mut c = SshClient::new(s.target());
+    sh(
+        &mut c,
+        &format!(
+            "touch -d 2020-01-01 {}/'Show S01/Sub/e02.mkv'",
+            seedsync_remote::ssh::shell_quote(&f.remote_root)
+        ),
+    )
+    .await;
+    c.close().await;
+    engine.start(&job).await.unwrap().wait().await.unwrap();
+    let e02 = f.downloads().join("Show S01/Sub/e02.mkv");
+    let whole = std::fs::read(&e02).unwrap();
+    for temp in [false, true] {
+        // As a stopped run with 4 connections per file leaves it: the
+        // first chunk done to 600 000, the third written, the second and
+        // fourth not, and lftp's status file saying so.
+        let part = if temp {
+            std::fs::remove_file(&e02).unwrap();
+            f.downloads().join("Show S01/Sub/e02.mkv.lftp")
+        } else {
+            e02.clone()
+        };
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut out = std::fs::File::create(&part).unwrap();
+            out.write_all(&whole[..600_000]).unwrap();
+            out.seek(SeekFrom::Start(1_000_000)).unwrap();
+            out.write_all(&whole[1_000_000..1_600_000]).unwrap();
+        }
+        let status = seedsync_transfer::partial::status_path(&part);
+        std::fs::write(
+            &status,
+            "size=2000000\n0.pos=600000\n0.limit=1000000\n1.pos=1600000\n1.limit=2000000\n",
+        )
+        .unwrap();
+        let mut one = job.clone();
+        one.connections_per_file = 1;
+        one.use_temp_file = temp;
+        engine.start(&one).await.unwrap().wait().await.unwrap();
+        f.assert_matches("Show S01");
+        assert!(!status.exists(), "temp={temp}: status file left behind");
+    }
 }
 
 /// Stops a folder with several connections per file, then resumes it under
