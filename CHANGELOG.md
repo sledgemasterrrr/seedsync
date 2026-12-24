@@ -90,6 +90,17 @@ SeedSync never overwrites or deletes a file it didn't download.
   put that file back as `seedsync.db` (delete `seedsync.db-wal` and
   `seedsync.db-shm`). If the copy can't be saved, nothing is upgraded and
   SeedSync says why.
+- **The built-in SFTP downloader is no longer held back by the disk.** It
+  left flushing the file to disk until the last byte had arrived, so a large
+  file could spend as long on that as on the download. It now flushes while
+  it downloads.
+- **The built-in SFTP downloader stays within the connection limit.** Its
+  checks before and after each file could open extra connections.
+- **A disk error during a download is never missed.** The built-in
+  downloader ends the download with a clear error, and the queue tries again
+  later from the last part known to be safe. Stopping a download also waits
+  for disk work still running, which is kept short: at most 256 MB per
+  download is waiting for a slow disk at any time.
 - **Seedbox permission errors are retried** instead of being dropped.
 - **SSH key login works with lftp** using the same key files as the scan,
   including when the container runs as root (`PUID=0`).

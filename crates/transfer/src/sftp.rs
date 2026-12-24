@@ -34,10 +34,12 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 /// Settings for the native engine.
@@ -166,10 +168,10 @@ impl SftpTransfer {
 
 impl Drop for SftpTransfer {
     fn drop(&mut self) {
-        // Dropped without waiting: stop it, keeping what's on disk.
-        if let Some(task) = self.task.take() {
+        // Dropped without waiting: stop it, keeping what's on disk. Not
+        // aborted, so that it still ends its disk work in order.
+        if self.task.is_some() {
             self.stop.stop();
-            task.abort();
         }
     }
 }
@@ -210,7 +212,14 @@ fn from_local(path: &Path, e: &std::io::Error) -> TransferError {
         Some(28 | 122) => TransferErrorKind::DiskFull,
         // EACCES, EPERM, EROFS
         Some(13 | 1 | 30) => TransferErrorKind::LocalPermission,
-        _ => TransferErrorKind::Temporary,
+        // Never retried in place like network trouble: a disk that lost one
+        // write has to be reported, even if the next try works.
+        _ => {
+            return err(
+                TransferErrorKind::LocalDisk,
+                format!("disk error on {}: {e}", path.display()),
+            );
+        }
     };
     err(kind, format!("{}: {e}", path.display()))
 }
@@ -275,6 +284,7 @@ struct Pool {
     config: Arc<SftpConfig>,
     permits: Arc<Semaphore>,
     idle: Mutex<Vec<Conn>>,
+    disk: DiskWork,
 }
 
 impl Pool {
@@ -283,7 +293,19 @@ impl Pool {
             config,
             permits: Arc::new(Semaphore::new(limit.max(1))),
             idle: Mutex::new(Vec::new()),
+            disk: DiskWork::new(),
         }
+    }
+
+    /// Leave to hold one connection. Whoever has one takes an idle connection
+    /// before opening another, and puts it back or closes it before letting
+    /// go, so the job never has more open than its limit.
+    async fn permit(&self) -> Result<OwnedSemaphorePermit, TransferError> {
+        self.permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| err(TransferErrorKind::Stopped, "stopped"))
     }
 
     fn take_idle(&self) -> Option<Conn> {
@@ -333,6 +355,10 @@ async fn run_job(
         r = run_items(&pool, &job, remote.as_bytes(), &local, per_file, files_at_once, stop.clone()) => r,
         _ = stop.wait_for(|s| *s) => Err(err(TransferErrorKind::Stopped, "stopped")),
     };
+    // A flush can take seconds on a slow disk. Once this job reports its end,
+    // nothing of it may still write: the files may be deleted or started
+    // again right after.
+    pool.disk.finish().await;
     pool.close_all().await;
     match &result {
         Ok(()) => info!(name = %job.name, engine = "native", "transfer finished"),
@@ -363,8 +389,9 @@ async fn run_items(
     stop: watch::Receiver<bool>,
 ) -> Result<(), TransferError> {
     let items = {
+        let _permit = pool.permit().await?;
         let mut conn = connect_with_retries(pool, &stop).await?;
-        let listed = list(&conn, remote, local, job.is_dir).await;
+        let listed = list(&conn, &pool.disk, remote, local, job.is_dir).await;
         match listed {
             Ok(items) => {
                 pool.put_back(conn);
@@ -487,6 +514,7 @@ fn safe_child(name: &[u8]) -> bool {
 /// local folders are created on the way, empty ones too).
 async fn list(
     conn: &Conn,
+    disk: &DiskWork,
     remote: &[u8],
     local: &Path,
     is_dir: bool,
@@ -516,7 +544,8 @@ async fn list(
     let mut dirs = VecDeque::from([(remote.to_vec(), local.to_path_buf())]);
     while let Some((rdir, ldir)) = dirs.pop_front() {
         let shown = String::from_utf8_lossy(&rdir).into_owned();
-        tokio::fs::create_dir_all(&ldir)
+        let dir = ldir.clone();
+        disk.run(move || std::fs::create_dir_all(dir))
             .await
             .map_err(|e| from_local(&ldir, &e))?;
         for (name, attrs) in read_dir(conn, &rdir)
@@ -737,17 +766,11 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 /// Saves the status file atomically: a reader never sees half of it. The
 /// temporary name also ends in the status suffix, so scans hide it.
 ///
-/// The data in `file` is flushed to disk first, and the record itself is
+/// The caller flushes the downloaded data first, and the record itself is
 /// written whole before it replaces the old one, so after a crash or power
 /// loss the record never claims bytes that didn't reach the disk.
-fn save_status(
-    file: &std::fs::File,
-    status: &Path,
-    size: u64,
-    missing: &[Span],
-) -> std::io::Result<()> {
+fn save_status(status: &Path, size: u64, missing: &[Span]) -> std::io::Result<()> {
     use std::io::Write;
-    file.sync_data()?;
     let name = status.file_name().unwrap_or_default().to_string_lossy();
     let tmp = status.with_file_name(format!(".seedsync-tmp-{name}"));
     let mut out = std::fs::File::create(&tmp)?;
@@ -756,12 +779,24 @@ fn save_status(
     drop(out);
     std::fs::rename(&tmp, status)?;
     // The rename itself survives a crash only once the folder is synced.
-    if let Some(dir) = status.parent()
-        && let Ok(d) = std::fs::File::open(dir)
-    {
-        let _ = d.sync_all();
+    match status.parent().map(|d| std::fs::File::open(d)?.sync_all()) {
+        Some(Err(e)) if is_io_error(&e) => Err(e),
+        // Some file systems can't sync a folder. The older record is still
+        // right if this one doesn't survive.
+        Some(Err(e)) => {
+            debug!(error = %e, "could not sync the folder of the progress file");
+            Ok(())
+        }
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+const EIO: i32 = 5;
+
+/// True if the disk itself failed, as opposed to a full disk, permissions or
+/// something the file system doesn't support.
+fn is_io_error(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(EIO)
 }
 
 /// Which seedbox file a partial download belongs to: its size and date.
@@ -949,6 +984,7 @@ async fn same_bytes(
     ranges: &[Span],
     stop: &watch::Receiver<bool>,
 ) -> Result<bool, TransferError> {
+    let _permit = pool.permit().await?;
     let mut attempt = 0;
     loop {
         let conn = connect_with_retries(pool, stop).await?;
@@ -1053,6 +1089,7 @@ async fn still_same_source(
     stop: &watch::Receiver<bool>,
 ) -> Result<bool, TransferError> {
     let shown = String::from_utf8_lossy(&item.remote).into_owned();
+    let _permit = pool.permit().await?;
     let mut attempt = 0;
     loop {
         let conn = connect_with_retries(pool, stop).await?;
@@ -1075,6 +1112,171 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(f)
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
+/// The disk work of one job, so that the end of the job can wait for it.
+/// Dropping a future doesn't stop a write or flush that already runs on a
+/// blocking thread.
+#[derive(Debug)]
+struct DiskWork {
+    running: Arc<Semaphore>,
+    /// Room for data written but not flushed yet, in KiB; see [`Unflushed`].
+    room: Arc<Semaphore>,
+}
+
+impl DiskWork {
+    /// Far more than the job's tasks ever run at once.
+    const SLOTS: u32 = 1 << 16;
+
+    /// Most data a job may have written but not flushed. When the network is
+    /// faster than the disk, each flush would otherwise leave more behind for
+    /// the next one, up to a good part of the memory, and Stop and the end of
+    /// the download would wait minutes for it.
+    const MAX_UNFLUSHED_KIB: usize = 256 * 1024;
+
+    fn new() -> Self {
+        Self::with_room(Self::MAX_UNFLUSHED_KIB)
+    }
+
+    fn with_room(kib: usize) -> Self {
+        Self {
+            running: Arc::new(Semaphore::new(Self::SLOTS as usize)),
+            room: Arc::new(Semaphore::new(kib)),
+        }
+    }
+
+    /// Runs `f` on a blocking thread. Refused once the job has ended.
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        let slot = self
+            .running
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| std::io::Error::other("the download has ended"))?;
+        blocking(move || {
+            let result = f();
+            drop(slot);
+            result
+        })
+        .await
+    }
+
+    /// Waits for everything still running and refuses anything new.
+    async fn finish(&self) {
+        let _all = self.running.acquire_many(Self::SLOTS).await;
+        self.running.close();
+    }
+}
+
+/// One file's share of the job's room for unflushed data.
+#[derive(Debug)]
+struct Unflushed {
+    room: Arc<Semaphore>,
+    kib: AtomicUsize,
+    /// Told when there is enough for a flush before the next tick.
+    enough: Notify,
+}
+
+impl Unflushed {
+    /// Big enough that a hard disk isn't kept seeking between small writes.
+    const FLUSH_AT_KIB: usize = 64 * 1024;
+
+    fn new(disk: &DiskWork) -> Self {
+        Self {
+            room: disk.room.clone(),
+            kib: AtomicUsize::new(0),
+            enough: Notify::new(),
+        }
+    }
+
+    /// Waits for room to write `bytes`. Dropping the result gives it back.
+    async fn reserve(&self, bytes: usize) -> std::io::Result<OwnedSemaphorePermit> {
+        let kib = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
+        self.room
+            .clone()
+            .acquire_many_owned(kib)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    /// The reserved bytes are written: they take up room until a flush.
+    fn written(&self, reserved: OwnedSemaphorePermit) {
+        let kib = reserved.num_permits();
+        reserved.forget();
+        let before = self.kib.fetch_add(kib, Ordering::SeqCst);
+        if before < Self::FLUSH_AT_KIB && before + kib >= Self::FLUSH_AT_KIB {
+            self.enough.notify_one();
+        }
+    }
+
+    /// Runs `flush` and gives back the room of what was written before it.
+    fn flushed<T>(&self, flush: impl FnOnce() -> T) -> T {
+        let kib = self.kib.swap(0, Ordering::SeqCst);
+        let result = flush();
+        self.room.add_permits(kib);
+        result
+    }
+}
+
+impl Drop for Unflushed {
+    fn drop(&mut self) {
+        self.room.add_permits(self.kib.load(Ordering::SeqCst));
+    }
+}
+
+/// Saves how far a download is, flushing its data to disk first.
+///
+/// Flushing while the download runs matters for speed too: left to the end,
+/// the whole file can still be in memory then, and the disk only starts
+/// working when the network is done.
+#[derive(Debug)]
+struct Checkpoint {
+    file: Arc<std::fs::File>,
+    status: PathBuf,
+    size: u64,
+    /// The error of a failed flush. Linux reports a lost write only once per
+    /// open file, so later flushes of it would wrongly succeed.
+    failed: Mutex<Option<i32>>,
+    unflushed: Arc<Unflushed>,
+    /// A record that can't be saved is reported once, not every second.
+    warned: AtomicBool,
+}
+
+impl Checkpoint {
+    /// Flushes the data written so far. After one failure, always fails.
+    fn flush(&self) -> std::io::Result<()> {
+        let mut failed = self
+            .failed
+            .lock()
+            .map_err(|_| std::io::Error::other("internal lock poisoned"))?;
+        if let Some(code) = *failed {
+            return Err(std::io::Error::from_raw_os_error(code));
+        }
+        self.unflushed
+            .flushed(|| self.file.sync_data())
+            .inspect_err(|e| *failed = Some(e.raw_os_error().unwrap_or(EIO)))
+    }
+
+    /// Records `missing`, which must have been read before this call so that
+    /// everything it leaves out is covered by the flush. Fails when the disk
+    /// does; the last good record then stays.
+    fn save(&self, missing: &[Span]) -> std::io::Result<()> {
+        self.flush()?;
+        match save_status(&self.status, self.size, missing) {
+            Err(e) if is_io_error(&e) => Err(e),
+            Err(e) => {
+                // The older record is still right, only less far.
+                if !self.warned.swap(true, Ordering::Relaxed) {
+                    warn!(file = %self.status.display(), error = %e, "can't save the download's progress; a restart would fetch more again");
+                }
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+    }
 }
 
 async fn fetch_file(
@@ -1119,7 +1321,9 @@ async fn fetch_file(
         mut missing,
         mut restart,
         trusted,
-    } = blocking(move || resume_point(&part2, &status2, source))
+    } = pool
+        .disk
+        .run(move || resume_point(&part2, &status2, source))
         .await
         .map_err(|e| from_local(&part, &e))?;
     missing.retain(|s| s.left() > 0);
@@ -1136,26 +1340,29 @@ async fn fetch_file(
         }
     }
     let (part2, status2, source2) = (part.clone(), status.clone(), source_file.clone());
-    let file = blocking(move || {
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&part2)?;
-        if restart {
-            f.set_len(0)?;
-            remove_if_there(&status2)?;
-        }
-        if !missing.is_empty() {
-            // Recorded before any byte is written, so a resume can always
-            // tell which seedbox file these bytes came from.
-            save_source(&source2, source)?;
-            save_status(&f, &status2, size, &missing)?;
-        }
-        Ok((Arc::new(f), missing))
-    })
-    .await
-    .map_err(|e| from_local(&part, &e));
+    let file = pool
+        .disk
+        .run(move || {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&part2)?;
+            if restart {
+                f.set_len(0)?;
+                remove_if_there(&status2)?;
+            }
+            if !missing.is_empty() {
+                // Recorded before any byte is written, so a resume can always
+                // tell which seedbox file these bytes came from.
+                save_source(&source2, source)?;
+                f.sync_data()?;
+                save_status(&status2, size, &missing)?;
+            }
+            Ok((Arc::new(f), missing))
+        })
+        .await
+        .map_err(|e| from_local(&part, &e));
     let (file, missing) = file?;
 
     if !missing.is_empty() {
@@ -1176,28 +1383,42 @@ async fn fetch_file(
             file: file.clone(),
             path: part.clone(),
             plan: plan.clone(),
+            unflushed: Arc::new(Unflushed::new(&pool.disk)),
             in_flight: pool.config.reads_in_flight.max(1),
         });
 
-        // Save progress regularly so the UI and a restart see it.
+        // Flush and save progress regularly, so the UI and a restart see it.
+        // Ends early only when a flush fails.
+        let checkpoint = Arc::new(Checkpoint {
+            file: file.clone(),
+            status: status.clone(),
+            size,
+            failed: Mutex::new(None),
+            unflushed: ctx.unflushed.clone(),
+            warned: AtomicBool::new(false),
+        });
         let (saver_stop, mut saver_rx) = watch::channel(false);
-        let saver = {
-            let (plan, status, every) = (plan.clone(), status.clone(), pool.config.status_every);
-            let file = file.clone();
+        let mut saver = {
+            let (pool, plan, checkpoint) = (pool.clone(), plan.clone(), checkpoint.clone());
+            let every = pool.config.status_every;
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(every);
+                // A flush may take longer than a tick: wait a full one after
+                // it instead of catching up in a burst.
+                tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
                 tick.tick().await;
                 loop {
                     tokio::select! {
                         _ = tick.tick() => {}
-                        _ = saver_rx.changed() => break,
+                        _ = checkpoint.unflushed.enough.notified() => {}
+                        _ = saver_rx.changed() => return Ok(()),
                     }
                     let missing = plan.lock().map(|p| p.missing()).unwrap_or_default();
                     if missing.is_empty() {
-                        break;
+                        return Ok(());
                     }
-                    let (status, file) = (status.clone(), file.clone());
-                    let _ = blocking(move || save_status(&file, &status, size, &missing)).await;
+                    let checkpoint = checkpoint.clone();
+                    pool.disk.run(move || checkpoint.save(&missing)).await?;
                 }
             })
         };
@@ -1208,7 +1429,22 @@ async fn fetch_file(
             set.spawn(async move { worker(&pool, &ctx, slot, stop).await });
         }
         let mut result = Ok(());
-        while let Some(done) = set.join_next().await {
+        let mut flushed: Option<std::io::Result<()>> = None;
+        loop {
+            let done = tokio::select! {
+                done = set.join_next() => done,
+                r = &mut saver, if flushed.is_none() => {
+                    let r = r.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                    if r.is_err() {
+                        // Data was lost on its way to the disk: more of it
+                        // won't help.
+                        set.abort_all();
+                    }
+                    flushed = Some(r);
+                    continue;
+                }
+            };
+            let Some(done) = done else { break };
             let r = done.unwrap_or_else(|e| {
                 Err(err(
                     TransferErrorKind::Temporary,
@@ -1226,12 +1462,39 @@ async fn fetch_file(
             }
         }
         let _ = saver_stop.send(true);
-        let _ = saver.await;
+        let flushed = match flushed {
+            Some(r) => r,
+            None => saver
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e))),
+        };
+        // The last good record stays, so a retry fetches again whatever may
+        // not have reached the disk.
+        flushed.map_err(|e| from_local(&part, &e))?;
 
         let missing = plan.lock().map(|p| p.missing()).unwrap_or_default();
-        if !missing.is_empty() {
-            let (status, file) = (status.clone(), file.clone());
-            let _ = blocking(move || save_status(&file, &status, size, &missing)).await;
+        // An error the user has to know about counts even if another
+        // connection fetched that part again before it was told to stop.
+        let fatal = result.as_ref().is_err_and(is_fatal);
+        let arrived = missing.is_empty();
+        // Flushed also when everything arrived: the check below may wait for
+        // a connection, and other files may be waiting for this one's room.
+        let saved = pool
+            .disk
+            .run(move || {
+                if arrived {
+                    checkpoint.flush()
+                } else {
+                    checkpoint.save(&missing)
+                }
+            })
+            .await
+            .map_err(|e| from_local(&part, &e));
+        if fatal {
+            return result;
+        }
+        saved?;
+        if !arrived {
             return Err(result.err().unwrap_or_else(|| {
                 err(
                     TransferErrorKind::Temporary,
@@ -1239,14 +1502,14 @@ async fn fetch_file(
                 )
             }));
         }
-        // Workers that failed after everything arrived don't matter.
+        // Connections lost after everything arrived don't matter.
     }
 
     // The seedbox file must still be the one these bytes came from: if it
     // was replaced or changed while downloading, start again.
     if !still_same_source(pool, item, &stop).await? {
         let source_file = source_file.clone();
-        let _ = blocking(move || remove_if_there(&source_file)).await;
+        let _ = pool.disk.run(move || remove_if_there(&source_file)).await;
         return Err(err(
             TransferErrorKind::Temporary,
             format!("{shown} changed on the seedbox while downloading; it will be fetched again"),
@@ -1255,22 +1518,23 @@ async fn fetch_file(
 
     // Complete: exact size, no status file, the seedbox's date, final name.
     let (local, mtime) = (item.local.clone(), item.mtime);
-    blocking(move || {
-        file.set_len(size)?;
-        if let Some(t) = mtime {
-            let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(t)));
-        }
-        file.sync_all()?;
-        drop(file);
-        remove_if_there(&status)?;
-        if use_temp {
-            std::fs::rename(&part, &local)?;
-        }
-        remove_if_there(&source_file)?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| from_local(&item.local, &e))?;
+    pool.disk
+        .run(move || {
+            file.set_len(size)?;
+            if let Some(t) = mtime {
+                let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(t)));
+            }
+            file.sync_all()?;
+            drop(file);
+            remove_if_there(&status)?;
+            if use_temp {
+                std::fs::rename(&part, &local)?;
+            }
+            remove_if_there(&source_file)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| from_local(&item.local, &e))?;
     debug!(file = %shown, "file complete");
     Ok(())
 }
@@ -1282,6 +1546,7 @@ struct FileCtx {
     file: Arc<std::fs::File>,
     path: PathBuf,
     plan: Arc<Mutex<Plan>>,
+    unflushed: Arc<Unflushed>,
     in_flight: usize,
 }
 
@@ -1308,9 +1573,7 @@ async fn worker(
     let mut conn: Option<Conn> = None;
     // One permit for this connection's whole life keeps the job within its
     // connection limit.
-    let Ok(_permit) = pool.permits.clone().acquire_owned().await else {
-        return Err(err(TransferErrorKind::Stopped, "stopped"));
-    };
+    let _permit = pool.permit().await?;
     let result = loop {
         // Carry on with this slot's range, or take a new one.
         let current = ctx.plan(|p| p.active.get(slot).copied().flatten())?;
@@ -1329,7 +1592,7 @@ async fn worker(
             },
         };
         let before = span.pos;
-        match fetch_span(&c, ctx, slot).await {
+        match fetch_span(&c, &pool.disk, ctx, slot).await {
             Ok(()) => {
                 failures = 0;
                 conn = Some(c);
@@ -1372,7 +1635,12 @@ async fn worker(
 
 /// Fetches the slot's current range, keeping several reads in flight. The
 /// range's end can shrink while this runs (another connection took half).
-async fn fetch_span(conn: &Conn, ctx: &FileCtx, slot: usize) -> Result<(), TransferError> {
+async fn fetch_span(
+    conn: &Conn,
+    disk: &DiskWork,
+    ctx: &FileCtx,
+    slot: usize,
+) -> Result<(), TransferError> {
     let sftp = &conn.sftp;
     let handle: SftpHandle = sftp
         .open(
@@ -1383,13 +1651,14 @@ async fn fetch_span(conn: &Conn, ctx: &FileCtx, slot: usize) -> Result<(), Trans
         .await
         .map_err(|e| from_sftp(&ctx.shown, &e))?
         .handle;
-    let result = fetch_open(conn, ctx, slot, &handle).await;
+    let result = fetch_open(conn, disk, ctx, slot, &handle).await;
     let _ = sftp.close(handle).await;
     result
 }
 
 async fn fetch_open(
     conn: &Conn,
+    disk: &DiskWork,
     ctx: &FileCtx,
     slot: usize,
     handle: &SftpHandle,
@@ -1436,9 +1705,16 @@ async fn fetch_open(
             let (file, path) = (ctx.file.clone(), ctx.path.clone());
             let mut data = data;
             data.truncate(keep);
-            blocking(move || file.write_all_at(&data, offset))
-                .await
-                .map_err(|e| from_local(&path, &e))?;
+            let room = ctx.unflushed.reserve(keep).await;
+            let room = room.map_err(|e| from_local(&path, &e))?;
+            let unflushed = ctx.unflushed.clone();
+            disk.run(move || {
+                file.write_all_at(&data, offset)?;
+                unflushed.written(room);
+                Ok(())
+            })
+            .await
+            .map_err(|e| from_local(&path, &e))?;
             ctx.plan(|p| {
                 if let Some(Some(s)) = p.active.get_mut(slot) {
                     s.pos = s.pos.max(offset + keep as u64);
@@ -1467,6 +1743,92 @@ mod tests {
 
     fn span(pos: u64, limit: u64) -> Span {
         Span { pos, limit }
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_job_waits_for_disk_work_and_refuses_more() {
+        let disk = Arc::new(DiskWork::new());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let task = {
+            let (disk, done) = (disk.clone(), done.clone());
+            tokio::spawn(async move {
+                disk.run(move || {
+                    let _ = started_tx.send(());
+                    std::thread::sleep(Duration::from_millis(300));
+                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            })
+        };
+        started.await.unwrap();
+        // As when Stop drops the download while a flush runs.
+        task.abort();
+        disk.finish().await;
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(disk.run(|| Ok(())).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn unflushed_data_is_capped_and_a_flush_makes_room() {
+        let disk = DiskWork::with_room(100);
+        let (a, b) = (Unflushed::new(&disk), Unflushed::new(&disk));
+        a.written(a.reserve(60 * 1024).await.unwrap());
+        // Rounded up to 1 KiB: 39 left.
+        b.written(b.reserve(1).await.unwrap());
+        let wait = Duration::from_millis(50);
+        assert!(
+            tokio::time::timeout(wait, b.reserve(40 * 1024))
+                .await
+                .is_err(),
+            "wrote past the cap"
+        );
+        // A write that failed gives its room back.
+        drop(b.reserve(39 * 1024).await.unwrap());
+        a.flushed(|| ());
+        b.written(b.reserve(99 * 1024).await.unwrap());
+        assert_eq!(disk.room.available_permits(), 0);
+        // So does a file that ends without a flush.
+        drop(b);
+        assert_eq!(disk.room.available_permits(), 100);
+    }
+
+    #[test]
+    fn disk_errors_end_the_download() {
+        let e = from_local(Path::new("/d/f"), &std::io::Error::from_raw_os_error(EIO));
+        assert_eq!(e.kind, TransferErrorKind::LocalDisk);
+        assert!(is_fatal(&e));
+        assert!(e.message.starts_with("disk error on /d/f: "), "{e}");
+    }
+
+    #[test]
+    fn a_failed_flush_keeps_the_last_good_record_and_stays_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = dir.path().join("f.lftp-pget-status");
+        let path = dir.path().join("f");
+        let checkpoint = |file: std::fs::File| Checkpoint {
+            file: Arc::new(file),
+            status: status.clone(),
+            size: 100,
+            failed: Mutex::new(None),
+            unflushed: Arc::new(Unflushed::new(&DiskWork::new())),
+            warned: AtomicBool::new(false),
+        };
+        let good = checkpoint(std::fs::File::create(&path).unwrap());
+        good.save(&[span(40, 100)]).unwrap();
+        let recorded = std::fs::read_to_string(&status).unwrap();
+        // /dev/null can't be flushed (EINVAL).
+        let bad = checkpoint(std::fs::File::create("/dev/null").unwrap());
+        assert!(bad.save(&[span(80, 100)]).is_err());
+        assert_eq!(std::fs::read_to_string(&status).unwrap(), recorded);
+        // Linux forgets the error once it was reported; the record must not.
+        let bad = Checkpoint {
+            file: good.file.clone(),
+            ..bad
+        };
+        assert!(bad.save(&[span(80, 100)]).is_err());
+        assert_eq!(std::fs::read_to_string(&status).unwrap(), recorded);
     }
 
     #[test]
