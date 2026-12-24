@@ -1131,6 +1131,109 @@ async fn a_stopped_download_shows_its_progress_and_can_be_deleted() {
     h.shutdown().await;
 }
 
+/// dot's seventh review: the same with temporary names on, where a stopped
+/// download is `a.lftp` with its records: Delete local removes all of it
+/// and says so, instead of failing and forgetting whose it was.
+#[tokio::test]
+async fn a_download_stopped_under_a_temporary_name_can_be_deleted() {
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a", 50)]);
+    env.fake.plan("a", &[Plan::Hang, Plan::Hang]);
+    let mut s = settings(&env.local);
+    s.lftp.use_temp_file = true;
+    let h = env.start();
+    h.update_settings(s).await.unwrap();
+    wait_for(&h, "running", |s| s.queue.iter().any(|q| q.running)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while env.fake.started("a") == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    h.command("a", Command::Stop).await.unwrap();
+    wait_for(&h, "stopped", |s| s.queue.is_empty()).await;
+    let fetch = env.local.join(".seedsync-fetch");
+    let part = fetch.join("a.lftp");
+    std::fs::create_dir_all(&fetch).unwrap();
+    seedsync_transfer::partial::claim(&fetch, "a").unwrap();
+    std::fs::write(&part, vec![1u8; 20]).unwrap();
+    for r in seedsync_transfer::partial::records_of(&part) {
+        std::fs::write(r, "size=50\n").unwrap();
+    }
+    wait_for(&h, "shown", |s| {
+        s.files
+            .iter()
+            .any(|f| f.name == "a" && f.local_size.is_some())
+    })
+    .await;
+    h.command("a", Command::DeleteLocal).await.unwrap();
+    let snap = wait_for(&h, "deleted", |s| {
+        s.notices.iter().any(|n| n.text.contains("elete"))
+    })
+    .await;
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text == "Deleted 'a' from this computer"),
+        "{:?}",
+        snap.notices
+    );
+    assert!(!fetch.exists(), "nothing of it may be left");
+    h.shutdown().await;
+}
+
+/// dot's seventh review: while an older version's unfinished download keeps
+/// changing as it is copied, nothing is downloaded that would replace it;
+/// once it is left alone, its last version is copied and continued.
+#[tokio::test]
+async fn an_original_that_keeps_changing_is_waited_for() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let env = Env::new();
+    env.fake.set_remote(vec![file("a.mkv", 1 << 30)]);
+    env.fake.plan("a.mkv", &[Plan::Hang]);
+    let a = env.local.join("a.mkv");
+    std::fs::write(&a, vec![1u8; 32 << 20]).unwrap();
+    std::fs::write(
+        seedsync_transfer::partial::status_path(&a),
+        "size=1073741824\n0.pos=1048576\n0.limit=1073741824\n",
+    )
+    .unwrap();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let (a, stop) = (a.clone(), stop.clone());
+        move || {
+            let mut f = std::fs::OpenOptions::new().append(true).open(a).unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                f.write_all(b"x").unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+    let h = env.start();
+    h.command("a.mkv", Command::Queue).await.ok();
+    wait_for(&h, "tried twice", |s| {
+        s.queue.iter().any(|q| q.name == "a.mkv" && q.attempts >= 2)
+    })
+    .await;
+    assert_eq!(
+        env.fake.started("a.mkv"),
+        0,
+        "downloaded over a moving file"
+    );
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    let last = std::fs::read(&a).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while env.fake.started("a.mkv") == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let copy = env.local.join(".seedsync-fetch/a.mkv");
+    assert!(std::fs::read(copy).unwrap() == last, "the last version");
+    assert!(std::fs::read(&a).unwrap() == last);
+    h.shutdown().await;
+}
+
 /// Switching "Download to a temporary name first" off while a download is
 /// writing to its temporary name: its progress still counts and the
 /// temporary file isn't listed as a file of its own.

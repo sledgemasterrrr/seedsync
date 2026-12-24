@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use seedsync_core::{FileState, Secret, Settings};
+use seedsync_core::{Command, FileState, Secret, Settings};
 use seedsync_remote::SshClient;
 use seedsync_store::Store;
 use seedsync_supervisor::{
@@ -534,4 +534,64 @@ async fn an_older_versions_download_carries_on(temp: bool) {
     assert!(!e.local.join("big.bin.lftp").exists(), "no partial left");
     assert!(!e.local.join(seedsync_core::FETCH_DIR).exists());
     assert!(!e.local.join(seedsync_core::JOBS_DIR).exists());
+}
+
+/// dot's seventh review, on both engines with temporary names on and off:
+/// Stop, then Delete local, removes the partial file with its records and
+/// its claim, and says it did.
+#[tokio::test]
+async fn a_stopped_download_can_be_deleted_on_either_engine() {
+    use seedsync_core::settings::TransferEngine;
+    for engine in [TransferEngine::Lftp, TransferEngine::Native] {
+        for temp in [true, false] {
+            stop_then_delete(engine, temp).await;
+        }
+    }
+}
+
+async fn stop_then_delete(engine: seedsync_core::settings::TransferEngine, temp: bool) {
+    let Some(s) = server() else { return };
+    let when = format!("{engine:?}, temporary names {temp}");
+    let e = env(&s).await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(30);
+    let mut slow = e.settings(&s, "127.0.0.1", proxy.port);
+    slow.lftp.use_temp_file = temp;
+    slow.lftp.transfer_engine = engine;
+    let h = e.start(&slow);
+    wait_for(&h, "downloading with bytes on disk", 60, |snap| {
+        snap.files.iter().any(|f| {
+            f.name == "big.bin"
+                && f.state == FileState::Downloading
+                && f.local_size.unwrap_or(0) > 0
+        })
+    })
+    .await;
+    h.command("big.bin", Command::Stop).await.unwrap();
+    wait_for(&h, "stopped", 30, |snap| {
+        snap.queue.iter().all(|q| q.name != "big.bin")
+    })
+    .await;
+    let fetch = e.local.join(seedsync_core::FETCH_DIR);
+    let part = fetch.join(if temp { "big.bin.lftp" } else { "big.bin" });
+    assert!(part.exists(), "{when}: stopped half way");
+    h.command("big.bin", Command::DeleteLocal).await.unwrap();
+    let snap = wait_for(&h, "deleted", 30, |snap| {
+        snap.notices.iter().any(|n| n.text.contains("elete"))
+    })
+    .await;
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text == "Deleted 'big.bin' from this computer"),
+        "{when}: {:?}",
+        snap.notices
+    );
+    assert!(!part.exists(), "{when}");
+    for r in seedsync_transfer::partial::records_of(&part) {
+        assert!(!r.exists(), "{when}: {}", r.display());
+    }
+    assert!(!seedsync_transfer::partial::claimed(&fetch).contains("big.bin"));
+    assert!(!e.local.join("big.bin").exists());
+    h.shutdown().await;
 }

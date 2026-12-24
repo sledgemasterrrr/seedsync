@@ -341,74 +341,154 @@ fn from_hex(text: &str) -> Option<[u8; 32]> {
 /// Bytes read from each end of a file for [`content_proof`].
 const PROOF_EDGE: u64 = 64 * 1024;
 
+/// What was at `local_dir/name` at one moment: every file of it, and what
+/// is needed to tell later whether it is still the same.
+#[derive(Debug, Clone)]
+pub struct Contents {
+    /// The item's own identity.
+    id: FileId,
+    /// Every file by full path (for a single file also its lftp temp file
+    /// and both engines' records).
+    files: std::collections::BTreeMap<PathBuf, std::fs::Metadata>,
+    /// See [`content_proof`].
+    proof: Option<[u8; 32]>,
+}
+
+impl Contents {
+    /// The file that was at `path`, if there was one.
+    pub fn file(&self, path: &Path) -> Option<&std::fs::Metadata> {
+        self.files.get(path)
+    }
+
+    /// True if `now` is exactly the same: the same files (not only equal
+    /// ones), none written or changed since. For a short time only: a
+    /// remount or Unraid's mover gives files new numbers.
+    pub fn untouched(&self, now: &Contents) -> bool {
+        let version = |m: &std::fs::Metadata| {
+            (
+                (m.dev(), m.ino(), m.len()),
+                (m.mtime(), m.mtime_nsec()),
+                (m.ctime(), m.ctime_nsec()),
+            )
+        };
+        self.id == now.id
+            && self.proof == now.proof
+            && self.files.len() == now.files.len()
+            && self
+                .files
+                .iter()
+                .zip(&now.files)
+                .all(|((p, a), (q, b))| p == q && version(a) == version(b))
+    }
+}
+
+/// Lists what is at `local_dir/name` now. The dates are read before any
+/// byte, so a write in between shows as a difference to a later listing.
+pub fn contents(local_dir: &Path, name: &str) -> io::Result<Contents> {
+    let target = local_dir.join(name);
+    let temp = with_suffix(&target, LFTP_TEMP_SUFFIX);
+    let path = if std::fs::symlink_metadata(&target).is_ok() {
+        target.clone()
+    } else {
+        temp.clone()
+    };
+    let meta = std::fs::symlink_metadata(&path)?;
+    let mut files = std::collections::BTreeMap::new();
+    let proof = if meta.is_dir() {
+        let mut todo = vec![path.clone()];
+        while let Some(dir) = todo.pop() {
+            for e in std::fs::read_dir(&dir)? {
+                let p = e?.path();
+                let m = std::fs::symlink_metadata(&p)?;
+                if m.is_dir() {
+                    todo.push(p);
+                } else {
+                    files.insert(p, m);
+                }
+            }
+        }
+        folder_proof(&path, &files)
+    } else {
+        for data in [&target, &temp] {
+            let [status, source] = records_of(data);
+            for p in [data.clone(), status, source] {
+                match std::fs::symlink_metadata(&p) {
+                    Ok(m) => drop(files.insert(p, m)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        file_proof(&path, &meta)
+    };
+    Ok(Contents {
+        id: file_id(&meta),
+        files,
+        proof,
+    })
+}
+
 /// What `local_dir/name` (or its lftp temp file) holds, independent of
 /// device and inode numbers: for a file its size, modification time and
 /// first and last 64 KiB; for a folder every file in it by path, with its
 /// size and modification time. `None` if it can't be read, and for an
 /// empty folder.
 fn content_proof(local_dir: &Path, name: &str) -> Option<[u8; 32]> {
+    contents(local_dir, name).ok()?.proof
+}
+
+fn hash_stamp(h: &mut sha2::Sha256, m: &std::fs::Metadata) {
+    use sha2::Digest;
+    h.update(m.len().to_le_bytes());
+    let t = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    h.update(t.to_le_bytes());
+}
+
+fn folder_proof(
+    root: &Path,
+    files: &std::collections::BTreeMap<PathBuf, std::fs::Metadata>,
+) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
-    let target = local_dir.join(name);
-    let path = [target.clone(), with_suffix(&target, LFTP_TEMP_SUFFIX)]
-        .into_iter()
-        .find(|p| std::fs::symlink_metadata(p).is_ok())?;
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    let mut h = Sha256::new();
-    let stamp = |h: &mut Sha256, m: &std::fs::Metadata| {
-        h.update(m.len().to_le_bytes());
-        let t = m
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        h.update(t.to_le_bytes());
-    };
-    if meta.is_dir() {
-        h.update(b"dir\0");
-        let mut files = Vec::new();
-        let mut todo = vec![PathBuf::new()];
-        while let Some(rel) = todo.pop() {
-            for e in std::fs::read_dir(path.join(&rel)).ok()? {
-                let e = e.ok()?;
-                let m = std::fs::symlink_metadata(e.path()).ok()?;
-                let r = rel.join(e.file_name());
-                if m.is_dir() {
-                    todo.push(r);
-                } else {
-                    files.push((r, m));
-                }
-            }
-        }
-        // An empty folder proves nothing: anyone could have made it.
-        if files.is_empty() {
-            return None;
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (rel, m) in files {
-            h.update(rel.as_os_str().as_encoded_bytes());
-            h.update(b"\0");
-            stamp(&mut h, &m);
-        }
-    } else {
-        use std::io::{Read, Seek, SeekFrom};
-        h.update(b"file\0");
-        stamp(&mut h, &meta);
-        let mut f = File::open(&path).ok()?;
-        let len = meta.len();
-        let mut buf = Vec::new();
-        Read::by_ref(&mut f)
-            .take(PROOF_EDGE)
-            .read_to_end(&mut buf)
-            .ok()?;
-        if len > PROOF_EDGE {
-            f.seek(SeekFrom::Start(
-                len.saturating_sub(PROOF_EDGE).max(PROOF_EDGE),
-            ))
-            .ok()?;
-            f.take(PROOF_EDGE).read_to_end(&mut buf).ok()?;
-        }
-        h.update(&buf);
+    // An empty folder proves nothing: anyone could have made it.
+    if files.is_empty() {
+        return None;
     }
+    let mut h = Sha256::new();
+    h.update(b"dir\0");
+    for (path, m) in files {
+        let rel = path.strip_prefix(root).ok()?;
+        h.update(rel.as_os_str().as_encoded_bytes());
+        h.update(b"\0");
+        hash_stamp(&mut h, m);
+    }
+    Some(h.finalize().into())
+}
+
+fn file_proof(path: &Path, meta: &std::fs::Metadata) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    let mut h = Sha256::new();
+    h.update(b"file\0");
+    hash_stamp(&mut h, meta);
+    let mut f = File::open(path).ok()?;
+    let len = meta.len();
+    let mut buf = Vec::new();
+    Read::by_ref(&mut f)
+        .take(PROOF_EDGE)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if len > PROOF_EDGE {
+        f.seek(SeekFrom::Start(
+            len.saturating_sub(PROOF_EDGE).max(PROOF_EDGE),
+        ))
+        .ok()?;
+        f.take(PROOF_EDGE).read_to_end(&mut buf).ok()?;
+    }
+    h.update(&buf);
     Some(h.finalize().into())
 }
 
@@ -426,22 +506,27 @@ pub fn stamp(local_dir: &Path, name: &str) -> io::Result<()> {
             adopted, copied, ..
         } => (adopted, copied),
     };
+    // What was there when it was copied stays written down as it was.
+    if copied {
+        return Ok(());
+    }
     // Outside SeedSync's own fetch folder, a marker naming another file
     // than the one there now is never moved over to it: that file isn't
     // SeedSync's, and stays so.
     if !in_fetch_folder(local_dir) && ownership(local_dir, name, false) == Ownership::No {
         return Ok(());
     }
-    write_stamp(local_dir, name, adopted, copied)
+    write_stamp(local_dir, name, adopted)
 }
 
 /// Notes that `local_dir/name`, only probably SeedSync's, was copied into
-/// the fetch folder to be continued there, so it isn't copied again (a copy
-/// that came out wrong is fetched afresh). Only the marker is written; the
-/// file stays as it is, and stays only probably SeedSync's.
-pub fn mark_copied(local_dir: &Path, name: &str) -> io::Result<()> {
+/// the fetch folder to be continued there (or can't be), so it isn't copied
+/// again. `was` is what was there before the first byte was copied: only
+/// that version may ever be replaced (see [`copied`]). Only the marker is
+/// written; the file stays as it is, and stays only probably SeedSync's.
+pub fn mark_copied(local_dir: &Path, name: &str, was: &Contents) -> io::Result<()> {
     std::fs::create_dir_all(local_dir.join(seedsync_core::JOBS_DIR))?;
-    write_stamp(local_dir, name, true, true)
+    write_marker(local_dir, name, was.id, was.proof, true, true)
 }
 
 /// True if [`mark_copied`] noted `local_dir/name`, and it is still that
@@ -453,28 +538,59 @@ pub fn was_copied(local_dir: &Path, name: &str, is_dir: bool) -> bool {
     ) && ownership(local_dir, name, is_dir) != Ownership::No
 }
 
-/// True if `local_dir/name` was copied into the fetch folder (see
-/// [`mark_copied`]) and has been changed since: what is there now is a
-/// version SeedSync never saw, so it is kept rather than replaced.
-pub fn changed_since_copied(local_dir: &Path, name: &str) -> bool {
-    match read_marker(local_dir, name) {
-        Marker::Stamped {
-            copied: true,
-            stamp,
-            ..
-        } => stamp
-            .proof
-            .is_none_or(|p| content_proof(local_dir, name) != Some(p)),
-        _ => false,
+/// What became of an unfinished download that was copied into the fetch
+/// folder (see [`mark_copied`]).
+#[derive(Debug, Clone)]
+pub enum Copied {
+    /// It never was, or nothing is there any more.
+    No,
+    /// It is as it was before it was copied: these files, and no others.
+    Unchanged(Contents),
+    /// Changed since: what is there now is a version SeedSync never saw,
+    /// so it is kept rather than replaced.
+    Changed,
+}
+
+/// See [`Copied`]. What can't be read counts as changed.
+pub fn copied(local_dir: &Path, name: &str) -> Copied {
+    let Marker::Stamped {
+        copied: true,
+        stamp,
+        ..
+    } = read_marker(local_dir, name)
+    else {
+        return Copied::No;
+    };
+    match contents(local_dir, name) {
+        Ok(now) if stamp.proof.is_some() && stamp.proof == now.proof => Copied::Unchanged(now),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !exists(local_dir, name) => Copied::No,
+        _ => Copied::Changed,
     }
 }
 
+/// True for [`Copied::Changed`].
+pub fn changed_since_copied(local_dir: &Path, name: &str) -> bool {
+    matches!(copied(local_dir, name), Copied::Changed)
+}
+
 /// Writes the marker of `local_dir/name` naming the file there now.
-fn write_stamp(local_dir: &Path, name: &str, adopted: bool, copied: bool) -> io::Result<()> {
-    let Some((dev, ino, born)) = identity(local_dir, name) else {
+fn write_stamp(local_dir: &Path, name: &str, adopted: bool) -> io::Result<()> {
+    let Some(id) = identity(local_dir, name) else {
         return Ok(());
     };
-    let proof = content_proof(local_dir, name)
+    let proof = content_proof(local_dir, name);
+    write_marker(local_dir, name, id, proof, adopted, false)
+}
+
+fn write_marker(
+    local_dir: &Path,
+    name: &str,
+    (dev, ino, born): FileId,
+    proof: Option<[u8; 32]>,
+    adopted: bool,
+    copied: bool,
+) -> io::Result<()> {
+    let proof = proof
         .map(|p| format!("proof {}\n", to_hex(&p)))
         .unwrap_or_default();
     let path = marker(local_dir, name);
@@ -557,7 +673,7 @@ pub fn take(local_dir: &Path, name: &str, is_dir: bool) -> io::Result<Result<(),
             if matches!(read_marker(local_dir, name), Marker::None) {
                 claim(local_dir, name)?;
             }
-            write_stamp(local_dir, name, true, false)?;
+            write_stamp(local_dir, name, true)?;
             Ok(Ok(()))
         }
         Ownership::No => Ok(Err(NotOurs(name.to_owned()))),
@@ -572,7 +688,7 @@ pub fn take(local_dir: &Path, name: &str, is_dir: bool) -> io::Result<Result<(),
 pub(crate) fn name_if_unnamed(local_dir: &Path, name: &str) {
     if matches!(read_marker(local_dir, name), Marker::Empty)
         && exists(local_dir, name)
-        && let Err(e) = write_stamp(local_dir, name, false, false)
+        && let Err(e) = write_stamp(local_dir, name, false)
     {
         tracing::warn!(%name, error = %e, "could not record which file the download is");
     }

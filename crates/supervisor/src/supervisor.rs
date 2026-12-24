@@ -2019,28 +2019,24 @@ impl<F: BackendFactory> Supervisor<F> {
         let name = name.to_owned();
         info!(%name, "deleting local copy");
         let owned_name = name.clone();
+        let temp_names = self.settings.lftp.use_temp_file;
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 // SeedSync's own leftovers of it go too: a copy being
                 // fetched beside it and the download records.
-                let fetch = fetch::fetch_dir(&local_dir);
-                let fetching = std::fs::symlink_metadata(fetch.join(&owned_name)).is_ok();
                 // A swap left half-way is given up; what it replaced stays.
                 fetch::drop_swap(&local_dir, &owned_name)?;
-                for p in [
-                    fetch.join(&owned_name),
-                    seedsync_transfer::partial::status_path(&fetch.join(&owned_name)),
-                ] {
-                    remove_any(&p)?;
-                }
-                fetch::finish(&fetch, &owned_name)?;
+                let fetching = fetch::remove_fetched(&local_dir, &owned_name)?;
                 seedsync_transfer::partial::release(&local_dir, &owned_name)?;
-                remove_any(&seedsync_transfer::partial::status_path(&path))?;
+                fetch::remove_any(&seedsync_transfer::partial::status_path(&path))?;
                 // symlink_metadata: a link is removed itself, never followed.
                 let meta = match std::fs::symlink_metadata(&path) {
-                    // Only the download under way was here.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && fetching => {
-                        return Ok(());
+                    // Only the download under way was here, or what an
+                    // older version left under lftp's temporary name.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let partial =
+                            fetch::remove_lftp_partial(&local_dir, &owned_name, temp_names)?;
+                        return if fetching || partial { Ok(()) } else { Err(e) };
                     }
                     other => other?,
                 };
@@ -2592,17 +2588,6 @@ async fn checked_files<L: RemoteLister>(
     })
 }
 
-/// Removes a file or folder if it is there; links are removed, not
-/// followed.
-fn remove_any(path: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 /// Runs blocking file work off the async threads; an error becomes a
 /// transfer error starting with `what`.
 async fn off_thread<T: Send + 'static>(
@@ -2790,14 +2775,25 @@ async fn download<E: Engine, L: RemoteLister>(
             ));
         }
         match copied {
-            Ok(Ok(())) => {
+            Ok(Ok(fetch::Seeded::Copied)) => {
                 info!(name = %job.name, "continuing a copy of the unfinished download in the fetch folder")
             }
-            Ok(Err(e)) => {
+            Ok(Ok(fetch::Seeded::Afresh(e))) => {
                 warn!(name = %job.name, error = %e, "could not copy the unfinished download; downloading it afresh beside it")
             }
+            // Nobody could tell later which version of it was there, so
+            // nothing is downloaded that would replace it: tried again.
+            Ok(Err(e)) => {
+                return Err(TransferError::new(
+                    TransferErrorKind::Temporary,
+                    format!("could not copy the unfinished download to carry on: {e}"),
+                ));
+            }
             Err(e) => {
-                warn!(name = %job.name, error = %e, "could not copy the unfinished download; downloading it afresh beside it")
+                return Err(TransferError::new(
+                    TransferErrorKind::Temporary,
+                    format!("could not copy the unfinished download to carry on: {e}"),
+                ));
             }
         }
     }
@@ -2848,7 +2844,7 @@ async fn download<E: Engine, L: RemoteLister>(
     let temp_names = job.use_temp_file;
     // Moves the checked files into the download folder, each with the
     // checksum it was checked with.
-    let swap = |sums: Vec<(PathBuf, [u8; 32])>| {
+    let swap = |sums: Vec<(PathBuf, [u8; 32])>, over: fetch::Over| {
         let root = dir.join(&name);
         let verified: Vec<(PathBuf, [u8; 32])> = sums
             .into_iter()
@@ -2861,7 +2857,7 @@ async fn download<E: Engine, L: RemoteLister>(
         let (ld, item) = (local_dir.clone(), name.clone());
         off_thread(
             "could not move the checked download into place",
-            move || fetch::swap_in(&ld, &item, &verified, temp_names),
+            move || fetch::swap_in(&ld, &item, &verified, temp_names, over),
         )
     };
     // An unfinished download continued from a copy, changed in the
@@ -2875,27 +2871,33 @@ async fn download<E: Engine, L: RemoteLister>(
         })
         .await?
     };
+    // Lets the new copy go; what is in the download folder stays, and from
+    // now on it is a file like any other there.
+    let keep_theirs = || {
+        let (root, item) = (local_dir.clone(), name.clone());
+        blocking(
+            "could not remove the new copy",
+            Box::new(move || {
+                fetch::drop_staged(&root, &item)?;
+                seedsync_transfer::partial::release(&root, &item)
+            }),
+        )
+    };
+    let changed_here = || {
+        Done::Kept(
+            "the unfinished download here was changed after SeedSync copied it to carry on, \
+             so it was kept and the new copy let go; queue it again to replace it"
+                .to_owned(),
+        )
+    };
     if edited
         && !matches!(
             checked,
             verify::Checked::Differs(_) | verify::Checked::Changed(_)
         )
     {
-        let (root, item) = (local_dir.clone(), name.clone());
-        blocking(
-            "could not remove the new copy",
-            Box::new(move || {
-                fetch::drop_staged(&root, &item)?;
-                // From now on it is a file like any other here.
-                seedsync_transfer::partial::release(&root, &item)
-            }),
-        )
-        .await?;
-        return Ok(Done::Kept(
-            "the unfinished download here was changed after SeedSync copied it to carry on, \
-             so it was kept and the new copy let go; queue it again to replace it"
-                .to_owned(),
-        ));
+        keep_theirs().await?;
+        return Ok(changed_here());
     }
     match checked {
         verify::Checked::Same { copy, sums, .. } => {
@@ -2904,11 +2906,16 @@ async fn download<E: Engine, L: RemoteLister>(
             let here = scan_here(dir.clone()).await;
             let copy = verify::with_trees(copy, remote, here.as_ref());
             placing(Some(copy)).await;
-            let changed = swap(sums).await?;
-            if !changed.is_empty() {
-                return Ok(Done::Kept(changed_after_placing(&changed)));
+            match swap(sums, fetch::Over::SameName).await? {
+                fetch::Swapped::Done(changed) if changed.is_empty() => Ok(Done::Checked(copy)),
+                fetch::Swapped::Done(changed) => Ok(Done::Kept(changed_after_placing(&changed))),
+                // Changed since the look above.
+                fetch::Swapped::InTheWay(what) => {
+                    info!(name = %job.name, there = %what.display(), "changed just before it was to be replaced; kept");
+                    keep_theirs().await?;
+                    Ok(changed_here())
+                }
             }
-            Ok(Done::Checked(copy))
         }
         verify::Checked::Unchecked(why) => {
             // A copy that couldn't be checked never replaces anything:
@@ -2920,16 +2927,14 @@ async fn download<E: Engine, L: RemoteLister>(
                 Ok(fetch::nothing_in_the_way(&root, &item, is_dir))
             })
             .await?;
-            if !free {
-                let (root, item) = (local_dir.clone(), name.clone());
-                blocking(
-                    "could not remove the unchecked download",
-                    Box::new(move || fetch::drop_staged(&root, &item)),
-                )
-                .await?;
-                return Ok(Done::Kept(format!(
+            let kept = |why: String| {
+                Done::Kept(format!(
                     "couldn't check the new copy against the seedbox ({why}), so the copy that was already here was kept"
-                )));
+                ))
+            };
+            if !free {
+                keep_theirs().await?;
+                return Ok(kept(why));
             }
             placing(None).await;
             let (d, item) = (dir.clone(), name.clone());
@@ -2937,11 +2942,18 @@ async fn download<E: Engine, L: RemoteLister>(
                 fetch::sums_of(&d, &item)
             })
             .await?;
-            let changed = swap(sums).await?;
-            if !changed.is_empty() {
-                return Ok(Done::Kept(changed_after_placing(&changed)));
+            // Reading the download can take minutes. Anything that arrived
+            // or changed in the download folder meanwhile is seen here and
+            // stays.
+            match swap(sums, fetch::Over::Nothing).await? {
+                fetch::Swapped::Done(changed) if changed.is_empty() => Ok(Done::Unchecked(why)),
+                fetch::Swapped::Done(changed) => Ok(Done::Kept(changed_after_placing(&changed))),
+                fetch::Swapped::InTheWay(what) => {
+                    info!(name = %job.name, there = %what.display(), "arrived while the unchecked copy was read; kept");
+                    keep_theirs().await?;
+                    Ok(kept(why))
+                }
             }
-            Ok(Done::Unchecked(why))
         }
         verify::Checked::Differs(files) => {
             let count = files.len();

@@ -40,9 +40,9 @@ SeedSync never overwrites or deletes a file it didn't download.
   it downloads. Apps watching the folder only ever see finished files.
   The new copy goes into place only once it has been checked, and only
   the files that were checked are moved. A copy that couldn't be checked
-  goes into place only if nothing is in its way; otherwise what is there
-  is kept (and the new copy doesn't count as downloaded). Before the
-  first move, a list of every move is saved to disk. If moving stops part
+  goes into place only if nothing is in its way, also nothing that
+  arrived a moment ago; otherwise what is there is kept (and the new copy
+  doesn't count as downloaded). Before the first move, a list of every move is saved to disk. If moving stops part
   way (an error, a crash, a power cut), nothing is put back or
   overwritten: every file is kept, the message says where, and the next
   try finishes from the list. Old files are let go only once every new
@@ -54,9 +54,13 @@ SeedSync never overwrites or deletes a file it didn't download.
   dates kept, and continued there. Stop ends that copy at once, a copy
   cut off by a crash is removed at the next start, and if the original
   changes during the copy or after it, that version is kept rather than
-  replaced. A `.lftp` file is only replaced as an old partial when
-  temporary names are on and lftp's record of it is next to it; any
-  other file with that ending is left alone.
+  replaced: SeedSync notes what was there before it copies the first byte
+  and replaces only exactly that. If it changes while it is copied, the
+  copy is tried again later. A `.lftp` file is only replaced as an old
+  partial when temporary names are on and lftp's record of it is next to
+  it; any other file with that ending is left alone.
+- **A stopped download can be deleted with temporary names on.** Delete
+  local also removes the `.lftp` file and its records.
 - **Folders holding the only copy of a file are kept.** Deleting an item
   or extracting over a folder stops with a message if old files a
   download replaced are still kept inside it.

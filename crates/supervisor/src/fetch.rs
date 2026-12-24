@@ -56,23 +56,26 @@ const SEEDS_DIR: &str = ".seedsync-seeds";
 /// moved in, data before records, so a stop leaves nothing or a copy the
 /// engines can continue. Blocking; reads the whole item.
 ///
-/// On an error (a full disk, a stop, or the original changing while it is
-/// copied) nothing is in the fetch folder, or only a copy SeedSync owns
-/// there; the download then starts there afresh (or, after a stop, waits).
-/// `stopped` is asked between every MiB copied.
+/// What is there is listed before the first byte is copied and again after
+/// the last one. Only that version may be replaced later, so it is written
+/// down before the copy (or a fresh download) goes on. An error means that
+/// nothing may go on now: a stop, the original changing while it is copied,
+/// or no way to write down what was there. `stopped` is asked between every
+/// MiB copied.
 pub(crate) fn seed(
     local_dir: &Path,
     name: &str,
     is_dir: bool,
     stopped: Stopped<'_>,
-) -> io::Result<()> {
+) -> io::Result<Seeded> {
     let fetch = fetch_dir(local_dir);
-    std::fs::create_dir_all(&fetch)?;
     // One folder per item: several downloads start at once.
     let aside = fetch.join(SEEDS_DIR).join(name);
-    remove_if_there(&aside)?;
-    std::fs::create_dir_all(&aside)?;
-    let result = (|| {
+    let before = partial::contents(local_dir, name)?;
+    let copied: io::Result<Vec<std::ffi::OsString>> = (|| {
+        std::fs::create_dir_all(&fetch)?;
+        remove_if_there(&aside)?;
+        std::fs::create_dir_all(&aside)?;
         // Names in the download folder, data first.
         let mut names: Vec<std::ffi::OsString> = Vec::new();
         let src = local_dir.join(name);
@@ -105,19 +108,52 @@ pub(crate) fn seed(
             names.extend(records);
         }
         std::fs::File::open(&aside)?.sync_all()?;
-        // Claimed while nothing is there yet, so the copy is surely
-        // SeedSync's once it is named.
-        partial::claim(&fetch, name)?;
-        for n in &names {
-            std::fs::rename(aside.join(n), fetch.join(n))?;
+        Ok(names)
+    })();
+    let result = (|| {
+        if let Err(e) = &copied
+            && e.kind() == io::ErrorKind::Interrupted
+        {
+            return Err(io::Error::new(e.kind(), e.to_string()));
         }
-        std::fs::File::open(&fetch)?.sync_all()?;
-        partial::stamp(&fetch, name)?;
-        partial::mark_copied(local_dir, name)
+        // Whether the copy worked or not: a file edited meanwhile, also one
+        // that was copied long before the last, makes it no version of the
+        // original, and that edit must never count as the version copied.
+        if !before.untouched(&partial::contents(local_dir, name)?) {
+            return Err(io::Error::other(format!(
+                "{} changed while it was copied",
+                local_dir.join(name).display()
+            )));
+        }
+        partial::mark_copied(local_dir, name, &before)?;
+        let moved = copied.and_then(|names| {
+            // Claimed while nothing is there yet, so the copy is surely
+            // SeedSync's once it is named.
+            partial::claim(&fetch, name)?;
+            for n in &names {
+                std::fs::rename(aside.join(n), fetch.join(n))?;
+            }
+            std::fs::File::open(&fetch)?.sync_all()?;
+            partial::stamp(&fetch, name)
+        });
+        Ok(match moved {
+            Ok(()) => Seeded::Copied,
+            Err(e) => Seeded::Afresh(e),
+        })
     })();
     let _ = std::fs::remove_dir_all(&aside);
     let _ = std::fs::remove_dir(fetch.join(SEEDS_DIR));
     result
+}
+
+/// How [`seed`] went.
+#[derive(Debug)]
+pub(crate) enum Seeded {
+    /// The copy is in the fetch folder and is continued there.
+    Copied,
+    /// It couldn't be copied (a full disk, say): the item is downloaded
+    /// afresh beside it.
+    Afresh(io::Error),
 }
 
 /// An unfinished download lftp left under its temporary name next to `to`
@@ -398,16 +434,46 @@ const RENAMER: Renamer = Renamer {
 /// clash (a file where the seedbox has a folder, or the other way round)
 /// nothing moves. A swap left unfinished by an earlier try is finished
 /// first, instead. Blocking.
-/// Returns the files that turned out different from the check after they
-/// were placed (changed by someone since); they are left as they are and
-/// the files they replaced kept.
+/// What may be replaced is decided here, when the list is made, not by any
+/// look at the folder before (see [`Over`] and [`Swapped::InTheWay`]).
 pub(crate) fn swap_in(
     local_dir: &Path,
     name: &str,
     verified: &[(PathBuf, [u8; 32])],
     temp_names: bool,
-) -> io::Result<Vec<PathBuf>> {
-    swap_with(local_dir, name, verified, temp_names, &|_| Ok(()), RENAMER)
+    over: Over,
+) -> io::Result<Swapped> {
+    swap_with(
+        local_dir,
+        name,
+        verified,
+        temp_names,
+        over,
+        &|_| Ok(()),
+        RENAMER,
+    )
+}
+
+/// What a copy may replace in the download folder. An unfinished download
+/// that was copied to go on with is only ever replaced in the version that
+/// was copied, whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Over {
+    /// Files of the same name: the copy was checked against the seedbox.
+    SameName,
+    /// Nothing but that unfinished download: the copy couldn't be checked.
+    Nothing,
+}
+
+/// How a swap went.
+#[derive(Debug)]
+pub(crate) enum Swapped {
+    /// In place. The files that turned out different from the check after
+    /// they were placed (changed by someone since) are left as they are
+    /// and the files they replaced kept.
+    Done(Vec<PathBuf>),
+    /// Nothing was moved: this is there and may not be replaced.
+    InTheWay(PathBuf),
 }
 
 /// Finishes a swap of `name` an earlier try left unfinished, if any, and
@@ -460,14 +526,30 @@ fn swap_with(
     name: &str,
     verified: &[(PathBuf, [u8; 32])],
     temp_names: bool,
+    over: Over,
     fault: Fault<'_>,
     how: Renamer,
-) -> io::Result<Vec<PathBuf>> {
+) -> io::Result<Swapped> {
     if let Some(changed) = resume_with(local_dir, name, fault, how)? {
-        return Ok(changed);
+        return Ok(Swapped::Done(changed));
     }
     let fetch = fetch_dir(local_dir);
     let (src, dst) = (fetch.join(name), local_dir.join(name));
+    // The one version of what is there that may be replaced, if only one.
+    let only = match partial::copied(local_dir, name) {
+        partial::Copied::Changed => return Ok(Swapped::InTheWay(dst)),
+        partial::Copied::Unchanged(was) => Some(was),
+        partial::Copied::No if over == Over::Nothing && partial::exists(local_dir, name) => {
+            return Ok(Swapped::InTheWay(dst));
+        }
+        partial::Copied::No => None,
+    };
+    let may_go = |path: &Path, m: &std::fs::Metadata| match &only {
+        Some(was) => was
+            .file(path)
+            .is_some_and(|w| version_of(w) == version_of(m)),
+        None => over == Over::SameName,
+    };
     let mut entries = Vec::new();
     let mut rels: Vec<&(PathBuf, [u8; 32])> = verified.iter().collect();
     rels.sort();
@@ -509,9 +591,13 @@ fn swap_with(
         // file is confirmed.
         let (old, temp) = match std::fs::symlink_metadata(&to) {
             Ok(m) if m.is_dir() => return Err(clash(name, rel, true)),
+            Ok(m) if !may_go(&to, &m) => return Ok(Swapped::InTheWay(to)),
             Ok(m) => (Some(stamp_of(&m)), false),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 match proven_lftp_partial(&to, temp_names) {
+                    Some(m) if !may_go(&lftp_temp(&to), &m) => {
+                        return Ok(Swapped::InTheWay(lftp_temp(&to)));
+                    }
                     Some(m) => (Some(stamp_of(&m)), true),
                     None => (None, false),
                 }
@@ -534,7 +620,7 @@ fn swap_with(
     let folder = new_swap_folder(local_dir, name)?;
     fault(Step::List)?;
     write_synced(&folder, LIST, &encode(&entries))?;
-    run(local_dir, name, &folder, &entries, fault, how)
+    run(local_dir, name, &folder, &entries, fault, how).map(Swapped::Done)
 }
 
 /// Size and date (ns) of a file, to tell later whether it changed.
@@ -1001,17 +1087,75 @@ pub(crate) fn drop_staged(local_dir: &Path, name: &str) -> io::Result<()> {
             format!("'{name}' in {FETCH_DIR} isn't SeedSync's own download, so it is left"),
         ));
     }
-    match kind_at(&staged) {
-        Some(true) => std::fs::remove_dir_all(&staged)?,
-        Some(false) => std::fs::remove_file(&staged)?,
-        None => {}
+    remove_fetched(local_dir, name).map(|_| ())
+}
+
+/// Removes everything of the download `name` in the fetch folder: the file
+/// or folder, a file still under lftp's temporary name, the engines'
+/// records of both, and last the claim (so one that couldn't be removed is
+/// still known). True if there was anything. Blocking.
+pub(crate) fn remove_fetched(local_dir: &Path, name: &str) -> io::Result<bool> {
+    let fetch = fetch_dir(local_dir);
+    let item = fetch.join(name);
+    let temp = lftp_temp(&item);
+    let mut parts = vec![item];
+    // `x.lftp` can also be an item of that name with a claim of its own;
+    // it is this one's only if this one is claimed or lftp's record is
+    // next to it.
+    let claimed = partial::claimed(&fetch);
+    let own_item = temp
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| claimed.contains(n));
+    if !own_item
+        && (claimed.contains(name) || proven_lftp_partial(&fetch.join(name), true).is_some())
+    {
+        parts.push(temp);
     }
-    match std::fs::remove_file(partial::status_path(&staged)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    let mut any = false;
+    for part in parts {
+        let [status, source] = partial::records_of(&part);
+        for p in [part, status, source] {
+            any |= remove_any(&p)?;
+        }
     }
-    finish(&fetch, name)
+    finish(&fetch, name)?;
+    Ok(any)
+}
+
+/// Removes what lftp left of `name` in the download folder under its
+/// temporary name (from an older version), if it is proven to be that, for
+/// a user deleting `name`. True if it was there. Blocking.
+pub(crate) fn remove_lftp_partial(
+    local_dir: &Path,
+    name: &str,
+    temp_names: bool,
+) -> io::Result<bool> {
+    let to = local_dir.join(name);
+    if proven_lftp_partial(&to, temp_names).is_none() {
+        return Ok(false);
+    }
+    let temp = lftp_temp(&to);
+    let [status, source] = partial::records_of(&temp);
+    for p in [temp, status, source] {
+        remove_any(&p)?;
+    }
+    Ok(true)
+}
+
+/// Removes a file or folder if it is there (true); links are removed, not
+/// followed.
+pub(crate) fn remove_any(path: &Path) -> io::Result<bool> {
+    let removed = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match removed {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Ends SeedSync's claim on `dir/name` once the download is checked (or
@@ -1089,7 +1233,7 @@ fn sync_dir(dir: &Path) {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::*;
+    use super::{swap_in as swap_in_over, swap_with as swap_with_over, *};
     use std::fs;
 
     #[test]
@@ -1105,6 +1249,39 @@ mod tests {
         flush(d, "Show").unwrap();
         flush(d, "one").unwrap();
         assert!(flush(d, "missing").is_err());
+    }
+
+    impl Swapped {
+        /// The files that changed after they were placed; a panic if
+        /// something was in the way.
+        fn done(self) -> Vec<PathBuf> {
+            match self {
+                Swapped::Done(changed) => changed,
+                Swapped::InTheWay(p) => panic!("{} is in the way", p.display()),
+            }
+        }
+    }
+
+    /// Swaps in a checked copy.
+    fn swap_in(
+        local: &Path,
+        name: &str,
+        verified: &[(PathBuf, [u8; 32])],
+        temp_names: bool,
+    ) -> io::Result<Vec<PathBuf>> {
+        swap_in_over(local, name, verified, temp_names, Over::SameName).map(Swapped::done)
+    }
+
+    fn swap_with(
+        local: &Path,
+        name: &str,
+        verified: &[(PathBuf, [u8; 32])],
+        temp_names: bool,
+        fault: Fault<'_>,
+        how: Renamer,
+    ) -> io::Result<Vec<PathBuf>> {
+        let over = Over::SameName;
+        swap_with_over(local, name, verified, temp_names, over, fault, how).map(Swapped::done)
     }
 
     fn read(p: &Path) -> String {
@@ -1234,6 +1411,190 @@ mod tests {
             .unwrap();
         assert!(partial::changed_since_copied(local, "x"));
         assert!(!nothing_in_the_way(local, "x", false));
+    }
+
+    /// dot's seventh review: a file of a folder edited after it was copied,
+    /// while a later one is still being copied, is noticed: the copy is
+    /// given up, nothing says that version was copied, and the next try
+    /// copies the edited one.
+    #[test]
+    fn a_folder_edited_while_its_later_files_are_copied_is_noticed() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        partial::claim(local, "Show").unwrap();
+        fs::create_dir(local.join("Show")).unwrap();
+        for n in ["a", "b"] {
+            fs::write(local.join("Show").join(n), vec![5u8; 1 << 20]).unwrap();
+        }
+        let aside = fetch_dir(local).join(SEEDS_DIR).join("Show/Show");
+        let edited = std::cell::RefCell::new(None);
+        let err = seed(local, "Show", true, &|| {
+            let there: Vec<_> = fs::read_dir(&aside).unwrap().flatten().collect();
+            if there.len() == 2 && edited.borrow().is_none() {
+                // The second file is being copied; the first one is done.
+                let done = there
+                    .iter()
+                    .find(|e| e.metadata().unwrap().len() > 0)
+                    .unwrap()
+                    .file_name();
+                fs::write(local.join("Show").join(&done), "edited").unwrap();
+                *edited.borrow_mut() = Some(done);
+            }
+            false
+        })
+        .unwrap_err();
+        let edited = edited.into_inner().expect("edited during the copy");
+        assert!(
+            err.to_string().contains("changed while it was copied"),
+            "{err}"
+        );
+        assert!(!partial::exists(&fetch_dir(local), "Show"));
+        assert!(!partial::was_copied(local, "Show", true));
+        seed(local, "Show", true, &|| false).unwrap();
+        assert_eq!(read(&fetch_dir(local).join("Show").join(&edited)), "edited");
+        assert!(!partial::changed_since_copied(local, "Show"));
+    }
+
+    /// The same when it couldn't be copied at all (here the claim can't be
+    /// written) and the item is downloaded afresh: the version there is
+    /// written down, so an edit after that is still kept.
+    #[test]
+    fn a_failed_copy_still_records_what_was_there() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        probably_ours(local, "x");
+        let fetch = fetch_dir(local);
+        fs::create_dir(&fetch).unwrap();
+        fs::write(fetch.join(seedsync_core::JOBS_DIR), "in the way").unwrap();
+        let r = seed(local, "x", false, &|| false).unwrap();
+        assert!(matches!(r, Seeded::Afresh(_)), "{r:?}");
+        assert!(matches!(
+            partial::copied(local, "x"),
+            partial::Copied::Unchanged(_)
+        ));
+        fs::write(fetch.join("x"), "new").unwrap();
+        fs::write(local.join("x"), "mine").unwrap();
+        let r = swap_in_over(local, "x", &sums(local, "x", &[""]), false, Over::SameName).unwrap();
+        assert!(matches!(r, Swapped::InTheWay(_)), "{r:?}");
+        assert_eq!(read(&local.join("x")), "mine");
+    }
+
+    /// dot's seventh review: only the version that was copied is ever
+    /// replaced, decided when the list of moves is made. An edit, or a new
+    /// file, in the original at any time before that stops the swap with
+    /// nothing moved, whether the new copy was checked or not. Unchanged,
+    /// it is replaced; gone, there is nothing to keep.
+    #[test]
+    fn a_swap_replaces_only_the_version_that_was_copied() {
+        for over in [Over::SameName, Over::Nothing] {
+            for change in ["none", "edit", "add", "gone"] {
+                let when = format!("{over:?} {change}");
+                let d = tempfile::tempdir().unwrap();
+                let local = d.path();
+                let show = local.join("Show");
+                partial::claim(local, "Show").unwrap();
+                fs::create_dir(&show).unwrap();
+                fs::write(show.join("e1"), "half").unwrap();
+                fs::write(show.join("e2"), "half").unwrap();
+                seed(local, "Show", true, &|| false).unwrap();
+                let staged = fetch_dir(local).join("Show");
+                for n in ["e1", "e2", "e3"] {
+                    fs::write(staged.join(n), format!("new {n}")).unwrap();
+                }
+                let checked = sums(local, "Show", &["e1", "e2", "e3"]);
+                match change {
+                    "edit" => fs::write(show.join("e2"), "mine").unwrap(),
+                    "add" => fs::write(show.join("e3"), "mine").unwrap(),
+                    "gone" => fs::remove_dir_all(&show).unwrap(),
+                    _ => {}
+                }
+                let r = swap_in_over(local, "Show", &checked, false, over).unwrap();
+                if matches!(change, "edit" | "add") {
+                    assert!(matches!(r, Swapped::InTheWay(_)), "{when}: {r:?}");
+                    assert_eq!(read(&show.join("e1")), "half", "{when}");
+                    let mine = if change == "edit" { "e2" } else { "e3" };
+                    assert_eq!(read(&show.join(mine)), "mine", "{when}");
+                    assert_eq!(read(&staged.join("e1")), "new e1", "{when}");
+                    assert!(!swap_pending(local, "Show"), "{when}");
+                } else {
+                    assert_eq!(r.done(), Vec::<PathBuf>::new(), "{when}");
+                    for n in ["e1", "e2", "e3"] {
+                        assert_eq!(read(&show.join(n)), format!("new {n}"), "{when}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// dot's seventh review: a copy that couldn't be checked replaces
+    /// nothing that arrived after the folder was looked at (its files were
+    /// being read, which takes minutes): not a file, not one inside a
+    /// folder, not lftp's temporary file.
+    #[test]
+    fn an_unchecked_copy_never_replaces_what_arrived_meanwhile() {
+        for arrives in ["x", "x.lftp", "Show/e1", "Show/other"] {
+            let d = tempfile::tempdir().unwrap();
+            let local = d.path();
+            let fetch = fetch_dir(local);
+            let name = if arrives.starts_with("Show") {
+                "Show"
+            } else {
+                "x"
+            };
+            fs::create_dir_all(fetch.join("Show")).unwrap();
+            partial::claim(&fetch, name).unwrap();
+            fs::write(fetch.join("x"), "new").unwrap();
+            fs::write(fetch.join("Show/e1"), "new").unwrap();
+            assert!(nothing_in_the_way(local, name, name == "Show"));
+            let checked = sums(local, name, &[if name == "x" { "" } else { "e1" }]);
+            fs::create_dir_all(local.join(arrives).parent().unwrap()).unwrap();
+            fs::write(local.join(arrives), "mine").unwrap();
+            fs::write(partial::status_path(&local.join(arrives)), "size=9\n").unwrap();
+            let r = swap_in_over(local, name, &checked, true, Over::Nothing).unwrap();
+            assert!(matches!(r, Swapped::InTheWay(_)), "{arrives}: {r:?}");
+            assert_eq!(read(&local.join(arrives)), "mine", "{arrives}");
+            assert!(partial::status_path(&local.join(arrives)).exists());
+            assert!(!swap_pending(local, name));
+        }
+        // With nothing there it goes into place.
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        fs::create_dir(fetch_dir(local)).unwrap();
+        fs::write(fetch_dir(local).join("x"), "new").unwrap();
+        let checked = sums(local, "x", &[""]);
+        let r = swap_in_over(local, "x", &checked, true, Over::Nothing).unwrap();
+        assert!(r.done().is_empty());
+        assert_eq!(read(&local.join("x")), "new");
+    }
+
+    /// dot's seventh review: a download stopped under lftp's temporary name
+    /// goes whole, with its records, before its claim does. An item that is
+    /// itself called `x.lftp` isn't touched.
+    #[test]
+    fn a_fetch_under_a_temporary_name_is_removed_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path();
+        let fetch = fetch_dir(local);
+        let write = |item: &str| {
+            fs::write(fetch.join(item), "half").unwrap();
+            for r in partial::records_of(&fetch.join(item)) {
+                fs::write(r, "record").unwrap();
+            }
+        };
+        partial::claim(&fetch, "x").unwrap();
+        write("x.lftp");
+        assert!(remove_fetched(local, "x").unwrap());
+        assert!(!fetch.exists(), "nothing may be left");
+        assert!(!remove_fetched(local, "x").unwrap());
+
+        partial::claim(&fetch, "x").unwrap();
+        partial::claim(&fetch, "x.lftp").unwrap();
+        write("x");
+        write("x.lftp");
+        assert!(remove_fetched(local, "x").unwrap());
+        assert!(!fetch.join("x").exists());
+        assert_eq!(read(&fetch.join("x.lftp")), "half");
+        assert_eq!(partial::claimed(&fetch).len(), 1);
     }
 
     /// dot's sixth review: a copy a kill cut off is removed at the next
