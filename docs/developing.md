@@ -106,6 +106,7 @@ Docker). Use `--config-dir` or `SEEDSYNC_CONFIG_DIR` for another folder.
 | Check | What it catches |
 | --- | --- |
 | Format | Unformatted code |
+| Agent files | The Codex and Claude copies of the skills differ, or a role or skill file is broken |
 | Lint | Clippy warnings, `unwrap`/`expect` outside tests |
 | Unit tests on x86_64 and arm64 | Logic errors on both CPU types |
 | Integration tests | Real SSH logins, scans and downloads with both engines (lftp and native SFTP) checked by SHA-256; stop and resume, cut links, outages, slow links, wrong password, changed host key, full disk; the whole backend restarted mid-download and resuming; real archive extraction (zip, 7z, RAR, tar) and delete on both sides; run three times |

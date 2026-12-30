@@ -1,0 +1,31 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "iconPath": "docs/images/logo.png",
+  "defaultThreadEnvMode": "worktree",
+  "scripts": [
+    {
+      "name": "Setup",
+      "command": "scripts/agent-setup.sh",
+      "icon": "configure",
+      "runOnWorktreeCreate": true,
+      "async": false
+    },
+    {
+      "name": "Quick checks",
+      "command": "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked",
+      "icon": "lint"
+    },
+    {
+      "name": "Tests with a real SSH server",
+      "command": "bash -c 'eval \"$(tests/e2e/ssh-test-server.sh start)\" && SEEDSYNC_REQUIRE_SSH_TESTS=1 cargo test --workspace --locked'",
+      "icon": "test"
+    },
+    {
+      "name": "Run SeedSync",
+      "command": "cargo run -- run --config-dir target/agent-config",
+      "icon": "play",
+      "previewUrl": "http://localhost:8800",
+      "stopOnSettle": true
+    }
+  ]
+}

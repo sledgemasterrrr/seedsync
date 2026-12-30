@@ -25,6 +25,13 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  agent-files:
+    name: Agent files (skills, roles, instructions)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/agent-files.py check
+
   clippy:
     name: Lint
     runs-on: ubuntu-latest
