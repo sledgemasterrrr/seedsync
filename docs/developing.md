@@ -32,6 +32,13 @@ SEEDSYNC_REQUIRE_SSH_TESTS=1 cargo test --workspace
 tests/e2e/ssh-test-server.sh stop
 ```
 
+## Test lab
+
+`tests/lab` is a container with a fake seedbox, a network fault proxy and any
+SeedSync version, driven by coding agents over MCP or from a shell. It can
+also test against one folder on a real seedbox. See
+[tests/lab/README.md](../tests/lab/README.md).
+
 ## Extraction tests (real archives)
 
 `crates/extract/tests/real.rs` builds zip, 7z, tar.gz, tar.xz and split
