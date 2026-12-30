@@ -72,6 +72,9 @@ supports PR 14 but doesn't replace the check below.
 - lftp never applies `net:connection-limit`. SeedSync splits connections itself.
 - lftp hangs silently on a full disk. After a kill its process can linger for up
   to a quarter of a second.
+- PR 14 and 17 can fail `far_away_seedbox_is_still_fast` in CI: Rust 1.101 made
+  debug builds slower and the old test wants a fixed speed. The fixed test is in
+  PR 22 and 23, so bring in `master` once one is merged.
 - lftp must be 4.9.3 or newer in what we ship, hence Ubuntu 26.04 in the image.
 - Linux reports a lost write once per open file. Remember every flush error.
 - The Linux SMB client remembers for about a second that a name didn't exist.

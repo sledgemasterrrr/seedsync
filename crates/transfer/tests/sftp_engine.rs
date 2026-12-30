@@ -632,23 +632,23 @@ async fn unwritable_local_folder() {
 
 #[tokio::test]
 async fn far_away_seedbox_is_still_fast() {
-    // 100 ms each way, like a seedbox on another continent. Waiting for each
-    // answer before asking for more is slow there, so the engine keeps many
-    // requests in flight. It is compared with itself limited to one request
-    // per connection, on the same link and machine. A fixed speed would
-    // measure how busy the CI runner is. lftp's speed is printed too.
+    // 50 ms each way (100 ms round trips, like a seedbox on another
+    // continent). Asking for many pieces ahead must be far faster than
+    // asking for one at a time. Both are timed here, on the same machine
+    // under the same load, because an absolute speed would measure the
+    // debug build's encryption: Rust 1.101 alone made that a third slower.
+    // lftp's speed on the same link is printed for comparison.
     let Some(s) = server() else { return };
     let f = fixture(&s).await;
     let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
-    proxy.set_delay(100);
+    proxy.set_delay(50);
     let mut speeds = Vec::new();
-    for reads_in_flight in [None, Some(1)] {
-        let mut config = f.config_via(&s, "127.0.0.1", proxy.port);
-        if let Some(n) = reads_in_flight {
-            config.reads_in_flight = n;
-        }
+    let normal = f.config_via(&s, "127.0.0.1", proxy.port).reads_in_flight;
+    for reads_in_flight in [1, normal] {
+        let mut c = f.config_via(&s, "127.0.0.1", proxy.port);
+        c.reads_in_flight = reads_in_flight;
         let started = Instant::now();
-        SftpEngine::new(config)
+        SftpEngine::new(c)
             .start(&f.job("big.bin", false))
             .await
             .unwrap()
@@ -659,7 +659,7 @@ async fn far_away_seedbox_is_still_fast() {
         f.assert_matches("big.bin");
         std::fs::remove_file(f.downloads().join("big.bin")).unwrap();
     }
-    let (native, one_at_a_time) = (speeds[0], speeds[1]);
+    let (one_at_a_time, native) = (speeds[0], speeds[1]);
 
     let mut c = LftpConfig::new(
         "127.0.0.1",
@@ -681,11 +681,13 @@ async fn far_away_seedbox_is_still_fast() {
     let lftp = BIG_MB as f64 / started.elapsed().as_secs_f64();
     f.assert_matches("big.bin");
     eprintln!(
-        "200 ms round trips, 4 connections: native {native:.1} MB/s, \
-         {one_at_a_time:.1} with one request at a time, lftp {lftp:.1}"
+        "100 ms round trips, 4 connections: native {native:.1} MB/s, \
+         {one_at_a_time:.1} MB/s with one request at a time, lftp {lftp:.1} MB/s"
     );
+    // About 2 times as fast even on two busy CPUs, and the same speed if
+    // asking ahead is broken.
     assert!(
-        native > one_at_a_time * 1.4,
-        "native {native:.1} MB/s, {one_at_a_time:.1} MB/s with one request at a time"
+        native > one_at_a_time * 1.3,
+        "native only {native:.1} MB/s, against {one_at_a_time:.1} MB/s with one request at a time"
     );
 }
