@@ -94,9 +94,10 @@ fn remove_abandoned_after(out_dir: &Path, untouched: Duration) {
 }
 
 /// The first protected folder in `dir` (or `dir` itself) that still holds
-/// files of an interrupted extraction. They can be the only copy, and scans
-/// hide them, so a folder with one inside must not be deleted. Links are not
-/// followed.
+/// files of an interrupted extraction, or files a download's move into
+/// place kept (in [`seedsync_core::SWAPS_DIR`]). They can be the only copy,
+/// and scans hide them, so a folder with one inside must not be deleted or
+/// replaced. Links are not followed. [`kept_error`] says which kind.
 ///
 /// # Errors
 /// When a folder can't be read, and so may hold one.
@@ -114,6 +115,9 @@ pub fn kept_files_in(dir: &Path) -> std::io::Result<Option<PathBuf>> {
         if protected && crate::moves::in_use(&folder)? {
             return Ok(Some(folder));
         }
+        if let Some(swap) = swap_keeping(&folder)? {
+            return Ok(Some(swap));
+        }
         let entries = match std::fs::read_dir(&folder) {
             // Removed since.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -127,6 +131,57 @@ pub fn kept_files_in(dir: &Path) -> std::io::Result<Option<PathBuf>> {
         }
     }
     Ok(None)
+}
+
+/// In a download folder's swaps folder, the first swap that still keeps a
+/// replaced file.
+fn swap_keeping(folder: &Path) -> std::io::Result<Option<PathBuf>> {
+    let is_swaps = folder.file_name() == Some(std::ffi::OsStr::new(seedsync_core::SWAPS_DIR))
+        && folder.parent().and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new(seedsync_core::FETCH_DIR));
+    if !is_swaps {
+        return Ok(None);
+    }
+    let swaps = match std::fs::read_dir(folder) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    for swap in swaps {
+        let swap = swap?.path();
+        match std::fs::read_dir(swap.join("old")) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(e),
+            Ok(mut old) => {
+                if old.next().transpose()?.is_some() {
+                    return Ok(Some(swap));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Why a folder can't go: what [`kept_files_in`] found in it.
+pub fn kept_error(kept: &Path) -> std::io::Error {
+    let from_swap = kept
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == seedsync_core::SWAPS_DIR);
+    if from_swap {
+        std::io::Error::other(format!(
+            "{} still has files a download replaced and kept, which can be the only copy. Move              what is in its old folder out, or delete that folder first",
+            kept.display()
+        ))
+    } else {
+        std::io::Error::other(format!(
+            "{} still has files kept from an interrupted extraction. Move them out or delete that              folder first; original-names.txt in it says where they belong",
+            kept.display()
+        ))
+    }
 }
 
 /// Who made a staging folder, from its name.

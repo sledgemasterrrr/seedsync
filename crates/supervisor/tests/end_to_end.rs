@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use seedsync_core::{FileState, Secret, Settings};
+use seedsync_core::{Command, FileState, Secret, Settings};
 use seedsync_remote::SshClient;
 use seedsync_store::Store;
 use seedsync_supervisor::{
@@ -167,8 +167,13 @@ async fn syncs_restarts_mid_download_and_protects_moved_files() {
     h.shutdown().await;
     // lftp reserves the whole file up front, so what is done is in its
     // status file, not the file's length.
-    let status = std::fs::read_to_string(e.local.join("big.bin.lftp-pget-status"))
-        .expect("a stopped lftp download keeps its status file");
+    // Downloads are written in the fetch folder.
+    let status = std::fs::read_to_string(
+        e.local
+            .join(seedsync_core::FETCH_DIR)
+            .join("big.bin.lftp-pget-status"),
+    )
+    .expect("a stopped lftp download keeps its status file");
     let partial = seedsync_remote::local_scan::pget_status_size(&status);
     assert!(partial < BIG, "restart must land mid-download");
 
@@ -331,11 +336,13 @@ async fn resumes_whole_with_one_connection(use_temp_file: bool) {
     slow.lftp.use_temp_file = use_temp_file;
     let h = e.start(&slow);
     let working = |name: &str| {
-        e.local.join(if use_temp_file {
-            format!("{name}.lftp")
-        } else {
-            name.to_owned()
-        })
+        e.local
+            .join(seedsync_core::FETCH_DIR)
+            .join(if use_temp_file {
+                format!("{name}.lftp")
+            } else {
+                name.to_owned()
+            })
     };
     let begun = [working("big.bin"), working("Pack/a.bin")];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -379,4 +386,212 @@ async fn resumes_whole_with_one_connection_final_names() {
 #[tokio::test]
 async fn resumes_whole_with_one_connection_temp_names() {
     resumes_whole_with_one_connection(true).await;
+}
+
+/// The coordinator's question on the gap thread's three open lftp points:
+/// whatever lftp makes of a broken leftover, the check against the seedbox
+/// catches it, so none of these shows as Downloaded with wrong bytes.
+/// 1. A half-written status file next to wrong data (big.bin).
+/// 2. A file under 128 KiB with a leftover status file (small.bin).
+/// 3. An empty file next to a status file that says data was written,
+///    inside a folder (Pack/a.bin).
+/// Each is SeedSync's own (claimed), so lftp resumes it as it is.
+#[tokio::test]
+async fn broken_lftp_leftovers_never_count_as_downloaded() {
+    let Some(s) = server() else { return };
+    let e = env(&s).await;
+    let mut c = SshClient::new(s.target());
+    let q = seedsync_remote::ssh::shell_quote(&e.remote_root);
+    // Old dates, or mirror starts files over instead of resuming them.
+    sh(
+        &mut c,
+        &format!(
+            "cd {q} && rm -r 'Show S01' && head -c 100000 /dev/urandom > small.bin && \
+             mkdir Pack && head -c 3000000 /dev/urandom > Pack/a.bin && \
+             touch -d 2020-01-01 big.bin small.bin Pack/a.bin"
+        ),
+    )
+    .await;
+    c.close().await;
+    let claim = |name: &str| seedsync_transfer::partial::claim(&e.local, name).unwrap();
+    let status = |p: &Path| seedsync_transfer::partial::status_path(p);
+    // 1. Wrong bytes, and a status cut off half-way through a line.
+    claim("big.bin");
+    let big = e.local.join("big.bin");
+    std::fs::write(&big, vec![0x55u8; 4 * 1024 * 1024]).unwrap();
+    std::fs::write(
+        status(&big),
+        format!("size={BIG}\n0.pos=4194304\n0.limit={}\n1.pos=2000", BIG / 2),
+    )
+    .unwrap();
+    // 2. A small file, wrong bytes, a status that says it is half done.
+    claim("small.bin");
+    let small = e.local.join("small.bin");
+    std::fs::write(&small, vec![0x66u8; 50_000]).unwrap();
+    std::fs::write(status(&small), "size=100000\n0.pos=50000\n0.limit=100000\n").unwrap();
+    // 3. In a folder: an empty file whose status says 1 MB is there.
+    claim("Pack");
+    std::fs::create_dir(e.local.join("Pack")).unwrap();
+    let a = e.local.join("Pack/a.bin");
+    std::fs::write(&a, b"").unwrap();
+    std::fs::write(status(&a), "size=3000000\n0.pos=1000000\n0.limit=3000000\n").unwrap();
+    for p in [&big, &small, &a] {
+        let t = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_times(t)
+            .unwrap();
+    }
+
+    let h = e.start(&e.settings(&s, &s.host, s.port));
+    let snap = wait_for(&h, "all three downloaded and checked", 90, |snap| {
+        ["big.bin", "small.bin", "Pack"]
+            .iter()
+            .all(|n| state(snap, n) == Some(FileState::Downloaded))
+    })
+    .await;
+    h.shutdown().await;
+    // Downloaded means the bytes are the seedbox's.
+    for name in ["big.bin", "small.bin", "Pack"] {
+        e.assert_same(&s, name).await;
+    }
+    // And each leftover did come out wrong first: the check is what
+    // caught it.
+    for name in ["big.bin", "small.bin", "Pack/a.bin"] {
+        assert!(
+            snap.notices.iter().any(|n| n
+                .text
+                .contains(&format!("'{name}' did not match the seedbox"))),
+            "{name}: {:?}",
+            snap.notices
+        );
+    }
+}
+
+/// The upgrade from 1.0.0 or 1.1.0, which kept no claims: a download it
+/// left half done (lftp's records only) is only probably SeedSync's. It is
+/// copied into the fetch folder and carried on there, finishes, checks out
+/// and replaces the leftover; no records are left.
+#[tokio::test]
+async fn a_download_an_older_version_left_carries_on_from_a_copy() {
+    for temp in [true, false] {
+        an_older_versions_download_carries_on(temp).await;
+    }
+}
+
+async fn an_older_versions_download_carries_on(temp: bool) {
+    let Some(s) = server() else { return };
+    let e = env(&s).await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(30);
+    let mut slow = e.settings(&s, "127.0.0.1", proxy.port);
+    slow.lftp.use_temp_file = temp;
+    let h = e.start(&slow);
+    wait_for(&h, "downloading with bytes on disk", 60, |snap| {
+        snap.files.iter().any(|f| {
+            f.name == "big.bin"
+                && f.state == FileState::Downloading
+                && f.local_size.unwrap_or(0) > 0
+        })
+    })
+    .await;
+    h.shutdown().await;
+    // As the older version left it: in the download folder, with lftp's
+    // records, no claims.
+    let part = if temp { "big.bin.lftp" } else { "big.bin" };
+    let fetch = e.local.join(seedsync_core::FETCH_DIR);
+    let big = e.local.join(part);
+    let status = seedsync_transfer::partial::status_path(&big);
+    std::fs::rename(fetch.join(part), &big).unwrap();
+    std::fs::rename(
+        seedsync_transfer::partial::status_path(&fetch.join(part)),
+        &status,
+    )
+    .unwrap();
+    assert!(status.exists(), "stopped half way");
+    std::fs::remove_dir_all(&fetch).unwrap();
+    let _ = std::fs::remove_dir_all(e.local.join(seedsync_core::JOBS_DIR));
+    assert_eq!(
+        seedsync_transfer::partial::ownership(&e.local, "big.bin", false),
+        seedsync_transfer::partial::Ownership::Adopted
+    );
+
+    let mut fast = e.settings(&s, &s.host, s.port);
+    fast.lftp.use_temp_file = temp;
+    let h = e.start(&fast);
+    // Only the big file counts here: a folder the older version finished
+    // but never checked is rightly Not checked.
+    let snap = wait_for(&h, "downloaded", 120, |snap| {
+        state(snap, "big.bin") == Some(FileState::Downloaded)
+    })
+    .await;
+    assert!(snap.problems.is_empty(), "{:?}", snap.problems);
+    h.shutdown().await;
+    e.assert_same(&s, "big.bin").await;
+    assert!(!status.exists(), "no records left");
+    assert!(!e.local.join("big.bin.lftp").exists(), "no partial left");
+    assert!(!e.local.join(seedsync_core::FETCH_DIR).exists());
+    assert!(!e.local.join(seedsync_core::JOBS_DIR).exists());
+}
+
+/// dot's seventh review, on both engines with temporary names on and off:
+/// Stop, then Delete local, removes the partial file with its records and
+/// its claim, and says it did.
+#[tokio::test]
+async fn a_stopped_download_can_be_deleted_on_either_engine() {
+    use seedsync_core::settings::TransferEngine;
+    for engine in [TransferEngine::Lftp, TransferEngine::Native] {
+        for temp in [true, false] {
+            stop_then_delete(engine, temp).await;
+        }
+    }
+}
+
+async fn stop_then_delete(engine: seedsync_core::settings::TransferEngine, temp: bool) {
+    let Some(s) = server() else { return };
+    let when = format!("{engine:?}, temporary names {temp}");
+    let e = env(&s).await;
+    let proxy = FaultProxy::start((s.host.clone(), s.port)).await;
+    proxy.set_latency(30);
+    let mut slow = e.settings(&s, "127.0.0.1", proxy.port);
+    slow.lftp.use_temp_file = temp;
+    slow.lftp.transfer_engine = engine;
+    let h = e.start(&slow);
+    wait_for(&h, "downloading with bytes on disk", 60, |snap| {
+        snap.files.iter().any(|f| {
+            f.name == "big.bin"
+                && f.state == FileState::Downloading
+                && f.local_size.unwrap_or(0) > 0
+        })
+    })
+    .await;
+    h.command("big.bin", Command::Stop).await.unwrap();
+    wait_for(&h, "stopped", 30, |snap| {
+        snap.queue.iter().all(|q| q.name != "big.bin")
+    })
+    .await;
+    let fetch = e.local.join(seedsync_core::FETCH_DIR);
+    let part = fetch.join(if temp { "big.bin.lftp" } else { "big.bin" });
+    assert!(part.exists(), "{when}: stopped half way");
+    h.command("big.bin", Command::DeleteLocal).await.unwrap();
+    let snap = wait_for(&h, "deleted", 30, |snap| {
+        snap.notices.iter().any(|n| n.text.contains("elete"))
+    })
+    .await;
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.text == "Deleted 'big.bin' from this computer"),
+        "{when}: {:?}",
+        snap.notices
+    );
+    assert!(!part.exists(), "{when}");
+    for r in seedsync_transfer::partial::records_of(&part) {
+        assert!(!r.exists(), "{when}: {}", r.display());
+    }
+    assert!(!seedsync_transfer::partial::claimed(&fetch).contains("big.bin"));
+    assert!(!e.local.join("big.bin").exists());
+    h.shutdown().await;
 }

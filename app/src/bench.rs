@@ -868,6 +868,14 @@ fn made_by_test(items: &[ScannedFile]) -> Known {
     }
     let mut known = Known::default();
     add(items, Path::new(""), &mut known);
+    // The lftp engine's claim on each item, and the claim being rewritten.
+    let claims = Path::new(seedsync_core::JOBS_DIR);
+    for item in items {
+        known.files.insert(claims.join(&item.name));
+        let tmp = format!("{}{}", item.name, seedsync_transfer::partial::STAMP_TMP);
+        known.files.insert(claims.join(tmp));
+    }
+    known.folders.insert(claims.to_owned());
     known
 }
 
@@ -1413,6 +1421,23 @@ mod tests {
         assert_eq!(asked.load(Ordering::Relaxed), 1);
     }
 
+    /// Every file and folder under `root`, relative to it.
+    fn walk(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut todo = vec![PathBuf::new()];
+        while let Some(rel) = todo.pop() {
+            for entry in std::fs::read_dir(root.join(&rel)).unwrap() {
+                let entry = entry.unwrap();
+                let path = rel.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    todo.push(path.clone());
+                }
+                out.push(path);
+            }
+        }
+        out
+    }
+
     #[test]
     fn the_names_a_run_makes_are_known() {
         let known = made_by_test(&[ScannedFile::dir(
@@ -1432,7 +1457,17 @@ mod tests {
             assert!(known.files.contains(Path::new(name)), "{name}");
         }
         assert!(!known.files.contains(Path::new("a.mkv")));
-        assert_eq!(known.folders.len(), 1);
+        // The engine's claim on the item, as it writes it.
+        let claims = tempfile::tempdir().unwrap();
+        seedsync_transfer::partial::claim(claims.path(), "Show").unwrap();
+        for entry in walk(claims.path()) {
+            assert!(
+                known.files.contains(&entry) || known.folders.contains(&entry),
+                "{}",
+                entry.display()
+            );
+        }
+        assert_eq!(known.folders.len(), 2);
     }
 
     #[test]

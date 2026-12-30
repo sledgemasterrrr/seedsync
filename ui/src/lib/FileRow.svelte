@@ -45,14 +45,28 @@
   );
 
   async function run(command: FileCommand) {
-    if (command === "delete-local" || command === "delete-remote") {
+    // No finished copy here: deleting on the seedbox loses the file for
+    // good, so it is its own, plainly worded confirmation.
+    if (command === "delete-remote" && file.state !== "downloaded" && file.state !== "extracted") {
+      const ok = await ask({
+        title: `Delete ${file.name} from the seedbox?`,
+        body:
+          file.state === "unchecked"
+            ? "The copy on this computer hasn't been checked against the seedbox, so it may not be the same file. Use Check first to be sure. Deleting it on the seedbox can't be undone."
+            : "There is no finished download of this on this computer. Deleting it on the seedbox can't be undone, and no copy will be left anywhere.",
+        confirm: "Delete it anyway",
+        danger: true,
+      });
+      if (!ok) return;
+      command = "delete-remote-anyway";
+    } else if (command === "delete-local" || command === "delete-remote") {
       const where = command === "delete-local" ? "from this computer" : "from the seedbox";
       const ok = await ask({
         title: `Delete ${file.name}?`,
         body:
           command === "delete-local"
             ? "This deletes the downloaded copy. The file stays on the seedbox."
-            : "This deletes the file on the seedbox. It can't be undone, and any downloaded copy stays where it is.",
+            : "This deletes the file on the seedbox. It can't be undone, and the downloaded copy stays where it is.",
         confirm: `Delete ${where}`,
         danger: true,
       });
@@ -72,6 +86,7 @@
     (
       [
         { command: "queue", label: downloadLabel, icon: "download", primary: true },
+        { command: "check", label: "Check", icon: "shield", primary: false },
         { command: "stop", label: "Stop", icon: "stop", primary: false },
         { command: "extract", label: extractError ? "Try extracting again" : "Extract", icon: "archive", primary: false },
       ] as const
@@ -79,20 +94,24 @@
       (a) =>
         allowed(file, a.command) &&
         // A finished download is synced again from the menu, not a big button.
-        !(a.command === "queue" && (file.state === "downloaded" || file.state === "extracted")),
+        !(a.command === "queue" && ["downloaded", "extracted", "unchecked"].includes(file.state)) &&
+        // Check is a button only while it is needed.
+        (a.command !== "check" || file.state === "unchecked"),
     ),
   );
   const menuActions = $derived(
     (
       [
         { command: "queue", label: "Sync again from seedbox", danger: false },
+        { command: "check", label: "Check against seedbox", danger: false },
         { command: "delete-local", label: "Delete local copy", danger: true },
         { command: "delete-remote", label: "Delete on seedbox", danger: true },
       ] as const
     ).filter(
       (a) =>
         allowed(file, a.command) &&
-        (a.command !== "queue" || file.state === "downloaded" || file.state === "extracted"),
+        (a.command !== "queue" || ["downloaded", "extracted", "unchecked"].includes(file.state)) &&
+        (a.command !== "check" || file.state !== "unchecked"),
     ),
   );
 
@@ -147,7 +166,11 @@
       </div>
       <div class="sizes">
         <span>{bytes(done ?? 0)} of {bytes(total)}</span>
-        {#if file.state === "downloading"}
+        {#if file.state === "downloading" && file.phase === "checking"}
+          <span>Comparing with the seedbox…</span>
+        {:else if file.state === "downloading" && file.phase === "finishing"}
+          <span title="Stop waits until this is done, so nothing is left half moved">Moving into place…</span>
+        {:else if file.state === "downloading"}
           <span>{speed(file.downloading_speed)}{file.eta_secs != null ? ` · ${duration(file.eta_secs)} left` : ""}</span>
         {/if}
       </div>
@@ -159,7 +182,15 @@
   <div class="actions">
     {#if depth === 0}
       {#each mainActions as a (a.command)}
-        <button class="small" class:primary={a.primary} disabled={busy || deleting} onclick={() => run(a.command)}>
+        <button
+          class="small"
+          class:primary={a.primary}
+          disabled={busy || deleting || (a.command === "stop" && file.phase === "finishing")}
+          title={a.command === "stop" && file.phase === "finishing"
+            ? "The checked copy is being moved into place. That can't be stopped half way; it takes a moment."
+            : undefined}
+          onclick={() => run(a.command)}
+        >
           <Icon name={a.icon} size={14} />{a.label}
         </button>
       {/each}

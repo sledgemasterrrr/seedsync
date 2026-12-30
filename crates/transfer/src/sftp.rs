@@ -18,6 +18,7 @@
 
 use crate::error::{TransferError, TransferErrorKind};
 use crate::lftp::{StopHandle, TransferJob, check_free_space, validate_name};
+use crate::partial::source_path;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
 use russh_sftp::client::RawSftpSession;
@@ -93,6 +94,7 @@ pub struct SftpEngine {
 #[derive(Debug)]
 pub struct SftpTransfer {
     name: String,
+    local_dir: PathBuf,
     task: Option<tokio::task::JoinHandle<Result<(), TransferError>>>,
     stop: StopHandle,
 }
@@ -114,14 +116,17 @@ impl SftpEngine {
     pub async fn start(&self, job: &TransferJob) -> Result<SftpTransfer, TransferError> {
         validate_name(&job.name)?;
         check_free_space(job).await?;
+        crate::partial::take_for(job).await?;
         let (stop, stop_rx) = StopHandle::new();
         let config = self.config.clone();
         let job = job.clone();
         let name = job.name.clone();
+        let job_dir = job.local_dir.clone();
         info!(name = %job.name, is_dir = job.is_dir, engine = "native", "transfer started");
         let task = tokio::spawn(async move { run_job(config, job, stop_rx).await });
         Ok(SftpTransfer {
             name,
+            local_dir: job_dir,
             task: Some(task),
             stop,
         })
@@ -147,13 +152,15 @@ impl SftpTransfer {
                 "the download was already collected",
             ));
         };
-        match task.await {
+        let result = match task.await {
             Ok(r) => r,
             Err(e) => Err(TransferError::new(
                 TransferErrorKind::Temporary,
                 format!("the download task ended unexpectedly: {e}"),
             )),
-        }
+        };
+        crate::partial::stamp_after(&self.local_dir, &self.name).await;
+        result
     }
 }
 
@@ -184,17 +191,15 @@ fn from_remote(e: &RemoteError) -> TransferError {
 
 fn from_sftp(what: &str, e: &SftpError) -> TransferError {
     match e {
-        SftpError::Status(s)
-            if matches!(
-                s.status_code,
-                StatusCode::NoSuchFile | StatusCode::PermissionDenied
-            ) =>
-        {
-            err(
-                TransferErrorKind::RemoteMissing,
-                format!("{what} on the seedbox: {}", s.status_code),
-            )
-        }
+        SftpError::Status(s) if s.status_code == StatusCode::NoSuchFile => err(
+            TransferErrorKind::RemoteMissing,
+            format!("{what} on the seedbox: {}", s.status_code),
+        ),
+        // Not "missing": the file is there, the queue keeps it.
+        SftpError::Status(s) if s.status_code == StatusCode::PermissionDenied => err(
+            TransferErrorKind::RemotePermission,
+            format!("the seedbox won't let SeedSync read {what} (permission denied)"),
+        ),
         _ => err(TransferErrorKind::Temporary, format!("{what}: {e}")),
     }
 }
@@ -388,7 +393,21 @@ async fn run_items(
         });
     }
     let mut first_error: Option<TransferError> = None;
-    while let Some(done) = set.join_next().await {
+    // Names the download's file once it is there (see
+    // `partial::name_if_unnamed`).
+    let mut naming = tokio::time::interval(Duration::from_secs(1));
+    naming.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let done = tokio::select! {
+            done = set.join_next() => match done {
+                Some(done) => done,
+                None => break,
+            },
+            _ = naming.tick() => {
+                crate::partial::name_if_unnamed(&job.local_dir, &job.name);
+                continue;
+            }
+        };
         let r = done.unwrap_or_else(|e| {
             Err(err(
                 TransferErrorKind::Temporary,
@@ -449,6 +468,17 @@ async fn backoff(
 
 /// True for a name a server may send in a folder listing that is safe to
 /// use as one local path part.
+/// A file's size as the seedbox reports it. A missing size is refused
+/// rather than taken as 0, which would "finish" an empty file.
+fn known_size(shown: &str, size: Option<u64>) -> Result<u64, TransferError> {
+    size.ok_or_else(|| {
+        err(
+            TransferErrorKind::Temporary,
+            format!("the seedbox did not report the size of {shown}"),
+        )
+    })
+}
+
 fn safe_child(name: &[u8]) -> bool {
     !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
 }
@@ -478,7 +508,7 @@ async fn list(
         return Ok(vec![Item {
             remote: remote.to_vec(),
             local: local.to_path_buf(),
-            size: attrs.size.unwrap_or(0),
+            size: known_size(&shown, attrs.size)?,
             mtime: attrs.mtime,
         }]);
     }
@@ -504,10 +534,11 @@ async fn list(
             if attrs.is_dir() {
                 dirs.push_back((r, l));
             } else if attrs.is_regular() {
+                let size = known_size(&String::from_utf8_lossy(&r), attrs.size)?;
                 items.push(Item {
                     remote: r,
                     local: l,
-                    size: attrs.size.unwrap_or(0),
+                    size,
                     mtime: attrs.mtime,
                 });
             } else {
@@ -705,11 +736,32 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 
 /// Saves the status file atomically: a reader never sees half of it. The
 /// temporary name also ends in the status suffix, so scans hide it.
-fn save_status(status: &Path, size: u64, missing: &[Span]) -> std::io::Result<()> {
+///
+/// The data in `file` is flushed to disk first, and the record itself is
+/// written whole before it replaces the old one, so after a crash or power
+/// loss the record never claims bytes that didn't reach the disk.
+fn save_status(
+    file: &std::fs::File,
+    status: &Path,
+    size: u64,
+    missing: &[Span],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    file.sync_data()?;
     let name = status.file_name().unwrap_or_default().to_string_lossy();
     let tmp = status.with_file_name(format!(".seedsync-tmp-{name}"));
-    std::fs::write(&tmp, format_status(size, missing))?;
-    std::fs::rename(&tmp, status)
+    let mut out = std::fs::File::create(&tmp)?;
+    out.write_all(format_status(size, missing).as_bytes())?;
+    out.sync_all()?;
+    drop(out);
+    std::fs::rename(&tmp, status)?;
+    // The rename itself survives a crash only once the folder is synced.
+    if let Some(dir) = status.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// Which seedbox file a partial download belongs to: its size and date.
@@ -726,15 +778,6 @@ impl Source {
         let mtime = self.mtime.map_or_else(|| "-".to_owned(), |t| t.to_string());
         format!("seedsync-source 1\nsize={}\nmtime={mtime}\n", self.size)
     }
-}
-
-/// Where the [`Source`] of `part` is saved. Hidden, and ending in the
-/// status suffix so the scans never list it.
-fn source_path(part: &Path) -> PathBuf {
-    let mut name = std::ffi::OsString::from(".seedsync-source-");
-    name.push(part.file_name().unwrap_or_default());
-    name.push(LFTP_STATUS_SUFFIX);
-    part.with_file_name(name)
 }
 
 /// Saves the source record atomically.
@@ -818,6 +861,13 @@ fn resume_point(part: &Path, status: &Path, source: Source) -> std::io::Result<R
         // A status file for another size: the seedbox file changed.
         return Ok(restart());
     }
+    // No status file: lftp may have left gaps behind the end (see
+    // `partial`), so only the part before the first gap counts as done.
+    let len = if len > 0 && len <= size {
+        crate::partial::solid_prefix(&std::fs::File::open(part)?, len)?
+    } else {
+        len
+    };
     Ok(match len.cmp(&size) {
         std::cmp::Ordering::Less => Resume {
             missing: vec![Span {
@@ -1013,7 +1063,7 @@ async fn still_same_source(
             .map_err(|e| from_sftp(&shown, &e));
         if !retry_on_new_conn(pool, conn, &result, &mut attempt, stop).await? {
             let attrs = result?.attrs;
-            return Ok(attrs.size.unwrap_or(0) == item.size
+            return Ok(attrs.size == Some(item.size)
                 && (item.mtime.is_none() || attrs.mtime == item.mtime));
         }
     }
@@ -1100,7 +1150,7 @@ async fn fetch_file(
             // Recorded before any byte is written, so a resume can always
             // tell which seedbox file these bytes came from.
             save_source(&source2, source)?;
-            save_status(&status2, size, &missing)?;
+            save_status(&f, &status2, size, &missing)?;
         }
         Ok((Arc::new(f), missing))
     })
@@ -1133,6 +1183,7 @@ async fn fetch_file(
         let (saver_stop, mut saver_rx) = watch::channel(false);
         let saver = {
             let (plan, status, every) = (plan.clone(), status.clone(), pool.config.status_every);
+            let file = file.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(every);
                 tick.tick().await;
@@ -1145,8 +1196,8 @@ async fn fetch_file(
                     if missing.is_empty() {
                         break;
                     }
-                    let status = status.clone();
-                    let _ = blocking(move || save_status(&status, size, &missing)).await;
+                    let (status, file) = (status.clone(), file.clone());
+                    let _ = blocking(move || save_status(&file, &status, size, &missing)).await;
                 }
             })
         };
@@ -1179,8 +1230,8 @@ async fn fetch_file(
 
         let missing = plan.lock().map(|p| p.missing()).unwrap_or_default();
         if !missing.is_empty() {
-            let status = status.clone();
-            let _ = blocking(move || save_status(&status, size, &missing)).await;
+            let (status, file) = (status.clone(), file.clone());
+            let _ = blocking(move || save_status(&file, &status, size, &missing)).await;
             return Err(result.err().unwrap_or_else(|| {
                 err(
                     TransferErrorKind::Temporary,
@@ -1614,6 +1665,41 @@ mod tests {
             samples(&[span(0, 10), span(20, 30), span(50, 60)], 4),
             vec![span(0, 4), span(6, 10), span(50, 54), span(56, 60)]
         );
+    }
+
+    #[test]
+    fn lftp_partial_with_gaps_and_no_status_resumes_before_the_first_gap() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f");
+        let status = dir.path().join("f.lftp-pget-status");
+        let mib = 1024 * 1024;
+        let f = std::fs::File::create(&part).unwrap();
+        f.write_all_at(&vec![1u8; 200_000], 0).unwrap();
+        f.write_all_at(&vec![2u8; 300_000], 6 * mib).unwrap();
+        f.set_len(12 * mib).unwrap();
+        let r = resume_point(
+            &part,
+            &status,
+            Source {
+                size: 12 * mib,
+                mtime: None,
+            },
+        )
+        .unwrap();
+        assert!(!r.restart);
+        let missing = r.missing;
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].pos <= 200_000, "{missing:?}");
+        assert_eq!(missing[0].limit, 12 * mib);
+    }
+
+    #[test]
+    fn a_missing_size_is_refused_not_taken_as_zero() {
+        assert_eq!(known_size("f", Some(0)).unwrap(), 0);
+        let e = known_size("f", None).unwrap_err();
+        assert_eq!(e.kind, TransferErrorKind::Temporary);
+        assert!(e.message.contains("did not report the size of f"), "{e}");
     }
 
     #[test]

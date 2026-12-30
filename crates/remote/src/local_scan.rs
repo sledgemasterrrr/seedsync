@@ -97,9 +97,13 @@ impl LocalScanner {
                 }
             };
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(LFTP_STATUS_SUFFIX) || name.starts_with(seedsync_core::STAGING_PREFIX)
+            if name.ends_with(LFTP_STATUS_SUFFIX)
+                || name.starts_with(seedsync_core::STAGING_PREFIX)
+                || name == seedsync_core::JOBS_DIR
+                || name == seedsync_core::FETCH_DIR
             {
-                // lftp's progress files, and extractions not yet in place.
+                // lftp's progress files, extractions not yet in place, and
+                // SeedSync's own download bookkeeping.
                 continue;
             }
             let shown = match &self.temp_suffix {
@@ -281,6 +285,10 @@ mod tests {
         fs::create_dir_all(r.join(".seedsync-extract-1-0/src")).unwrap();
         write(&r.join(".seedsync-extract-1-0/src/a.bin"), 5);
         write(&r.join(".seedsync-source-x.bin.lftp-pget-status"), 5);
+        fs::create_dir_all(r.join(".seedsync-jobs")).unwrap();
+        write(&r.join(".seedsync-jobs/x.bin"), 0);
+        fs::create_dir_all(r.join(".seedsync-fetch")).unwrap();
+        write(&r.join(".seedsync-fetch/x.bin"), 5);
         fs::create_dir_all(r.join("Show/.seedsync-extract-2-0")).unwrap();
         write(&r.join("Show/e01.mkv"), 3);
         let scan = LocalScanner::new(r, false).scan().unwrap();

@@ -13,10 +13,12 @@ use crate::problem::{FixAction, Problem, ProblemId};
 use crate::snapshot::{
     Activity, ExtractView, Notice, PreviouslyDownloaded, QueueView, RemoteState, Snapshot,
 };
+use crate::{fetch, verify};
 use seedsync_core::autoqueue::{DownloadHistory, decide};
 use seedsync_core::model::{ActiveTransfer, ModelInputs, build_model};
 use seedsync_core::{
-    AutoQueuePattern, Backoff, Command, FileState, ModelFile, ScannedFile, Settings,
+    AutoQueuePattern, Backoff, CheckedCopy, Command, FileState, ModelFile, Phase, ScannedFile,
+    Settings,
 };
 use seedsync_extract::ExtractError;
 use seedsync_remote::{ErrorClass, LocalScanner, RemoteError};
@@ -262,7 +264,8 @@ enum Event<R> {
     },
     LocalScanned {
         config: u64,
-        result: Result<Vec<ScannedFile>, String>,
+        /// The top-level entries, and the names with an unfinished claim.
+        result: Result<(Vec<ScannedFile>, BTreeSet<String>), String>,
     },
     Progress {
         config: u64,
@@ -273,10 +276,28 @@ enum Event<R> {
         stop: StopHandle,
         temp_file: bool,
     },
+    /// The engine finished; the files are being checked against the seedbox.
+    Verifying {
+        name: String,
+    },
+    /// The check is over; the copy is moved into place once `saved` is
+    /// answered. `copy` is the check's record, if it matched.
+    Placing {
+        name: String,
+        config: u64,
+        copy: Option<CheckedCopy>,
+        saved: oneshot::Sender<()>,
+    },
     Ended {
         name: String,
         config: u64,
-        result: Result<(), TransferError>,
+        result: Result<Done, TransferError>,
+    },
+    /// A Check of a local copy against the seedbox ended.
+    CheckEnded {
+        name: String,
+        config: u64,
+        result: Result<verify::Checked, TransferError>,
     },
     ExtractProgress {
         name: String,
@@ -308,6 +329,8 @@ struct Extracting {
 struct QueueItem {
     name: String,
     attempts: u32,
+    /// Downloads that failed the check or went out of date (saved).
+    mismatches: u32,
     retry_at: Option<Instant>,
     last_error: Option<String>,
 }
@@ -324,7 +347,30 @@ struct Running {
     last_bytes: Option<u64>,
     last_progress: Instant,
     speed: Option<u64>,
+    /// The engine is done and the files are being compared with the
+    /// seedbox: no bytes move, so the stall watchdog leaves it alone.
+    /// What it does after the last byte (checking, moving into place).
+    phase: Option<Phase>,
+    /// The folder the engine writes into: the download folder, or its
+    /// fetch folder when something not SeedSync's is in the way.
+    dir: PathBuf,
 }
+
+/// How a download that finished and was compared with the seedbox ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Done {
+    /// It matches the seedbox's copy, which was this.
+    Checked(CheckedCopy),
+    /// It has the right size but could not be compared, for this reason.
+    Unchecked(String),
+    /// It could not be compared, for this reason, so it was let go and
+    /// what was already here kept: nothing new was downloaded.
+    Kept(String),
+}
+
+/// After this many downloads in a row that don't match the seedbox,
+/// SeedSync stops and reports it instead of fetching it forever.
+const MAX_MISMATCHES: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopReason {
@@ -381,6 +427,13 @@ struct Supervisor<F: BackendFactory> {
     prev_model_for_autoqueue: Vec<ModelFile>,
     history: DownloadHistory,
     extracted: BTreeSet<String>,
+    /// Local copies compared with the seedbox and found identical.
+    checked: BTreeMap<String, CheckedCopy>,
+    /// Names with an unfinished SeedSync claim, from the last local scan.
+    unfinished: BTreeSet<String>,
+    /// Downloads in a row that didn't match the seedbox, by name.
+    /// Local copies being compared with the seedbox on request.
+    checking: BTreeSet<String>,
     patterns: Vec<AutoQueuePattern>,
 
     queue: VecDeque<QueueItem>,
@@ -431,6 +484,38 @@ fn merge_partial(previous: Vec<ScannedFile>, fresh: Vec<ScannedFile>) -> Vec<Sca
     merged
 }
 
+/// Store key: which seedbox account and folder the saved queue is for.
+const QUEUE_FOR: &str = "queue_for";
+
+/// The seedbox account and folder a queued name refers to (no secrets).
+fn queue_identity(settings: &Settings) -> String {
+    let l = &settings.lftp;
+    format!(
+        "{}@{}:{}{}",
+        l.remote_username, l.remote_address, l.remote_port, l.remote_path
+    )
+}
+
+/// The saved queue, unless it was saved for another seedbox account or
+/// folder: a name there is not the same file here. (A queue saved before
+/// this was recorded is kept.)
+fn saved_queue(store: &mut Store, settings: &Settings) -> Vec<QueueEntry> {
+    let queue = store.queue().unwrap_or_default();
+    match store.value(QUEUE_FOR) {
+        Ok(Some(saved)) if saved != queue_identity(settings) && !queue.is_empty() => {
+            warn!(
+                items = queue.len(),
+                "the saved queue is for another seedbox or folder; not resuming it"
+            );
+            if let Err(e) = store.save_queue(&[]) {
+                warn!(error = %e, "could not clear the old queue");
+            }
+            Vec::new()
+        }
+        _ => queue,
+    }
+}
+
 /// The seedbox identity saved in the store.
 fn pinned_key(store: &Store) -> PinnedHostKey {
     PinnedHostKey {
@@ -463,6 +548,8 @@ impl<F: BackendFactory> Supervisor<F> {
         for e in bad {
             warn!(error = %e, "ignored a bad stored setting");
         }
+        let mut store = store;
+        let queue = saved_queue(&mut store, &settings);
         let pin = pinned_key(&store);
         let backend = factory.build(&settings, &pin);
         let unpacker = Arc::new(factory.unpacker());
@@ -474,14 +561,16 @@ impl<F: BackendFactory> Supervisor<F> {
                 redownload_allowed: store.redownload_allowed().unwrap_or_default(),
             },
             extracted: store.files(FileList::Extracted).unwrap_or_default(),
+            checked: store.checked().unwrap_or_default(),
+            unfinished: BTreeSet::new(),
+            checking: BTreeSet::new(),
             patterns: store.patterns().unwrap_or_default(),
-            queue: store
-                .queue()
-                .unwrap_or_default()
+            queue: queue
                 .into_iter()
                 .map(|e| QueueItem {
                     name: e.name,
                     attempts: e.attempts,
+                    mismatches: e.mismatches,
                     retry_at: None,
                     last_error: None,
                 })
@@ -539,6 +628,13 @@ impl<F: BackendFactory> Supervisor<F> {
 
     async fn run(mut self, mut requests: mpsc::Receiver<Request>) {
         info!("supervisor started");
+        {
+            // Before any download: copies a kill or power cut left half made.
+            let dir = PathBuf::from(&self.settings.lftp.local_path);
+            if !dir.as_os_str().is_empty() {
+                let _ = tokio::task::spawn_blocking(move || fetch::clean_seeds(&dir)).await;
+            }
+        }
         let mut tick = tokio::time::interval(self.config.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -615,7 +711,11 @@ impl<F: BackendFactory> Supervisor<F> {
         let stalled: Vec<String> = self
             .running
             .iter()
-            .filter(|(_, r)| r.stop_reason.is_none() && now.duration_since(r.last_progress) > stall)
+            .filter(|(_, r)| {
+                r.stop_reason.is_none()
+                    && r.phase.is_none()
+                    && now.duration_since(r.last_progress) > stall
+            })
             .map(|(n, _)| n.clone())
             .collect();
         for name in stalled {
@@ -678,10 +778,27 @@ impl<F: BackendFactory> Supervisor<F> {
                     || waiting
                         .iter()
                         .any(|n| naming::unfinished(&path, n, false) == Some(true));
-                LocalScanner::new(path, temp)
+                let mut files = LocalScanner::new(&path, temp)
                     .scan()
                     .map(|s| s.files)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                let fetch = fetch::fetch_dir(&path);
+                let fetching = seedsync_transfer::partial::claimed(&fetch);
+                // A download under way or stopped is in the fetch folder:
+                // shown with what it has so far, as when downloads were
+                // written in place, unless something of that name is in
+                // the download folder.
+                for name in &fetching {
+                    if files.iter().all(|f| f.name != *name)
+                        && let Ok(Some(f)) = LocalScanner::new(&fetch, temp).scan_single(name)
+                    {
+                        files.push(f);
+                    }
+                }
+                files.sort_by(|a, b| a.name.cmp(&b.name));
+                let mut unfinished = seedsync_transfer::partial::claimed(&path);
+                unfinished.extend(fetching);
+                Ok((files, unfinished))
             })
             .await
             .unwrap_or_else(|e| Err(format!("local scan crashed: {e}")));
@@ -693,21 +810,22 @@ impl<F: BackendFactory> Supervisor<F> {
     /// folder holds thousands of files.
     fn measure_progress(&mut self) {
         self.measuring = true;
-        let names: Vec<(String, bool)> = self
+        // Each in the folder it is written to (the fetch folder for a
+        // download beside something that isn't SeedSync's), with the names
+        // that download uses.
+        let names: Vec<(String, PathBuf, bool)> = self
             .running
             .iter()
-            .map(|(n, r)| (n.clone(), r.temp_file))
+            .map(|(n, r)| (n.clone(), r.dir.clone(), r.temp_file))
             .collect();
-        let root = PathBuf::from(&self.settings.lftp.local_path);
         let tx = self.events_tx.clone();
         let config = self.config_generation;
         tokio::spawn(async move {
             let entries = tokio::task::spawn_blocking(move || {
                 names
                     .into_iter()
-                    .map(|(n, temp)| {
-                        let scanner = LocalScanner::new(root.clone(), temp);
-                        let f = scanner.scan_single(&n).ok().flatten();
+                    .map(|(n, dir, temp)| {
+                        let f = LocalScanner::new(dir, temp).scan_single(&n).ok().flatten();
                         (n, f)
                     })
                     .collect::<Vec<_>>()
@@ -762,8 +880,10 @@ impl<F: BackendFactory> Supervisor<F> {
                 self.next_local_scan =
                     Instant::now() + ms(self.settings.controller.interval_ms_local_scan);
                 match result {
-                    Ok(files) => {
+                    Ok((files, unfinished)) => {
                         self.local = files;
+                        self.unfinished = unfinished;
+                        self.drop_stale_claims();
                         self.local_scanned = true;
                         self.clear_problem(&ProblemId::LocalFolder);
                     }
@@ -821,6 +941,38 @@ impl<F: BackendFactory> Supervisor<F> {
                     r.stop = Some(stop);
                 }
             }
+            Event::Verifying { name } => {
+                if let Some(r) = self.running.get_mut(&name) {
+                    r.phase = Some(Phase::Checking);
+                    self.dirty = true;
+                }
+            }
+            Event::Placing {
+                name,
+                config,
+                copy,
+                saved,
+            } => {
+                if let Some(r) = self.running.get_mut(&name)
+                    && r.config == config
+                    && config == self.config_generation
+                {
+                    r.phase = Some(Phase::Finishing);
+                    self.dirty = true;
+                    // Saved before the copy is moved into place and its
+                    // claim ended, so no crash leaves a finished copy
+                    // without its record (an unfinished claim outranks it).
+                    if let Some(copy) = copy {
+                        self.record_checked(&name, copy);
+                    }
+                }
+                let _ = saved.send(());
+            }
+            Event::CheckEnded {
+                name,
+                config,
+                result,
+            } => self.on_check_ended(name, config, result),
             Event::Ended {
                 name,
                 config,
@@ -933,7 +1085,12 @@ impl<F: BackendFactory> Supervisor<F> {
         self.set_problem(problem);
     }
 
-    fn on_transfer_ended(&mut self, name: String, config: u64, result: Result<(), TransferError>) {
+    fn on_transfer_ended(
+        &mut self,
+        name: String,
+        config: u64,
+        result: Result<Done, TransferError>,
+    ) {
         if !self.running.get(&name).is_some_and(|r| r.config == config) {
             return;
         }
@@ -946,12 +1103,35 @@ impl<F: BackendFactory> Supervisor<F> {
         }
         let elapsed = run.started.elapsed();
         match result {
-            Ok(()) => {
+            Ok(done) => {
                 info!(%name, secs = elapsed.as_secs(), "download complete");
-                self.notice(format!("Downloaded '{name}'"));
                 self.remove_from_queue(&name);
-                let size = self.model_file(&name).and_then(|f| f.remote_size);
-                self.record_download(&name, size);
+                let size = match &done {
+                    Done::Checked(copy) => {
+                        self.notice(format!(
+                            "Downloaded '{name}' and checked it against the seedbox"
+                        ));
+                        self.record_checked(&name, *copy);
+                        Some(copy.size)
+                    }
+                    Done::Unchecked(why) => {
+                        warn!(%name, %why, "download not checked against the seedbox");
+                        self.notice(format!(
+                            "Downloaded '{name}', but couldn't check it against the seedbox: {why}"
+                        ));
+                        self.forget_checked(&name);
+                        self.model_file(&name).and_then(|f| f.remote_size)
+                    }
+                    Done::Kept(why) => {
+                        warn!(%name, %why, "new copy not taken");
+                        self.forget_checked(&name);
+                        self.notice(format!("'{name}': {why}"));
+                        None
+                    }
+                };
+                if !matches!(done, Done::Kept(_)) {
+                    self.record_download(&name, size);
+                }
                 self.clear_problem(&ProblemId::DownloadFailing(name.clone()));
                 self.clear_problem(&ProblemId::LocalPermission(name.clone()));
                 // Show the finished file straight away.
@@ -988,6 +1168,32 @@ impl<F: BackendFactory> Supervisor<F> {
             K::Auth => self.set_problem(Problem::login_refused(e.message)),
             K::HostKeyChanged => self.set_problem(Problem::host_key_changed(e.message)),
             K::EngineMissing => self.set_problem(Problem::engine_missing(e.message)),
+            // Kept queued and retried: permissions on a seedbox often
+            // change (a torrent client finishing), and after a few tries
+            // the "keeps failing" problem explains it.
+            K::RemotePermission => self.retry_later(name, e.message),
+            // Something not SeedSync's appeared where the download was to
+            // go; the next try downloads beside it.
+            K::LocalExists => self.retry_later(name, e.message),
+            // Counted with the queue entry, so a restart doesn't start the
+            // count over; each try fetches the whole copy again.
+            K::Mismatch | K::RemoteChanged => {
+                let Some(item) = self.queue.iter_mut().find(|q| q.name == name) else {
+                    return;
+                };
+                item.mismatches = item.mismatches.saturating_add(1);
+                let tries = item.mismatches;
+                if tries >= MAX_MISMATCHES {
+                    self.remove_from_queue(name);
+                    self.set_problem(if e.kind == K::Mismatch {
+                        Problem::keeps_differing(name, tries, e.message)
+                    } else {
+                        Problem::keeps_changing(name, tries, e.message)
+                    });
+                } else {
+                    self.retry_later(name, e.message);
+                }
+            }
             K::RemoteMissing => {
                 self.remove_from_queue(name);
                 self.notice(format!(
@@ -1135,7 +1341,9 @@ impl<F: BackendFactory> Supervisor<F> {
                 Ok(())
             }
             Command::DeleteLocal => self.delete_local(name),
-            Command::DeleteRemote => self.delete_remote(name),
+            Command::DeleteRemote => self.delete_remote(name, true),
+            Command::DeleteRemoteAnyway => self.delete_remote(name, false),
+            Command::Check => self.check_copy(name),
         }
     }
 
@@ -1228,6 +1436,8 @@ impl<F: BackendFactory> Supervisor<F> {
         }
         let address_changed = self.settings.lftp.remote_address != settings.lftp.remote_address
             || self.settings.lftp.remote_port != settings.lftp.remote_port;
+        // Queued names mean files of that seedbox account and folder.
+        let queue_scope_changed = queue_identity(&self.settings) != queue_identity(&settings);
         let local_path_changed = self.settings.lftp.local_path != settings.lftp.local_path;
         self.settings = settings;
         if address_changed {
@@ -1248,6 +1458,14 @@ impl<F: BackendFactory> Supervisor<F> {
                 let _ = x.stop.send(true);
             }
             self.extract_queue.clear();
+            if queue_scope_changed && !self.queue.is_empty() {
+                let n = self.queue.len();
+                self.queue.clear();
+                self.notice(format!(
+                    "Removed {n} queued download(s) for the previous seedbox or folder"
+                ));
+            }
+            self.save_queue();
             self.remote = None;
             self.remote_complete = false;
             self.local.clear();
@@ -1357,6 +1575,7 @@ impl<F: BackendFactory> Supervisor<F> {
         let item = QueueItem {
             name: name.to_owned(),
             attempts: 0,
+            mismatches: 0,
             retry_at: None,
             last_error: None,
         };
@@ -1384,9 +1603,14 @@ impl<F: BackendFactory> Supervisor<F> {
                 name: q.name.clone(),
                 is_dir: self.model_file(&q.name).is_some_and(|f| f.is_dir),
                 attempts: q.attempts,
+                mismatches: q.mismatches,
             })
             .collect();
-        match self.store.save_queue(&entries) {
+        let saved = self.store.save_queue(&entries).and_then(|()| {
+            self.store
+                .set_value(QUEUE_FOR, &queue_identity(&self.settings))
+        });
+        match saved {
             Ok(()) => self.clear_problem(&ProblemId::Database),
             Err(e) => {
                 error!(error = %e, "could not save the queue");
@@ -1468,18 +1692,26 @@ impl<F: BackendFactory> Supervisor<F> {
 
     fn start_transfer(&mut self, name: String, is_dir: bool, size: Option<u64>) {
         let mut job = TransferJob::from_settings(&self.settings, name.clone(), is_dir, size);
-        if is_dir
-            && let Some(dir) = self
-                .remote
-                .as_deref()
-                .and_then(|r| r.iter().find(|f| f.name == name))
-        {
+        let remote = self
+            .remote
+            .as_deref()
+            .and_then(|r| r.iter().find(|f| f.name == name))
+            .cloned();
+        if is_dir && let Some(dir) = &remote {
             job.files = remote_file_sizes(dir);
         }
+        // Whatever an earlier check said, this download makes a new copy.
+        self.forget_checked(&name);
         let total = self.settings.lftp.num_max_total_connections;
         if total > 0 {
             job.connection_limit = (total / self.slots()).max(1);
         }
+        let local_dir = PathBuf::from(&self.settings.lftp.local_path);
+        let placement = fetch::place(&local_dir, &name, is_dir);
+        if placement.seed {
+            info!(%name, "probably SeedSync's unfinished download, not surely; continuing a copy beside it");
+        }
+        job.local_dir = placement.dir.clone();
         let now = Instant::now();
         self.running.insert(
             name.clone(),
@@ -1492,36 +1724,41 @@ impl<F: BackendFactory> Supervisor<F> {
                 last_bytes: None,
                 last_progress: now,
                 speed: None,
+                phase: None,
+                dir: placement.dir.clone(),
             },
         );
         info!(%name, is_dir, "starting download");
         let engine = self.engine.clone();
+        // Its own connection for the final check, like delete.
+        let mut lister = self.factory.build(&self.settings, &self.pinned()).lister;
         let tx = self.events_tx.clone();
         let config = self.config_generation;
         tokio::spawn(async move {
             // Go on with the names an earlier attempt used, whatever the
-            // setting says by now.
-            let (root, item) = (job.local_dir.clone(), name.clone());
-            let earlier =
-                tokio::task::spawn_blocking(move || naming::unfinished(&root, &item, is_dir))
-                    .await
-                    .unwrap_or_default();
+            // setting says by now: the one under way in the fetch folder,
+            // or else one an older version left in the download folder
+            // (copied to go on with, or replaced once this one is checked).
+            let (fetch, root, item) = (placement.dir.clone(), local_dir.clone(), name.clone());
+            let earlier = tokio::task::spawn_blocking(move || {
+                naming::unfinished(&fetch, &item, is_dir)
+                    .or_else(|| naming::unfinished(&root, &item, is_dir))
+            })
+            .await
+            .unwrap_or_default();
             if let Some(temp) = earlier {
                 job.use_temp_file = temp;
             }
-            let result = match engine.start(&job).await {
-                Ok(t) => {
-                    let _ = tx
-                        .send(Event::Started {
-                            name: name.clone(),
-                            stop: t.stop_handle(),
-                            temp_file: job.use_temp_file,
-                        })
-                        .await;
-                    t.wait().await
-                }
-                Err(e) => Err(e),
-            };
+            let result = download(
+                &*engine,
+                &mut lister,
+                &job,
+                &placement,
+                &local_dir,
+                remote.as_ref(),
+                (config, &tx),
+            )
+            .await;
             let _ = tx
                 .send(Event::Ended {
                     name,
@@ -1530,6 +1767,117 @@ impl<F: BackendFactory> Supervisor<F> {
                 })
                 .await;
         });
+    }
+
+    /// What comparing the local copy of `name` with the seedbox's needs.
+    fn check_job(&self, name: &str) -> Result<TransferJob, String> {
+        let file = self
+            .model_file(name)
+            .ok_or_else(|| format!("'{name}' not found"))?;
+        let mut job = TransferJob::from_settings(
+            &self.settings,
+            name.to_owned(),
+            file.is_dir,
+            file.remote_size,
+        );
+        if file.is_dir
+            && let Some(dir) = self
+                .remote
+                .as_deref()
+                .and_then(|r| r.iter().find(|f| f.name == name))
+        {
+            job.files = remote_file_sizes(dir);
+        }
+        Ok(job)
+    }
+
+    /// Compares the local copy of `name` with the seedbox's, downloading
+    /// nothing. A match makes it Downloaded; nothing is changed either way.
+    fn check_copy(&mut self, name: &str) -> Result<(), String> {
+        if self.running.contains_key(name) || self.queue.iter().any(|q| q.name == name) {
+            return Err(format!(
+                "'{name}' is being downloaded; it is checked when that ends"
+            ));
+        }
+        if !self.checking.insert(name.to_owned()) {
+            return Ok(());
+        }
+        let job = match self.check_job(name) {
+            Ok(job) => job,
+            Err(e) => {
+                self.checking.remove(name);
+                return Err(e);
+            }
+        };
+        self.notice(format!("Checking '{name}' against the seedbox"));
+        let mut lister = self.factory.build(&self.settings, &self.pinned()).lister;
+        let tx = self.events_tx.clone();
+        let config = self.config_generation;
+        let name = name.to_owned();
+        let remote = self
+            .remote
+            .as_deref()
+            .and_then(|r| r.iter().find(|f| f.name == name))
+            .cloned();
+        let root = PathBuf::from(&self.settings.lftp.local_path);
+        tokio::spawn(async move {
+            let mut result = verify::verify(&mut lister, &job).await;
+            if let Ok(verify::Checked::Same { copy, .. }) = &mut result {
+                let (item, temp) = (name.clone(), job.use_temp_file);
+                let here = tokio::task::spawn_blocking(move || {
+                    LocalScanner::new(root, temp)
+                        .scan_single(&item)
+                        .ok()
+                        .flatten()
+                })
+                .await
+                .ok()
+                .flatten();
+                *copy = verify::with_trees(*copy, remote.as_ref(), here.as_ref());
+            }
+            let _ = tx
+                .send(Event::CheckEnded {
+                    name,
+                    config,
+                    result,
+                })
+                .await;
+        });
+        Ok(())
+    }
+
+    fn on_check_ended(
+        &mut self,
+        name: String,
+        config: u64,
+        result: Result<verify::Checked, TransferError>,
+    ) {
+        self.checking.remove(&name);
+        if config != self.config_generation {
+            return;
+        }
+        match result {
+            Ok(verify::Checked::Same { copy, .. }) => {
+                self.notice(format!("'{name}' matches the seedbox"));
+                self.record_checked(&name, copy);
+            }
+            Ok(verify::Checked::Unchecked(why)) => {
+                self.notice(format!("Couldn't check '{name}': {why}"));
+            }
+            Ok(verify::Checked::Differs(files)) => {
+                self.forget_checked(&name);
+                self.notice(format!(
+                    "'{name}' here is different from the seedbox's ({} file(s) differ). Your copy was left as it is; queue it to download the seedbox's copy beside it, which replaces it once it checks out",
+                    files.len()
+                ));
+            }
+            Ok(verify::Checked::Changed(why)) => {
+                self.notice(format!(
+                    "Couldn't check '{name}' now: {why}. Try again later"
+                ));
+            }
+            Err(e) => self.notice(format!("Couldn't check '{name}': {e}")),
+        }
     }
 
     // ---------- extraction ----------
@@ -1663,23 +2011,39 @@ impl<F: BackendFactory> Supervisor<F> {
         if !self.deleting.insert(name.to_owned()) {
             return Ok(());
         }
-        let path = PathBuf::from(&self.settings.lftp.local_path).join(name);
+        let local_dir = PathBuf::from(&self.settings.lftp.local_path);
+        let path = local_dir.join(name);
+        self.forget_checked(name);
         let tx = self.events_tx.clone();
         let config = self.config_generation;
         let name = name.to_owned();
         info!(%name, "deleting local copy");
+        let owned_name = name.clone();
+        let temp_names = self.settings.lftp.use_temp_file;
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
+                // SeedSync's own leftovers of it go too: a copy being
+                // fetched beside it and the download records.
+                // A swap left half-way is given up; what it replaced stays.
+                fetch::drop_swap(&local_dir, &owned_name)?;
+                let fetching = fetch::remove_fetched(&local_dir, &owned_name)?;
+                seedsync_transfer::partial::release(&local_dir, &owned_name)?;
+                fetch::remove_any(&seedsync_transfer::partial::status_path(&path))?;
                 // symlink_metadata: a link is removed itself, never followed.
-                let meta = std::fs::symlink_metadata(&path)?;
+                let meta = match std::fs::symlink_metadata(&path) {
+                    // Only the download under way was here, or what an
+                    // older version left under lftp's temporary name.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let partial =
+                            fetch::remove_lftp_partial(&local_dir, &owned_name, temp_names)?;
+                        return if fetching || partial { Ok(()) } else { Err(e) };
+                    }
+                    other => other?,
+                };
                 if meta.is_dir() {
                     // Hidden from the scan, so nobody would know.
                     if let Some(kept) = seedsync_extract::kept_files_in(&path)? {
-                        return Err(std::io::Error::other(format!(
-                            "{} still has files kept from an interrupted extraction. Move them \
-                             out or delete that folder first",
-                            kept.display()
-                        )));
+                        return Err(seedsync_extract::kept_error(&kept));
                     }
                     std::fs::remove_dir_all(&path)
                 } else {
@@ -1702,10 +2066,19 @@ impl<F: BackendFactory> Supervisor<F> {
         Ok(())
     }
 
-    fn delete_remote(&mut self, name: &str) -> Result<(), String> {
+    /// Deletes `name` on the seedbox. With `recheck` (the plain delete,
+    /// allowed for a checked copy), both copies are compared again first,
+    /// and nothing is deleted unless the copy here still matches the
+    /// seedbox's: it may be the last good copy.
+    fn delete_remote(&mut self, name: &str, recheck: bool) -> Result<(), String> {
         if !is_plain_name(name) {
             return Err(format!("'{name}' is not a single file or folder name"));
         }
+        let job = if recheck {
+            Some(self.check_job(name)?)
+        } else {
+            None
+        };
         if !self.deleting.insert(name.to_owned()) {
             return Ok(());
         }
@@ -1717,7 +2090,16 @@ impl<F: BackendFactory> Supervisor<F> {
         let name = name.to_owned();
         info!(%name, "deleting on the seedbox");
         tokio::spawn(async move {
-            let result = lister.delete(&name).await.map_err(|e| e.to_string());
+            let result = match job {
+                None => lister.delete(&name).await.map_err(|e| e.to_string()),
+                Some(job) => match checked_files(&mut lister, job).await {
+                    Ok(files) => lister
+                        .delete_files(&name, &files)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(why) => Err(why),
+                },
+            };
             lister.disconnect().await;
             let _ = tx
                 .send(Event::Deleted {
@@ -1769,6 +2151,56 @@ impl<F: BackendFactory> Supervisor<F> {
             .map(|i| &self.model[i])
     }
 
+    /// Forgets claims whose download is gone from disk (deleted or moved
+    /// away by the user) and that nothing is running for. Otherwise a file
+    /// the user later puts there under the same name would look like
+    /// SeedSync's own unfinished download.
+    fn drop_stale_claims(&mut self) {
+        let local = PathBuf::from(&self.settings.lftp.local_path);
+        let fetch = fetch::fetch_dir(&local);
+        let stale: Vec<String> = self
+            .unfinished
+            .iter()
+            .filter(|n| !self.running.contains_key(*n))
+            .cloned()
+            .collect();
+        for name in stale {
+            let mut still_claimed = false;
+            for dir in [&local, &fetch] {
+                if !seedsync_transfer::partial::exists(dir, &name) {
+                    if let Err(e) = seedsync_transfer::partial::release(dir, &name) {
+                        warn!(%name, error = %e, "could not forget a stale claim");
+                        still_claimed = true;
+                    }
+                } else if seedsync_transfer::partial::owns(dir, &name, true)
+                    || seedsync_transfer::partial::owns(dir, &name, false)
+                {
+                    still_claimed = true;
+                }
+            }
+            if !still_claimed {
+                info!(%name, "forgot the claim of a download that is gone");
+                self.unfinished.remove(&name);
+                let _ = std::fs::remove_dir(&fetch);
+            }
+        }
+    }
+
+    fn record_checked(&mut self, name: &str, copy: CheckedCopy) {
+        if let Err(e) = self.store.record_checked(name, copy) {
+            self.set_problem(Problem::database(e.to_string()));
+        }
+        self.checked.insert(name.to_owned(), copy);
+    }
+
+    fn forget_checked(&mut self, name: &str) {
+        if self.checked.remove(name).is_some()
+            && let Err(e) = self.store.forget_checked(name)
+        {
+            self.set_problem(Problem::database(e.to_string()));
+        }
+    }
+
     fn record_download(&mut self, name: &str, remote_size: Option<u64>) {
         if let Err(e) = self.store.record_download(name, remote_size) {
             self.set_problem(Problem::database(e.to_string()));
@@ -1785,6 +2217,7 @@ impl<F: BackendFactory> Supervisor<F> {
                 ActiveTransfer {
                     running: false,
                     speed: None,
+                    phase: None,
                 },
             );
         }
@@ -1794,6 +2227,7 @@ impl<F: BackendFactory> Supervisor<F> {
                 ActiveTransfer {
                     running: true,
                     speed: r.speed,
+                    phase: r.phase,
                 },
             );
         }
@@ -1812,6 +2246,8 @@ impl<F: BackendFactory> Supervisor<F> {
             downloaded: Some(&downloaded),
             extracted: Some(&self.extracted),
             extracting: Some(&extracting),
+            checked: Some(&self.checked),
+            unfinished: Some(&self.unfinished),
         });
 
         // A file deleted locally is no longer extracted; if it comes back it
@@ -1842,11 +2278,14 @@ impl<F: BackendFactory> Supervisor<F> {
 
         // Files that reached Downloaded by any route are remembered (as in
         // SeedSync v0.8.6), so moving them away later doesn't re-download.
+        // A complete but unchecked copy too: the history only stops
+        // automatic downloads, it doesn't make a copy trusted.
         let newly: Vec<(String, Option<u64>)> = self
             .model
             .iter()
             .filter(|f| {
-                f.state == FileState::Downloaded && !self.history.downloaded.contains_key(&f.name)
+                matches!(f.state, FileState::Downloaded | FileState::Unchecked)
+                    && !self.history.downloaded.contains_key(&f.name)
             })
             .map(|f| (f.name.clone(), f.remote_size))
             .collect();
@@ -2076,6 +2515,513 @@ fn is_plain_name(name: &str) -> bool {
         || name.contains('/')
         || name.contains('\\')
         || name.contains('\0'))
+}
+
+/// The seedbox's item as a fresh, complete listing shows it now.
+async fn listed_now<L: RemoteLister>(lister: &mut L, name: &str) -> Result<ScannedFile, String> {
+    let listing = lister
+        .scan()
+        .await
+        .map_err(|e| format!("not deleted: couldn't list the seedbox folder ({e})"))?;
+    if !listing.complete {
+        return Err("not deleted: the seedbox folder couldn't be listed completely".to_owned());
+    }
+    listing
+        .files
+        .into_iter()
+        .find(|f| f.name == name)
+        .ok_or_else(|| format!("not deleted: '{name}' is no longer on the seedbox"))
+}
+
+/// Before a seedbox delete: lists the item afresh, compares every file of
+/// that listing with the copy here, and lists it again. Gives the files
+/// (paths under the seedbox folder) that were checked and are still as
+/// they were; nothing else may be deleted.
+async fn checked_files<L: RemoteLister>(
+    lister: &mut L,
+    mut job: TransferJob,
+) -> Result<Vec<String>, String> {
+    let before = listed_now(lister, &job.name).await?;
+    if before.is_dir != job.is_dir {
+        return Err("not deleted: the seedbox's copy is a different kind of item now".to_owned());
+    }
+    if before.is_dir {
+        job.files = remote_file_sizes(&before);
+    } else {
+        job.expected_size = Some(before.size);
+    }
+    match verify::verify(lister, &job).await {
+        Ok(verify::Checked::Same { .. }) => {}
+        Ok(verify::Checked::Unchecked(why)) => {
+            return Err(format!(
+                "not deleted: the copy here couldn't be checked against the seedbox's ({why})"
+            ));
+        }
+        Ok(verify::Checked::Differs(_)) => {
+            return Err("not deleted: the copy here no longer matches the seedbox's".to_owned());
+        }
+        Ok(verify::Checked::Changed(why)) => return Err(format!("not deleted: {why}")),
+        Err(e) => {
+            return Err(format!(
+                "not deleted: couldn't compare the copies first ({e})"
+            ));
+        }
+    }
+    let after = listed_now(lister, &job.name).await?;
+    if after.is_dir != before.is_dir
+        || seedsync_core::model::remote_fingerprint(&after)
+            != seedsync_core::model::remote_fingerprint(&before)
+    {
+        return Err("not deleted: the seedbox's copy changed while it was checked".to_owned());
+    }
+    Ok(if before.is_dir {
+        job.files
+            .iter()
+            .filter_map(|(rel, _)| {
+                let parts: Option<Vec<&str>> =
+                    rel.components().map(|c| c.as_os_str().to_str()).collect();
+                Some(format!("{}/{}", job.name, parts?.join("/")))
+            })
+            .collect()
+    } else {
+        vec![job.name.clone()]
+    })
+}
+
+/// Runs blocking file work off the async threads; an error becomes a
+/// transfer error starting with `what`.
+async fn off_thread<T: Send + 'static>(
+    what: &'static str,
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, TransferError> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(TransferError::new(
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                TransferErrorKind::LocalPermission
+            } else {
+                TransferErrorKind::Temporary
+            },
+            format!("{what}: {e}"),
+        )),
+        Err(e) => Err(TransferError::new(
+            TransferErrorKind::Temporary,
+            format!("{what}: {e}"),
+        )),
+    }
+}
+
+/// What to say when files placed by a swap were changed by someone before
+/// the swap could confirm them: they are left, and what they replaced kept.
+fn changed_after_placing(changed: &[PathBuf]) -> String {
+    let first = changed
+        .first()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    format!(
+        "{} file(s) (first {first}) changed after they were moved into place, so they are left as \
+         they are and the files they replaced are kept in {}/{}",
+        changed.len(),
+        seedsync_core::FETCH_DIR,
+        ".seedsync-swaps"
+    )
+}
+
+/// Runs one download, compares it with the seedbox and, if it checks out,
+/// puts it in place. Nothing that wasn't SeedSync's is changed or deleted
+/// at any point.
+async fn download<E: Engine, L: RemoteLister>(
+    engine: &E,
+    lister: &mut L,
+    job: &TransferJob,
+    placement: &fetch::Placement,
+    local_dir: &std::path::Path,
+    remote: Option<&ScannedFile>,
+    (config, tx): (u64, &mpsc::Sender<Event<impl Send + 'static>>),
+) -> Result<Done, TransferError> {
+    let blocking = |what: &'static str, f: Box<dyn FnOnce() -> std::io::Result<()> + Send>| async move {
+        match tokio::task::spawn_blocking(f).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(TransferError::new(
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    TransferErrorKind::LocalPermission
+                } else {
+                    TransferErrorKind::Temporary
+                },
+                format!("{what}: {e}"),
+            )),
+            Err(e) => Err(TransferError::new(
+                TransferErrorKind::Temporary,
+                format!("{what}: {e}"),
+            )),
+        }
+    };
+    // Tells the supervisor the copy is being moved into place, saving the
+    // check's record first, and waits until it is saved.
+    let placing = |copy: Option<CheckedCopy>| {
+        let name = job.name.clone();
+        async move {
+            let (saved, done) = oneshot::channel();
+            let _ = tx
+                .send(Event::Placing {
+                    name,
+                    config,
+                    copy,
+                    saved,
+                })
+                .await;
+            let _ = done.await;
+        }
+    };
+    // The copy as it is now in `dir`, for the check's record.
+    let scan_here = |dir: PathBuf| {
+        let (item, temp) = (job.name.clone(), job.use_temp_file);
+        async move {
+            tokio::task::spawn_blocking(move || {
+                LocalScanner::new(dir, temp)
+                    .scan_single(&item)
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+    };
+    if fetch::swap_pending(local_dir, &job.name) {
+        // An earlier try stopped half-way through moving the checked copy
+        // into place: that is finished first, then checked where it is.
+        let (stop, _) = StopHandle::new();
+        let _ = tx
+            .send(Event::Started {
+                name: job.name.clone(),
+                stop: stop.clone(),
+                temp_file: job.use_temp_file,
+            })
+            .await;
+        let (root, item) = (local_dir.to_owned(), job.name.clone());
+        let changed = off_thread(
+            "could not finish moving the checked download into place",
+            move || fetch::resume_swap(&root, &item),
+        )
+        .await?
+        .unwrap_or_default();
+        if !changed.is_empty() {
+            return Ok(Done::Kept(changed_after_placing(&changed)));
+        }
+        let _ = tx
+            .send(Event::Verifying {
+                name: job.name.clone(),
+            })
+            .await;
+        let mut in_place = job.clone();
+        in_place.local_dir = local_dir.to_owned();
+        let checked = tokio::select! {
+            c = verify::verify(lister, &in_place) => c?,
+            () = stop.stopped() => {
+                return Err(TransferError::new(
+                    TransferErrorKind::Stopped,
+                    "stopped while checking against the seedbox",
+                ));
+            }
+        };
+        return match checked {
+            verify::Checked::Same { copy, .. } => {
+                let here = scan_here(local_dir.to_owned()).await;
+                let copy = verify::with_trees(copy, remote, here.as_ref());
+                placing(Some(copy)).await;
+                Ok(Done::Checked(copy))
+            }
+            verify::Checked::Unchecked(why) => {
+                placing(None).await;
+                Ok(Done::Unchecked(why))
+            }
+            verify::Checked::Differs(_) | verify::Checked::Changed(_) => Err(TransferError::new(
+                TransferErrorKind::Temporary,
+                "the copy moved into place no longer matches the seedbox; it is downloaded again",
+            )),
+        };
+    }
+    {
+        let dir = placement.dir.clone();
+        blocking(
+            "could not create the fetch folder",
+            Box::new(move || std::fs::create_dir_all(dir)),
+        )
+        .await?;
+    }
+    if placement.seed {
+        // Probably SeedSync's own unfinished download, but not surely: it
+        // is never written to. A copy goes on in the fetch folder instead.
+        // A stop ends the copy too.
+        let (stop, _) = StopHandle::new();
+        let _ = tx
+            .send(Event::Started {
+                name: job.name.clone(),
+                stop: stop.clone(),
+                temp_file: job.use_temp_file,
+            })
+            .await;
+        let (root, item, is_dir) = (local_dir.to_owned(), job.name.clone(), job.is_dir);
+        let asked = stop.clone();
+        let copied = tokio::task::spawn_blocking(move || {
+            fetch::seed(&root, &item, is_dir, &|| asked.is_stopped())
+        })
+        .await;
+        if stop.is_stopped() {
+            return Err(TransferError::new(
+                TransferErrorKind::Stopped,
+                "stopped while copying the unfinished download",
+            ));
+        }
+        match copied {
+            Ok(Ok(fetch::Seeded::Copied)) => {
+                info!(name = %job.name, "continuing a copy of the unfinished download in the fetch folder")
+            }
+            Ok(Ok(fetch::Seeded::Afresh(e))) => {
+                warn!(name = %job.name, error = %e, "could not copy the unfinished download; downloading it afresh beside it")
+            }
+            // Nobody could tell later which version of it was there, so
+            // nothing is downloaded that would replace it: tried again.
+            Ok(Err(e)) => {
+                return Err(TransferError::new(
+                    TransferErrorKind::Temporary,
+                    format!("could not copy the unfinished download to carry on: {e}"),
+                ));
+            }
+            Err(e) => {
+                return Err(TransferError::new(
+                    TransferErrorKind::Temporary,
+                    format!("could not copy the unfinished download to carry on: {e}"),
+                ));
+            }
+        }
+    }
+    let t = engine.start(job).await?;
+    let stop = t.stop_handle();
+    let _ = tx
+        .send(Event::Started {
+            name: job.name.clone(),
+            stop: stop.clone(),
+            temp_file: job.use_temp_file,
+        })
+        .await;
+    let ended = t.wait().await;
+    // Record which file this download is, whatever the outcome, so one the
+    // user puts there instead later is never taken for SeedSync's.
+    {
+        let (dir, name) = (placement.dir.clone(), job.name.clone());
+        let _ = tokio::task::spawn_blocking(move || seedsync_transfer::partial::stamp(&dir, &name))
+            .await;
+    }
+    ended?;
+    let _ = tx
+        .send(Event::Verifying {
+            name: job.name.clone(),
+        })
+        .await;
+    // lftp never syncs; make the copy durable before it can count as
+    // checked (a checked copy may be deleted on the seedbox).
+    {
+        let (dir, name) = (placement.dir.clone(), job.name.clone());
+        blocking(
+            "could not save the download to disk",
+            Box::new(move || fetch::flush(&dir, &name)),
+        )
+        .await?;
+    }
+    let checked = tokio::select! {
+        c = verify::verify(lister, job) => c?,
+        () = stop.stopped() => {
+            return Err(TransferError::new(
+                TransferErrorKind::Stopped,
+                "stopped while checking against the seedbox",
+            ));
+        }
+    };
+    let (dir, name, is_dir) = (placement.dir.clone(), job.name.clone(), job.is_dir);
+    let local_dir = local_dir.to_owned();
+    let temp_names = job.use_temp_file;
+    // Moves the checked files into the download folder, each with the
+    // checksum it was checked with.
+    let swap = |sums: Vec<(PathBuf, [u8; 32])>, over: fetch::Over| {
+        let root = dir.join(&name);
+        let verified: Vec<(PathBuf, [u8; 32])> = sums
+            .into_iter()
+            .filter_map(|(path, sha)| {
+                path.strip_prefix(&root)
+                    .ok()
+                    .map(|rel| (rel.to_owned(), sha))
+            })
+            .collect();
+        let (ld, item) = (local_dir.clone(), name.clone());
+        off_thread(
+            "could not move the checked download into place",
+            move || fetch::swap_in(&ld, &item, &verified, temp_names, over),
+        )
+    };
+    // An unfinished download continued from a copy, changed in the
+    // download folder since it was copied: that version is kept.
+    let edited = {
+        let (root, item) = (local_dir.clone(), name.clone());
+        off_thread("could not look at the download folder", move || {
+            Ok(seedsync_transfer::partial::changed_since_copied(
+                &root, &item,
+            ))
+        })
+        .await?
+    };
+    // Lets the new copy go; what is in the download folder stays, and from
+    // now on it is a file like any other there.
+    let keep_theirs = || {
+        let (root, item) = (local_dir.clone(), name.clone());
+        blocking(
+            "could not remove the new copy",
+            Box::new(move || {
+                fetch::drop_staged(&root, &item)?;
+                seedsync_transfer::partial::release(&root, &item)
+            }),
+        )
+    };
+    let changed_here = || {
+        Done::Kept(
+            "the unfinished download here was changed after SeedSync copied it to carry on, \
+             so it was kept and the new copy let go; queue it again to replace it"
+                .to_owned(),
+        )
+    };
+    if edited
+        && !matches!(
+            checked,
+            verify::Checked::Differs(_) | verify::Checked::Changed(_)
+        )
+    {
+        keep_theirs().await?;
+        return Ok(changed_here());
+    }
+    match checked {
+        verify::Checked::Same { copy, sums, .. } => {
+            // The copy as it is now in the fetch folder (moving it keeps
+            // every size and date).
+            let here = scan_here(dir.clone()).await;
+            let copy = verify::with_trees(copy, remote, here.as_ref());
+            placing(Some(copy)).await;
+            match swap(sums, fetch::Over::SameName).await? {
+                fetch::Swapped::Done(changed) if changed.is_empty() => Ok(Done::Checked(copy)),
+                fetch::Swapped::Done(changed) => Ok(Done::Kept(changed_after_placing(&changed))),
+                // Changed since the look above.
+                fetch::Swapped::InTheWay(what) => {
+                    info!(name = %job.name, there = %what.display(), "changed just before it was to be replaced; kept");
+                    keep_theirs().await?;
+                    Ok(changed_here())
+                }
+            }
+        }
+        verify::Checked::Unchecked(why) => {
+            // A copy that couldn't be checked never replaces anything:
+            // it goes into place only where nothing is in its way but
+            // SeedSync's own unfinished download it continued, and
+            // otherwise what is there is kept and the copy let go.
+            let (root, item) = (local_dir.clone(), name.clone());
+            let free = off_thread("could not look at the download folder", move || {
+                Ok(fetch::nothing_in_the_way(&root, &item, is_dir))
+            })
+            .await?;
+            let kept = |why: String| {
+                Done::Kept(format!(
+                    "couldn't check the new copy against the seedbox ({why}), so the copy that was already here was kept"
+                ))
+            };
+            if !free {
+                keep_theirs().await?;
+                return Ok(kept(why));
+            }
+            placing(None).await;
+            let (d, item) = (dir.clone(), name.clone());
+            let sums = off_thread("could not read the download", move || {
+                fetch::sums_of(&d, &item)
+            })
+            .await?;
+            // Reading the download can take minutes. Anything that arrived
+            // or changed in the download folder meanwhile is seen here and
+            // stays.
+            match swap(sums, fetch::Over::Nothing).await? {
+                fetch::Swapped::Done(changed) if changed.is_empty() => Ok(Done::Unchecked(why)),
+                fetch::Swapped::Done(changed) => Ok(Done::Kept(changed_after_placing(&changed))),
+                fetch::Swapped::InTheWay(what) => {
+                    info!(name = %job.name, there = %what.display(), "arrived while the unchecked copy was read; kept");
+                    keep_theirs().await?;
+                    Ok(kept(why))
+                }
+            }
+        }
+        verify::Checked::Differs(files) => {
+            let count = files.len();
+            let not_here = files
+                .iter()
+                .filter(|f| std::fs::symlink_metadata(f).map_or(true, |m| !m.is_file()))
+                .count();
+            let first = files
+                .first()
+                .and_then(|f| f.strip_prefix(&placement.dir).ok())
+                .map(|f| f.display().to_string())
+                .unwrap_or_default();
+            // Only SeedSync's own download is touched: the files that came
+            // out wrong are fetched again.
+            let shown = job.name.clone();
+            let removed = off_thread("could not remove a download that didn't match", move || {
+                fetch::discard(&dir, &shown, is_dir, &files)
+            })
+            .await?;
+            Err(TransferError::new(
+                TransferErrorKind::Mismatch,
+                if !removed {
+                    format!(
+                        "'{first}' did not match the seedbox; the copy here may not be SeedSync's \
+                         own, so it is left as it is and the next try downloads beside it"
+                    )
+                } else if not_here > 0 {
+                    format!(
+                        "{not_here} of the seedbox's files (first '{first}') weren't downloaded; \
+                         links inside a folder on the seedbox are not downloaded"
+                    )
+                } else if count == 1 {
+                    format!("'{first}' did not match the seedbox and is downloaded again")
+                } else {
+                    format!(
+                        "{count} files (first '{first}') did not match the seedbox and are downloaded again"
+                    )
+                },
+            ))
+        }
+        verify::Checked::Changed(why) => {
+            // An older version than the seedbox has now: fetched again from
+            // the start, in SeedSync's own download only.
+            let files: Vec<PathBuf> = if is_dir {
+                job.files
+                    .iter()
+                    .map(|(rel, _)| dir.join(&name).join(rel))
+                    .collect()
+            } else {
+                vec![dir.join(&name)]
+            };
+            let removed = off_thread("could not remove an outdated download", move || {
+                fetch::discard(&dir, &name, is_dir, &files)
+            })
+            .await?;
+            Err(TransferError::new(
+                TransferErrorKind::RemoteChanged,
+                if removed {
+                    format!("{why}; downloading it again")
+                } else {
+                    format!(
+                        "{why}; the copy here may not be SeedSync's own, so it is left as it is \
+                         and the next try downloads beside it"
+                    )
+                },
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

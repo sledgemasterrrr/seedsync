@@ -1209,13 +1209,29 @@ mod tests {
         }
     }
 
-    /// A folder that holds the only copy of something isn't replaced.
+    /// A folder that holds the only copy of something isn't replaced:
+    /// files an interrupted extraction kept, or (dot's fifth review) files a
+    /// download's move into place kept, under a download folder inside it.
     #[test]
     fn a_folder_with_kept_files_is_not_replaced() {
+        a_folder_with_kept_files_is_not_replaced_in(false);
+        a_folder_with_kept_files_is_not_replaced_in(true);
+    }
+
+    fn a_folder_with_kept_files_is_not_replaced_in(swap: bool) {
         let work = tempfile::tempdir().unwrap();
         let out = work.path().join("out");
         let inner = out.join("Show/Season");
-        let kept = crate::staging::make_backup(&inner).unwrap();
+        let kept = if swap {
+            let kept = inner
+                .join(seedsync_core::FETCH_DIR)
+                .join(seedsync_core::SWAPS_DIR)
+                .join("x.1");
+            std::fs::create_dir_all(&kept).unwrap();
+            kept
+        } else {
+            crate::staging::make_backup(&inner).unwrap()
+        };
         std::fs::create_dir(kept.join("old")).unwrap();
         std::fs::write(kept.join("old/0"), "only copy").unwrap();
         let extract = || {
@@ -1233,6 +1249,12 @@ mod tests {
         let before = tree(&out);
         let e = extract().unwrap_err().to_string();
         assert!(e.contains(kept.to_str().unwrap()), "{e}");
+        let kind = if swap {
+            "a download replaced"
+        } else {
+            "interrupted extraction"
+        };
+        assert!(e.contains(kind), "{e}");
         assert_eq!(tree(&out), before);
         // Once the files are taken out, the empty folder is no obstacle.
         std::fs::remove_file(kept.join("old/0")).unwrap();

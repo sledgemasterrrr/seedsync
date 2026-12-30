@@ -149,7 +149,9 @@ for (const engine of ["lftp", "native"])
 
       const files = () => readdirSync(server.downloads, { recursive: true }).map(String).sort();
       const suffix = tempFirst ? ".lftp" : "";
-      const partial = () => [`one.bin${suffix}.lftp-pget-status`, `dir/two.bin${suffix}.lftp-pget-status`];
+      // Downloads are written in the hidden fetch folder, then moved into place.
+      const fetching = ".seedsync-fetch/";
+      const partial = () => [`${fetching}one.bin${suffix}.lftp-pget-status`, `${fetching}dir/two.bin${suffix}.lftp-pget-status`];
       await expect.poll(() => partial().every((f) => files().includes(f)) && link.received > 5_000_000, { timeout: 30_000 }).toBe(true);
       await flip(page, "Download to a temporary name first");
       await save(page);
@@ -161,7 +163,7 @@ for (const engine of ["lftp", "native"])
       await server.stop();
       expect(files()).toEqual(expect.arrayContaining(partial()));
       const inode = (f: string) => statSync(join(server.downloads, f)).ino;
-      const before = [inode(`one.bin${suffix}`), inode(`dir/two.bin${suffix}`)];
+      const before = [inode(`${fetching}one.bin${suffix}`), inode(`${fetching}dir/two.bin${suffix}`)];
 
       link.bytesPerSecond = 0;
       link.received = 0;

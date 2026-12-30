@@ -6,8 +6,9 @@ use std::fmt;
 
 /// Where a file is in its life cycle.
 ///
-/// These are the same seven states as SeedSync v0.8.6, so the UI and the
-/// rules below behave exactly as before.
+/// The first seven are SeedSync v0.8.6's states, so the UI and the rules
+/// below behave as before. `Unchecked` is new: a local copy of the right
+/// size that SeedSync hasn't confirmed matches the seedbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FileState {
@@ -26,11 +27,17 @@ pub enum FileState {
     Extracting,
     /// Downloaded and extracted.
     Extracted,
+    /// A local copy of the seedbox's exact size that SeedSync hasn't
+    /// confirmed is the same file: it was already here, the seedbox has no
+    /// tool to compare it, or it changed. Usable and never downloaded again
+    /// on its own, but not trusted enough to delete the seedbox copy or to
+    /// extract on its own.
+    Unchecked,
 }
 
 impl FileState {
     /// Every state, in the order SeedSync v0.8.6 numbered them.
-    pub const ALL: [FileState; 7] = [
+    pub const ALL: [FileState; 8] = [
         FileState::Default,
         FileState::Downloading,
         FileState::Queued,
@@ -38,6 +45,7 @@ impl FileState {
         FileState::Deleted,
         FileState::Extracting,
         FileState::Extracted,
+        FileState::Unchecked,
     ];
 
     /// A short lowercase name, as used in the API and logs.
@@ -50,6 +58,7 @@ impl FileState {
             FileState::Deleted => "deleted",
             FileState::Extracting => "extracting",
             FileState::Extracted => "extracted",
+            FileState::Unchecked => "unchecked",
         }
     }
 }
@@ -106,8 +115,22 @@ pub struct ModelFile {
     pub remote_created: Option<i64>,
     /// Remote modification time, Unix seconds.
     pub remote_modified: Option<i64>,
+    /// What a running download is doing after its last byte, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<Phase>,
     /// Children of a folder. Always empty for a file.
     pub children: Vec<ModelFile>,
+}
+
+/// What a download does between its last byte and Downloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// Comparing the copy with the seedbox's. Stop ends it.
+    Checking,
+    /// Moving the checked copy into place (and the copy it replaces out of
+    /// the way). Short, and never cut off half way: Stop waits for it.
+    Finishing,
 }
 
 impl ModelFile {
@@ -131,6 +154,7 @@ impl ModelFile {
             local_modified: None,
             remote_created: None,
             remote_modified: None,
+            phase: None,
             children: Vec::new(),
         })
     }
@@ -203,16 +227,44 @@ impl ModelFile {
             Command::Queue => remote(),
             Command::Stop => in_states(&[S::Downloading, S::Queued]),
             Command::Extract => {
-                in_states(&[S::Default, S::Downloaded, S::Extracted])?;
+                in_states(&[S::Default, S::Downloaded, S::Extracted, S::Unchecked])?;
                 local()
             }
             Command::DeleteLocal => {
-                in_states(&[S::Default, S::Downloaded, S::Extracted])?;
+                in_states(&[S::Default, S::Downloaded, S::Extracted, S::Unchecked])?;
                 local()
             }
             Command::DeleteRemote => {
-                in_states(&[S::Default, S::Downloaded, S::Extracted, S::Deleted])?;
+                in_states(&[
+                    S::Default,
+                    S::Downloaded,
+                    S::Extracted,
+                    S::Deleted,
+                    S::Unchecked,
+                ])?;
+                remote()?;
+                // Only with a copy here that matches the seedbox; otherwise
+                // the user must say so explicitly (DeleteRemoteAnyway).
+                match self.state {
+                    S::Downloaded | S::Extracted => Ok(()),
+                    S::Unchecked => Err(CommandError::CopyNotChecked(self.name.clone())),
+                    _ => Err(CommandError::NoLocalCopy(self.name.clone())),
+                }
+            }
+            Command::DeleteRemoteAnyway => {
+                in_states(&[
+                    S::Default,
+                    S::Downloaded,
+                    S::Extracted,
+                    S::Deleted,
+                    S::Unchecked,
+                ])?;
                 remote()
+            }
+            Command::Check => {
+                in_states(&[S::Downloaded, S::Extracted, S::Unchecked])?;
+                remote()?;
+                local()
             }
         }
     }
@@ -230,18 +282,27 @@ pub enum Command {
     Extract,
     /// Delete the local copy.
     DeleteLocal,
-    /// Delete the copy on the seedbox.
+    /// Delete the copy on the seedbox. Needs a finished local copy.
     DeleteRemote,
+    /// Delete the copy on the seedbox although there is no finished local
+    /// copy (what v0.8.6's "Delete remote" allowed), after the user
+    /// confirmed exactly that.
+    DeleteRemoteAnyway,
+    /// Compare the local copy with the seedbox's (SHA-256 on both sides)
+    /// without downloading anything. A match makes it Downloaded.
+    Check,
 }
 
 impl Command {
     /// Every command.
-    pub const ALL: [Command; 5] = [
+    pub const ALL: [Command; 7] = [
         Command::Queue,
         Command::Stop,
         Command::Extract,
         Command::DeleteLocal,
         Command::DeleteRemote,
+        Command::DeleteRemoteAnyway,
+        Command::Check,
     ];
 
     /// Words for error messages.
@@ -251,7 +312,8 @@ impl Command {
             Command::Stop => "stop",
             Command::Extract => "extract",
             Command::DeleteLocal => "delete locally",
-            Command::DeleteRemote => "delete on the seedbox",
+            Command::DeleteRemote | Command::DeleteRemoteAnyway => "delete on the seedbox",
+            Command::Check => "check",
         }
     }
 }
@@ -278,6 +340,16 @@ pub enum CommandError {
     /// The file is not on local disk.
     #[error("'{0}' does not exist locally")]
     NotOnLocal(String),
+    /// Deleting on the seedbox would leave no finished copy anywhere.
+    #[error(
+        "'{0}' has no finished download here, so deleting it on the seedbox would lose it; confirm that you want to delete it anyway"
+    )]
+    NoLocalCopy(String),
+    /// The local copy hasn't been confirmed to match the seedbox's.
+    #[error(
+        "'{0}' here hasn't been checked against the seedbox, so it may not be the same file; check it first, or confirm that you want to delete it on the seedbox anyway"
+    )]
+    CopyNotChecked(String),
 }
 
 #[cfg(test)]
@@ -304,11 +376,17 @@ mod tests {
                 C::Queue => true,
                 C::Stop => matches!(s, S::Downloading | S::Queued),
                 C::Extract | C::DeleteLocal => {
-                    matches!(s, S::Default | S::Downloaded | S::Extracted)
+                    matches!(s, S::Default | S::Downloaded | S::Extracted | S::Unchecked)
                 }
-                C::DeleteRemote => {
-                    matches!(s, S::Default | S::Downloaded | S::Extracted | S::Deleted)
-                }
+                // v0.8.6's "Delete remote", now behind its own confirmation.
+                C::DeleteRemoteAnyway => matches!(
+                    s,
+                    S::Default | S::Downloaded | S::Extracted | S::Deleted | S::Unchecked
+                ),
+                // The plain delete needs a copy that matches the seedbox
+                // (dot's review).
+                C::DeleteRemote => matches!(s, S::Downloaded | S::Extracted),
+                C::Check => matches!(s, S::Downloaded | S::Extracted | S::Unchecked),
             }
         };
         for c in Command::ALL {
@@ -335,6 +413,37 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err, CommandError::NotOnLocal("a".into()));
         }
+    }
+
+    #[test]
+    fn delete_remote_without_a_finished_copy_needs_the_explicit_command() {
+        for s in [FileState::Default, FileState::Deleted] {
+            assert_eq!(
+                file(s, true, false).check_command(Command::DeleteRemote),
+                Err(CommandError::NoLocalCopy("a".into())),
+                "{s:?}"
+            );
+            assert!(
+                file(s, true, false)
+                    .check_command(Command::DeleteRemoteAnyway)
+                    .is_ok()
+            );
+        }
+        assert!(
+            file(FileState::Downloaded, true, true)
+                .check_command(Command::DeleteRemote)
+                .is_ok()
+        );
+        // A copy of the right size that wasn't checked isn't enough.
+        assert_eq!(
+            file(FileState::Unchecked, true, true).check_command(Command::DeleteRemote),
+            Err(CommandError::CopyNotChecked("a".into()))
+        );
+        assert!(
+            file(FileState::Unchecked, true, true)
+                .check_command(Command::DeleteRemoteAnyway)
+                .is_ok()
+        );
     }
 
     #[test]

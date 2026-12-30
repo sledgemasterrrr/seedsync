@@ -6,6 +6,98 @@ All notable changes to SeedSync Revamped. The format follows
 
 ## [Unreleased]
 
+Every download is now checked against the seedbox before it counts, and
+SeedSync never overwrites or deletes a file it didn't download.
+
+### Added
+
+- **New "Not checked" state.** A copy that was already in the download
+  folder, or that the seedbox had no tool to check, is shown as Not
+  checked. You can use it, and it is never downloaded again on its own.
+  It isn't extracted automatically, and deleting it on the seedbox asks
+  for confirmation. The new **Check** button compares it with the seedbox
+  without changing anything.
+
+### Fixed
+
+- **Every finished download is checked against the seedbox.** Before a file
+  counts as Downloaded, its SHA-256 is compared with the seedbox copy's.
+  The seedbox can use `sha256sum`, `shasum`, `openssl`, `python3` or
+  `perl`. The size and date are read before and after, so a file that
+  changed on the seedbox in the meantime is fetched again rather than
+  called different. A copy that doesn't match, or that the seedbox changed
+  while it was fetched, is fetched again; after three tries SeedSync stops,
+  shows a problem, and leaves the files alone. The count is kept across
+  restarts. While a download is checked the list says **Checking** (Stop
+  ends it), then **Finishing** while it is moved into place.
+- **A check covers both copies as they were.** If a file changes here or
+  on the seedbox afterwards (a new date, even at the same size, or one
+  file inside a folder), the copy is Not checked again. Files extracted
+  next to it don't count. A new download forgets the old check.
+- **SeedSync never overwrites a file it didn't download.** Every download
+  is written into a hidden `.seedsync-fetch` folder inside the download
+  folder, and nothing in the download folder itself is written to while
+  it downloads. Apps watching the folder only ever see finished files.
+  The new copy goes into place only once it has been checked, and only
+  the files that were checked are moved. A copy that couldn't be checked
+  goes into place only if nothing is in its way, also nothing that
+  arrived a moment ago; otherwise what is there is kept (and the new copy
+  doesn't count as downloaded). Before the first move, a list of every move is saved to disk. If moving stops part
+  way (an error, a crash, a power cut), nothing is put back or
+  overwritten: every file is kept, the message says where, and the next
+  try finishes from the list. Old files are let go only once every new
+  one is in place, saved to disk, read again and matching the checked
+  copy (all of them: if one changed, every old file stays), and only if
+  nobody changed them meanwhile. A partial download an older version
+  left (lftp's file or its `.lftp` temporary file, or a whole folder) is
+  never written to: it is copied once into the fetch folder, holes and
+  dates kept, and continued there. Stop ends that copy at once, a copy
+  cut off by a crash is removed at the next start, and if the original
+  changes during the copy or after it, that version is kept rather than
+  replaced: SeedSync notes what was there before it copies the first byte
+  and replaces only exactly that. If it changes while it is copied, the
+  copy is tried again later. A `.lftp` file is only replaced as an old
+  partial when temporary names are on and lftp's record of it is next to
+  it; any other file with that ending is left alone.
+- **A stopped download can be deleted with temporary names on.** Delete
+  local also removes the `.lftp` file and its records.
+- **Folders holding the only copy of a file are kept.** Deleting an item
+  or extracting over a folder stops with a message if old files a
+  download replaced are still kept inside it.
+- **Finished downloads are saved to disk before they count.** Downloaded
+  files are flushed to disk before the check. The built-in SFTP
+  downloader also flushes its data before each progress save, so a power
+  cut can't leave a progress file that is ahead of the data.
+- **lftp no longer creates links in the download folder.** A link inside a
+  seedbox folder could become a local link pointing outside it. Such links
+  are now left out by both engines. A folder that keeps missing files
+  stops after three tries with a problem that says why.
+- **A restart during the check no longer leaves a download half-done.** The
+  download is resumed and checked again.
+- **Downloaded means the exact size.** A local copy bigger than the seedbox
+  copy is no longer shown as Downloaded.
+- **Deleting on the seedbox needs a checked copy here.** Without one, the
+  UI asks you to confirm with "Delete it anyway". With one, the seedbox
+  folder is listed again, every file of that listing is compared with the
+  copy here, and it is listed once more. Only those checked files are
+  deleted (and folders left empty): nothing is deleted if anything
+  doesn't match or changed meanwhile, and a file that arrives just then
+  stays.
+- **The database is saved before it is upgraded.** This version adds to
+  the database, and 1.0.0 and 1.1.0 won't open the newer one. So before
+  upgrading, SeedSync saves the old one as `seedsync.db.v2-backup` next to
+  it (private, like the database). To go back, stop SeedSync and
+  put that file back as `seedsync.db` (delete `seedsync.db-wal` and
+  `seedsync.db-shm`). If the copy can't be saved, nothing is upgraded and
+  SeedSync says why.
+- **Seedbox permission errors are retried** instead of being dropped.
+- **SSH key login works with lftp** using the same key files as the scan,
+  including when the container runs as root (`PUID=0`).
+- **The saved queue belongs to one seedbox account and folder.** Changing
+  either clears the old queue with a notice.
+- **An unreadable old SeedSync config stops the import** before anything is
+  written, so it is tried again on the next start.
+
 ## [1.1.0] - 2026-12-22
 
 A login for the web page, and fixes for downloads that could end up damaged.

@@ -374,11 +374,7 @@ fn sync_folder(dir: &Path) -> Result<()> {
 
 /// Why a folder with `kept` in it is not removed.
 pub(crate) fn kept_error(kept: &Path) -> Error {
-    Error::other(format!(
-        "{} still has files kept from an interrupted extraction. Move them out or delete that \
-         folder first; original-names.txt in it says where they belong",
-        kept.display()
-    ))
+    staging::kept_error(kept)
 }
 
 /// True if a protected folder has anything in it but its list.
