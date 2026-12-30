@@ -79,7 +79,9 @@ def claim_folder(path):
                        "chown 99:100 <folder>")
     if (path / MARKER).is_file():
         return path
-    if any(path.iterdir()):
+    # A second disk for the fake seedbox is mounted at /lab/seedbox, and Docker
+    # makes that mount point first. The lab only uses its own folder in there.
+    if any(p for p in path.iterdir() if not (p.name == "seedbox" and (p.is_mount() or not any(p.iterdir())))):
         raise LabError(
             f"{path} already has files in it and no {MARKER} marker, so it isn't the "
             "lab's. Map an empty folder made for the lab"
@@ -171,7 +173,9 @@ class Seedbox:
         out = self.ssh(
             'set -eu; case "$1" in /*) d=$1;; *) d=$HOME/$1;; esac\n'
             '[ ! -L "$d" ] || { echo "the lab folder is a link" >&2; exit 3; }\n'
-            'mkdir -p "$d"; cd "$d"\n'
+            'mkdir -p "$d" || { echo "no permission to make the lab folder; the folder it goes in has to '
+            'belong to the login user (user 99 for the fake seedbox: chown 99:100 <folder>)" >&2; exit 3; }\n'
+            'cd "$d"\n'
             'if [ ! -f "$2" ]; then\n'
             '  [ -z "$(ls -A)" ] || { echo "the folder has files in it that are not the lab\'s" >&2; exit 3; }\n'
             '  echo "SeedSync test lab. This folder gets wiped." > "$2"\n'
@@ -737,6 +741,65 @@ class App:
                 out[os.fsencode(p.relative_to(self.downloads)).decode(errors="surrogateescape")] = (
                     hashlib.file_digest(f, "sha256").hexdigest())
         return out
+
+
+# ---------- disks ----------
+
+
+def mount_of(path):
+    """What disk a folder is on, as the container sees it."""
+    path, best = os.path.realpath(path), None
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        left, right = line.split(" - ", 1)
+        point = left.split()[4].encode().decode("unicode_escape")
+        if (path == point or path.startswith(point.rstrip("/") + "/")) and (
+                best is None or len(point) >= len(best[0])):
+            best = (point, left.split()[2], right.split()[0])
+    return {"device": best[1], "type": best[2]}
+
+
+def in_memory(path):
+    """How much of a file the system has cached, 0 to 1. None if unknown."""
+    r = subprocess.run(["fincore", "--bytes", "--noheadings", "--output", "RES,SIZE", path],
+                       check=False, capture_output=True, text=True)
+    try:
+        cached, size = map(int, r.stdout.split())
+        return cached / size
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def forget(path):
+    """Drops a file from memory, so the next read comes from the disk."""
+    with open(path, "rb") as f:
+        os.fsync(f.fileno())
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    return in_memory(path)
+
+
+def timed_copy(source, target):
+    """Plain read, write or copy in MB/s, until really on disk. None for a
+    side means nothing is read or written there."""
+    block = os.urandom(4 << 20)
+    done, limit = 0, source if isinstance(source, int) else None
+    reader = None if limit else open(source, "rb", buffering=0)  # noqa: SIM115
+    writer = open(target, "wb", buffering=0) if target else None  # noqa: SIM115
+    started = time.monotonic()
+    try:
+        while limit is None or done < limit:
+            data = reader.read(4 << 20) if reader else block
+            if not data:
+                break
+            if writer:
+                writer.write(data)
+            done += len(data)
+        if writer:
+            os.fsync(writer.fileno())
+        return round(done / MB / (time.monotonic() - started), 1)
+    finally:
+        for f in (reader, writer):
+            if f:
+                f.close()
 
 
 # ---------- everything together ----------

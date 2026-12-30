@@ -66,6 +66,14 @@ class Folders(unittest.TestCase):
         (self.dir / "x").write_text("x")
         lab.claim_folder(self.dir)
 
+    def test_the_second_disks_mount_point_is_fine_but_files_in_it_are_not(self):
+        (self.dir / "seedbox").mkdir()
+        (self.dir / "seedbox/movie.mkv").write_text("precious")
+        with self.assertRaises(LabError):
+            lab.claim_folder(self.dir)
+        (self.dir / "seedbox/movie.mkv").unlink()
+        lab.claim_folder(self.dir)
+
     def test_empty_does_not_follow_links(self):
         outside, inside = self.dir / "outside", self.dir / "inside"
         outside.mkdir(), inside.mkdir()

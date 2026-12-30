@@ -9,7 +9,7 @@ FROM ubuntu:26.04
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
         ca-certificates lftp openssh-client openssh-server 7zip 7zip-rar \
-        python3 python3-venv tini \
+        python3 python3-venv tini util-linux-extra \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 99 --gid 100 --create-home --shell /bin/bash lab \
  && mkdir /lab && chown lab:users /lab

@@ -16,6 +16,7 @@ import json
 import os
 import re
 import secrets
+import statistics
 import subprocess
 import sys
 import threading
@@ -41,7 +42,7 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
 import scenarios
-from lab import MB, Lab, LabError, check_name, check_settings, empty
+from lab import MB, Lab, LabError, check_name, check_settings, empty, forget, mount_of, timed_copy
 
 PORT = 8765
 SCOPE = "lab"
@@ -594,13 +595,92 @@ def make_server(lab, desk, auth, url):
         return await long(who, "speed test", work)
 
     @mcp.tool()
+    async def disk_speed_test(
+        who: str, build: str, size_mb: int = 2000, runs: int = 3,
+        engines: list[Literal["lftp", "native"]] = ["lftp", "native"], connections: list[int] = [1, 4],
+    ) -> str:
+        """Download from one disk to another on this machine, no internet in between: from the fake
+        seedbox's disk to the lab folder's disk, over SFTP as always. Also times a plain read, write and
+        copy, so it's clear whether the disks or the download engine set the speed. The file is dropped
+        from memory before every run; from_disk says if that worked. Speeds are MB/s until on disk."""
+
+        def work(job):
+            if app.running():
+                raise LabError("SeedSync is running; stop_seedsync first, this test starts its own")
+            if not 100 <= size_mb <= 20000 or not 1 <= runs <= 5:
+                raise LabError("size_mb must be 100 to 20000 and runs 1 to 5")
+            if not connections or not engines or not all(1 <= c <= 32 for c in connections):
+                raise LabError("give at least one engine, and connections of 1 to 32")
+            box, name = lab.box("local"), "disk test.bin"
+            lab.disk_room(size_mb * 2 * MB)
+            folder = lab.base / "benchmark"
+            folder.mkdir(exist_ok=True)
+            source, copy = Path(box.data) / name, folder / "copy.bin"
+            disks = {"from": mount_of(box.data), "to": mount_of(folder)}
+            speeds, from_disk = {}, True
+
+            def run(label, go):
+                nonlocal from_disk
+                if job["cancel"]:
+                    raise LabError("cancelled")
+                cached = forget(source)
+                from_disk = from_disk and cached is not None and cached < 0.05
+                speed = go()
+                speeds.setdefault(label, []).append(speed)
+                job["steps"].append(f"{label}: {speed:.0f} MB/s")
+
+            def engine(which, count):
+                r = subprocess.run(
+                    [app.binary, "benchmark", name, "--config-dir", lab.base / "config", "--dir", folder,
+                     "--engines", which, "--connections", str(count), "--parallel", "1", "--runs", "1",
+                     "--limit", "32", "--max-gb", "50"],
+                    check=False, capture_output=True, text=True, errors="replace", timeout=3600,
+                    env={k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ})
+                found = re.search(r"([\d.]+) MB/s on disk", r.stdout)
+                if r.returncode or not found:
+                    raise LabError("the benchmark failed: " + (r.stdout + r.stderr)[-1500:])
+                return float(found[1])
+
+            try:
+                box.make(name, size_mb)
+                app.start(box, build, via_proxy=False, fresh=True)
+                app.stop()  # only its settings are needed
+                for _ in range(runs):
+                    run("plain read", lambda: timed_copy(source, None))
+                    run("plain write", lambda: timed_copy(size_mb * MB, copy))
+                    copy.unlink()
+                    run("plain copy", lambda: timed_copy(source, copy))
+                    copy.unlink()
+                    for which in engines:
+                        for count in connections:
+                            run(f"{which}, {count} connection{'s' * (count > 1)}",
+                                lambda w=which, c=count: engine(w, c))
+            finally:
+                if app.running():
+                    app.stop()
+                empty(folder)
+                box.delete(name)
+            notes = []
+            if disks["from"]["device"] == disks["to"]["device"]:
+                notes.append("both folders look like the same disk here; mount another one at /lab/seedbox")
+            if any("fuse" in d["type"] for d in disks.values()):
+                notes.append("a folder is on a FUSE mount such as Unraid's /mnt/user, which hides the real "
+                             "disk and slows things down; map /mnt/diskN or a pool instead")
+            if not from_disk:
+                notes.append("the file may have been read from memory, so reads can look too fast")
+            return {"median_mb_s": {k: round(statistics.median(v)) for k, v in speeds.items()}, "all_runs": speeds,
+                    "size_mb": size_mb, "disks": disks, "from_disk": from_disk, "notes": notes}
+
+        return await long(who, "disk speed test", work)
+
+    @mcp.tool()
     async def job_result() -> str:
         """Wait up to 40 seconds for the running job, then say how far it is or give its result."""
         return await call(None, lambda: desk.job_view(WAIT), claim=False)
 
     @mcp.tool()
     async def cancel_job(who: str) -> str:
-        """Stop the running scenarios at the next safe moment."""
+        """Stop the running scenarios or disk test at the next safe moment."""
 
         def work():
             if desk.busy():

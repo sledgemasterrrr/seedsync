@@ -64,6 +64,26 @@ docker cp target/release/seedsync seedsync-lab:/lab/builds/mine/seedsync
 
 Remove it with `docker rm -f seedsync-lab && docker volume rm seedsync-lab`.
 
+### From one disk to another
+
+`disk_speed_test` downloads from the fake seedbox's disk to the lab folder's
+disk on the same machine, with no internet in between. It is the way to see
+how fast lftp and the built-in engine can go on your disks. Mount a folder
+of a second disk at `/lab/seedbox`, both owned by user 99, group 100:
+
+```sh
+  -v /mnt/cache/seedsync-lab:/lab -v /mnt/disk2/seedsync-lab-source:/lab/seedbox
+```
+
+- It still goes over SFTP, as with a real seedbox, so the encryption costs
+  speed too. The plain read, write and copy beside it show what the disks
+  can do without it.
+- The file is dropped from memory before every run. `from_disk: false`
+  means that didn't work, and reads look faster than the disk is.
+- On Unraid, map the disks or pools themselves (`/mnt/disk2`, `/mnt/cache`).
+  `/mnt/user` hides which disk is used.
+- The scenarios and `speed_test` use the two disks as well.
+
 ## Connect an agent
 
 The token belongs in an environment variable, **never in this public

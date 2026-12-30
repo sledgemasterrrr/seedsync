@@ -33,6 +33,8 @@ def rpc(method, params):
             answer = json.loads(r.read())
     except urllib.error.HTTPError as e:
         sys.exit(f"the lab answered HTTP {e.code}: {e.read().decode(errors='replace')[:300]}")
+    except OSError as e:
+        sys.exit(f"can't reach the lab at {URL}: {e}")
     if "error" in answer:
         sys.exit(f"error: {answer['error']}")
     return answer["result"]
