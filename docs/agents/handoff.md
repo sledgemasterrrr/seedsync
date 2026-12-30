@@ -6,13 +6,21 @@ Update it whenever an item below is finished.
 ## Where things are
 
 - `v1.1.0` is released, from `b05decb`, which is also `master`. Database schema 2.
-- Two pull requests are open. Both are green and wait for the independent check.
+- Two product pull requests are open. Both are green and wait for the independent check.
+- The [test lab](https://github.com/sledgemasterrrr/seedsync/pull/23) has its own pull
+  request. Its real seedbox target isn't installed. That needs the owner's yes.
 - Every other branch is fully merged. No unpushed work is known.
 
 | PR | Branch | Head | What it does |
 | --- | --- | --- | --- |
 | [14](https://github.com/sledgemasterrrr/seedsync/pull/14) | `claude/project-thread-t9noq4` | `67a7436` | Every download is checked by SHA-256 and swapped in safely. Schema 3 |
 | [17](https://github.com/sledgemasterrrr/seedsync/pull/17) | `claude/project-thread-fp0emx` | `d520625` | Native engine writes to disk while downloading. Contains all of PR 14 |
+
+**Known bug in 1.1.0:** with lftp, a file replaced on the seedbox while it
+downloads can end up a mix of both versions and still show as downloaded (lab
+scenario `changed_on_seedbox`). PR 14 at `67a7436` passes that and the other ten
+scenarios with both engines, on the fake seedbox. The lab's author ran this. It
+supports PR 14 but doesn't replace the check below.
 
 ## Next, in order
 

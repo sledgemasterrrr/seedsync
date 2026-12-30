@@ -41,12 +41,19 @@ Browser tests: `cd ui && npm run build && cd .. && cargo build && cd ui && npm r
 
 ## Test lab
 
-The lab (`tests/lab/README.md`, MCP server `seedsync-lab`) runs a whole SeedSync
-against a fake seedbox with network faults. If that folder isn't on your branch
-yet, use the SSH server above. Follow its README for commands and limits:
+The lab runs a whole SeedSync of any version against a fake seedbox, with
+network faults. Setup, tools, test order and limits: `tests/lab/README.md`. If
+that folder isn't on your branch yet, use the SSH server above.
 
-- Use the `local` target unless the owner asked for the real one in this task.
-- The `seedbox` target only touches the lab's own folder there. Keep files small
-  and say how much traffic a run will use before starting it.
-- One agent holds the lab at a time. Release it when you are done.
+- It runs on your own computer with Docker and needs no logins (target `local`).
+  Agents reach it as MCP server `seedsync-lab`, a shell with
+  `tests/lab/call.py`. The token is in `SEEDSYNC_LAB_TOKEN`, never in a file here.
+- Start with `lab_status`, `install_build`, then `run_scenarios` with `["all"]`.
+  For a branch, run the **Lab build** workflow on it first and install
+  `build-<commit>`.
+- Show that a scenario can fail: run it on a build that has the bug.
+  `passed: null` means the test couldn't run, not that it passed.
+- One agent holds the lab at a time. Finish with `wipe_lab` and `release_lab`.
+- The `seedbox` target is the owner's real seedbox. Use it only if the owner set
+  it up and asked for that test, with small files, after `local` passes.
 - Never point any test at the owner's live SeedSync or download folder.
