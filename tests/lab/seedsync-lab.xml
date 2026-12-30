@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>seedsync-lab</Name>
+  <Repository>ghcr.io/sledgemasterrrr/seedsync-revamped:lab</Repository>
+  <Registry>https://github.com/sledgemasterrrr/seedsync/pkgs/container/seedsync-revamped</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Shell>bash</Shell>
+  <Support>https://github.com/sledgemasterrrr/seedsync/issues</Support>
+  <Project>https://github.com/sledgemasterrrr/seedsync/tree/master/tests/lab</Project>
+  <Overview>Temporary test lab for SeedSync Revamped, for developers. It runs its own SeedSync against a fake seedbox, or one folder on a real one, and lets coding agents drive the tests over MCP. It shares nothing with a normal SeedSync install. Read tests/lab/README.md in the repository first.</Overview>
+  <Category>Tools:</Category>
+  <TemplateURL>https://raw.githubusercontent.com/sledgemasterrrr/seedsync/master/tests/lab/seedsync-lab.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/sledgemasterrrr/seedsync/master/packaging/unraid/seedsync-revamped.png</Icon>
+  <ExtraParams>--restart=unless-stopped --cap-drop=ALL --security-opt=no-new-privileges --memory=2g --cpus=4 --pids-limit=512 --tmpfs=/small:size=64m,uid=99,gid=100</ExtraParams>
+  <Config Name="Lab folder" Target="/lab" Default="/mnt/user/data/seedsync-lab" Mode="rw" Description="A NEW, EMPTY folder only for the lab. Everything in it gets wiped. Never pick a folder with real downloads: the lab refuses to start on one." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data/seedsync-lab</Config>
+  <Config Name="Second disk (optional)" Target="/lab/seedbox" Default="" Mode="rw" Description="Only for testing from one disk to another: a new, empty folder on a different disk, such as /mnt/disk2/seedsync-lab-source. The fake seedbox keeps its files there. Point Lab folder at a disk or pool directly too, such as /mnt/cache/seedsync-lab, not at /mnt/user." Type="Path" Display="always" Required="false" Mask="false"/>
+  <Config Name="Lab token" Target="LAB_TOKEN" Default="" Description="The secret agents log in with, at least 32 characters. Make one in the Unraid terminal with: openssl rand -hex 32" Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Public address" Target="LAB_PUBLIC_URL" Default="" Description="The https address the lab is reached at through your tunnel, such as https://lab.example.com, with nothing after the name." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Days open" Target="LAB_DAYS" Default="14" Description="The lab stops answering this many days after its first start." Type="Variable" Display="always" Required="false" Mask="false">14</Config>
+  <Config Name="Seedbox host" Target="LAB_SEEDBOX_HOST" Default="" Description="Only for tests on the real seedbox. Leave empty to use the built-in fake one." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Seedbox SSH port" Target="LAB_SEEDBOX_PORT" Default="22" Description="The seedbox's SSH port." Type="Variable" Display="always" Required="false" Mask="false">22</Config>
+  <Config Name="Seedbox user" Target="LAB_SEEDBOX_USER" Default="" Description="The seedbox's SSH user." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Seedbox password" Target="LAB_SEEDBOX_PASSWORD" Default="" Description="The seedbox's SSH password. Leave empty to use a key instead." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Seedbox lab folder" Target="LAB_SEEDBOX_DIR" Default="seedsync-lab" Description="The lab's own folder on the seedbox, made by the lab. The name must start with seedsync-lab. A plain name is put in the user's home folder." Type="Variable" Display="advanced" Required="false" Mask="false">seedsync-lab</Config>
+  <Config Name="Seedbox limit (GB)" Target="LAB_SEEDBOX_MAX_GB" Default="10" Description="The most test data the lab keeps on the seedbox at once." Type="Variable" Display="advanced" Required="false" Mask="false">10</Config>
+  <Config Name="SSH key folder" Target="/keys" Default="" Mode="ro" Description="Only for key login: a folder with the private key named id_ed25519, readable by user 99." Type="Path" Display="advanced" Required="false" Mask="false"/>
+</Container>
