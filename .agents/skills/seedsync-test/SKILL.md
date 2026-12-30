@@ -43,7 +43,7 @@ Browser tests: `cd ui && npm run build && cd .. && cargo build && cd ui && npm r
 
 The lab runs a whole SeedSync of any version against a fake seedbox, with
 network faults. Setup, tools, test order and limits: `tests/lab/README.md`. If
-that folder isn't on your branch yet, use the SSH server above.
+that folder isn't on your branch yet, merge `master` in.
 
 - It runs on your own computer with Docker and needs no logins (target `local`).
   Agents reach it as MCP server `seedsync-lab`, a shell with

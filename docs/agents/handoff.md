@@ -5,10 +5,12 @@ Update it whenever an item below is finished.
 
 ## Where things are
 
-- `v1.1.0` is released, from `b05decb`, which is also `master`. Database schema 2.
+- `v1.1.0` is released, from `b05decb`. Database schema 2. `master` also has
+  the test lab and a test fix since then, no product changes.
 - Two product pull requests are open. Both are green and wait for the independent check.
-- The [test lab](https://github.com/sledgemasterrrr/seedsync/pull/23) has its own pull
-  request. Its real seedbox target isn't installed. That needs the owner's yes.
+- The test lab is in `master` (`tests/lab/README.md`). The owner chose the fake
+  seedbox only for their server, to prove that files arrive complete and
+  undamaged, not to measure speed. It wasn't installed there yet.
 - Every other branch is fully merged. No unpushed work is known.
 
 | PR | Branch | Head | What it does |
@@ -74,7 +76,7 @@ supports PR 14 but doesn't replace the check below.
   to a quarter of a second.
 - PR 14 and 17 can fail `far_away_seedbox_is_still_fast` in CI: Rust 1.101 made
   debug builds slower and the old test wants a fixed speed. The fixed test is in
-  PR 22 and 23, so bring in `master` once one is merged.
+  `master`, so merge that in first.
 - lftp must be 4.9.3 or newer in what we ship, hence Ubuntu 26.04 in the image.
 - Linux reports a lost write once per open file. Remember every flush error.
 - The Linux SMB client remembers for about a second that a name didn't exist.
